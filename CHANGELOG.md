@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.9.0] - 2026-11-29
+
 ### Added
 - **Expanded `act` interaction surface (still 5 tools, within the schema token budget)**:
   - **Mouse modifiers, right/middle click, and double/triple click**: `act click` now supports `button` (`left`/`right`/`middle`), `double: true` / `click_count` (1–3), and `modifiers` (`Shift`/`Control`/`Alt`/`Meta`) on both ref/selector and coordinate clicks.
@@ -2352,7 +2354,8 @@ Pre-release. Hardening pass complete, CLI update pending.
 - Fill only handled text fields (auto-detect type)
 - Multi-tab hang (5s timeout on Input events, 3s on Target.getTargets)
 
-[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.8.4...HEAD
+[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.9.0...HEAD
+[4.9.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.0
 [4.8.4]: https://github.com/dondai44423/bladebro/releases/tag/v4.8.4
 [4.8.3]: https://github.com/dondai44423/bladebro/releases/tag/v4.8.3
 [4.8.2]: https://github.com/dondai44423/bladebro/releases/tag/v4.8.2
