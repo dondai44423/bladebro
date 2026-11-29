@@ -7,6 +7,39 @@
 use super::logs::{is_media_url, xhr_key};
 use super::*;
 
+/// Live config read by the per-page worker/OOPIF auto-attach handler so
+/// per-domain locale/tz swaps and mid-session GL re-arms reach every newly
+/// spawned Worker and OOPIF without restarting the handler.
+#[derive(Clone, Default)]
+pub(crate) struct AutoAttachConfig {
+    pub(crate) worker_script: Option<String>,
+    pub(crate) full_script: Option<String>,
+    pub(crate) tz: Option<String>,
+    pub(crate) locale: Option<String>,
+}
+
+const MAX_DIALOGS_TRACKED: usize = 64;
+const MAX_AMBIENT_TRACKED: usize = 128;
+
+pub(crate) fn push_ambient_capped(ambient: &Arc<Mutex<Vec<String>>>, msg: String) {
+    if let Ok(mut a) = ambient.lock() {
+        a.push(msg);
+        if a.len() > MAX_AMBIENT_TRACKED {
+            let excess = a.len() - MAX_AMBIENT_TRACKED;
+            a.drain(0..excess);
+        }
+    }
+}
+
+pub(crate) fn accept_language_header(locale: &str) -> String {
+    let base = locale.split('-').next().unwrap_or(locale);
+    if base.eq_ignore_ascii_case(locale) {
+        locale.to_string()
+    } else {
+        format!("{locale},{base};q=0.9")
+    }
+}
+
 impl Page {
     /// Attach to an existing page target over `cdp`, enable the core domains,
     /// and run an initial capture to seed the model.
@@ -41,24 +74,39 @@ impl Page {
         }
         #[allow(unused_assignments)]
         let mut worker_task: Option<tokio::task::JoinHandle<()>> = None;
-        // Pipeline the three core domain enables concurrently (saves two CDP
-        // round-trips on every attach and tab switch).
+        // Pipeline the core domain enables concurrently (saves round-trips on
+        // every attach and tab switch). `enable_network()` sets Blink's
+        // InspectorNetworkAgent response-body/post-data RAM buffers to 0
+        // (saving 50–150+ MiB/tab with zero page visibility). `DOM` is NOT
+        // enabled eagerly — it is only enabled lazily before `DOM.setFileInputFiles`.
         // DO NOT enable Runtime — DataDome's detection leverages the fact that
         // `Runtime.enable` changes console buffering behavior, making
         // `console.log(new Error())` trigger serialization (and thus getter
-        // calls on Error.stack) only when CDP is connected. We can still use
-        // `Runtime.evaluate` without enabling the domain — evaluate is a
-        // standalone command, enable only turns on event notifications.
-        tokio::try_join!(cdp.enable("Page"), cdp.enable("Network"), cdp.enable("DOM"),)?;
+        // calls on Error.stack) only when CDP is connected.
+        tokio::try_join!(cdp.enable("Page"), cdp.enable_network())?;
+        // Resolve the main frame id up front so isolated-world helpers
+        // (`wait_for_load`, etc.) run in the isolated world from the very start
+        // instead of falling back to main-world `Runtime.evaluate`.
+        let main_frame = cdp
+            .send("Page.getFrameTree", None)
+            .await?
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        cdp.set_main_frame(main_frame.clone());
+        let intercept_main_frame = main_frame.clone();
         // UA override: only needed in headless mode where the UA contains
         // "HeadlessChrome". In headful mode (Xvfb or native), the real UA
-        // is already correct. Read the real UA + platform, and if headless,
-        // replace just "HeadlessChrome" with "Chrome" — preserving the real
-        // Chrome version and OS. This is a CDP-level override, not JS.
-        let ua_info = cdp.send("Runtime.evaluate", Some(serde_json::json!({
-            "expression": "JSON.stringify({ua:navigator.userAgent,plt:navigator.platform,wd:navigator.webdriver,href:location.href})",
-            "returnByValue": true,
-        }))).await.ok()
+        // is already correct. Read the real UA + platform (+ high-entropy
+        // userAgentData when headless), and replace just "HeadlessChrome"
+        // while preserving Chrome's own GREASE brand and versions verbatim.
+        let ua_info = cdp.eval_isolated_with_timeout(
+            "(async()=>{let md=null;try{if(navigator.userAgent.includes('HeadlessChrome')&&navigator.userAgentData&&navigator.userAgentData.getHighEntropyValues){const h=await navigator.userAgentData.getHighEntropyValues(['architecture','bitness','fullVersionList','model','platform','platformVersion','wow64']);md={brands:navigator.userAgentData.brands,fullVersionList:h.fullVersionList,platform:h.platform,platformVersion:h.platformVersion,architecture:h.architecture,model:h.model,mobile:navigator.userAgentData.mobile,bitness:h.bitness,wow64:h.wow64};}}catch(e){}return JSON.stringify({ua:navigator.userAgent,plt:navigator.platform,wd:navigator.webdriver,href:location.href,md});})()",
+            true,
+            true,
+            Duration::from_secs(5),
+        ).await.ok()
             .and_then(|r| r.get("result").and_then(|r| r.get("value")).and_then(|v| v.as_str()).map(String::from))
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
         let initial_href = ua_info
@@ -108,21 +156,34 @@ impl Page {
                 .and_then(|v| v.get("plt").and_then(|p| p.as_str()))
                 .unwrap_or(fallback_platform());
 
-            // Override ONLY userAgent + platform. The previous version also
-            // sent a hand-built userAgentMetadata with a hardcoded GREASE
-            // brand ("Not:A-Brand"/99) that matched no real Chrome build —
-            // the real Sec-CH-UA headers would never equal it. Chrome keeps
-            // generating coherent metadata (brands, GREASE, full versions)
-            // from its true version, which matches the fixed UA string
-            // (only "HeadlessChrome" → "Chrome" differs).
+            // Build userAgentMetadata from Chrome's OWN real userAgentData
+            // (preserving its exact GREASE brand and versions), replacing only
+            // "HeadlessChrome" → "Google Chrome" so Sec-CH-UA / brands never
+            // contradict the fixed UA string.
+            let mut ua_params = serde_json::json!({
+                "userAgent": fixed_ua,
+                "platform": real_platform,
+            });
+            if let Some(md) = ua_info
+                .as_ref()
+                .and_then(|v| v.get("md"))
+                .filter(|m| m.is_object())
+            {
+                let mut fixed_md = md.clone();
+                for key in ["brands", "fullVersionList"] {
+                    if let Some(arr) = fixed_md.get_mut(key).and_then(Value::as_array_mut) {
+                        for entry in arr.iter_mut() {
+                            if entry.get("brand").and_then(Value::as_str) == Some("HeadlessChrome")
+                            {
+                                entry["brand"] = serde_json::json!("Google Chrome");
+                            }
+                        }
+                    }
+                }
+                ua_params["userAgentMetadata"] = fixed_md;
+            }
             if let Err(e) = cdp
-                .send(
-                    "Network.setUserAgentOverride",
-                    Some(serde_json::json!({
-                        "userAgent": fixed_ua,
-                        "platform": real_platform,
-                    })),
-                )
+                .send("Network.setUserAgentOverride", Some(ua_params))
                 .await
             {
                 crate::browser::set_ua_override_failed();
@@ -159,7 +220,7 @@ impl Page {
                 .ok()
                 .and_then(|l| crate::stealth::normalize_locale(&l))
             {
-                let base = locale.split('-').next().unwrap_or(&locale).to_string();
+                let accept_lang = accept_language_header(&locale);
                 let _ = cdp
                     .send(
                         "Emulation.setLocaleOverride",
@@ -170,7 +231,7 @@ impl Page {
                     .send(
                         "Network.setExtraHTTPHeaders",
                         Some(serde_json::json!({
-                            "headers": { "Accept-Language": format!("{locale},{base};q=0.9") }
+                            "headers": { "Accept-Language": accept_lang }
                         })),
                     )
                     .await;
@@ -199,46 +260,22 @@ impl Page {
             super::navigate::Emulation::session()
         };
         wait_for_load(&cdp, Duration::from_secs(10)).await?;
-        // Resolve the main frame id BEFORE spawning background tasks so a
-        // fallible `Page.getFrameTree` cannot leak worker/dialog/download
-        // tasks and their CdpClient clones on early error return.
-        let main_frame = cdp
-            .send("Page.getFrameTree", None)
-            .await?
-            .pointer("/frameTree/frame/id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        cdp.set_main_frame(main_frame.clone());
-        let intercept_main_frame = main_frame.clone();
 
-        // D22: Worker GL spoof — inject the GL spoof into Worker contexts too.
-        // The main page GL spoof (via Page.addScriptToEvaluateOnNewDocument)
-        // does NOT reach Worker contexts. Without this, Pixelscan/Creepjs
-        // compare page GL (spoofed Intel) vs worker GL (real SwiftShader) and
-        // flag "masking detected". We use CDP Target.setAutoAttach to inject
-        // invisibly — no JS-level Worker constructor patching (which broke
-        // sites via blob URLs in the previous attempt).
-        //
-        // v3.9 CRITICAL fixes here:
-        // - EVERY auto-attached target is resumed (Runtime.runIfWaitingForDebugger).
-        //   The old handler only resumed workers — cross-origin iframe (OOPIF)
-        //   targets were attached with waitForDebuggerOnStart and then paused
-        //   FOREVER: every embedded reCAPTCHA/Stripe/YouTube iframe froze.
-        // - OOPIF child sessions get the FULL stealth script (they are
-        //   separate targets; Page.addScriptToEvaluateOnNewDocument on the
-        //   main session never reaches them).
-        // - The task handle is stored on Page and aborted on Drop — it used
-        //   to leak per switch_tab, with stale handlers racing the new one.
-        // - broadcast Lagged is RECOVERABLE (continue), not fatal — a burst
-        //   used to kill the handler, freezing every later worker.
+        // D22: Worker GL spoof + OOPIF full stealth — shared live config so
+        // domain-profile locale/tz swaps and mid-session GL re-arms reach
+        // every new Worker and OOPIF automatically.
         let worker_gl = crate::stealth::worker_gl_spoof(active_locale.as_deref());
+        let auto_attach_cfg = Arc::new(std::sync::RwLock::new(AutoAttachConfig {
+            worker_script: worker_gl.clone(),
+            full_script: crate::stealth::full_script(),
+            tz: emulation.tz.clone(),
+            locale: emulation.locale.clone(),
+        }));
         if worker_gl.is_some() || crate::stealth::has_full_script() {
             worker_task = Some(
                 start_auto_attach(
                     &cdp,
-                    worker_gl,
-                    crate::stealth::full_script(),
+                    auto_attach_cfg.clone(),
                     std::env::var("BLADE_DBG_WORKERS").is_ok(),
                 )
                 .await,
@@ -278,11 +315,17 @@ impl Page {
         let cdp_for_dialogs = cdp.clone();
         let dq = dialogs.clone();
         let dex = dialog_expect.clone();
+        let initial_dialog_url = if initial_href.is_empty() {
+            None
+        } else {
+            Some(initial_href.to_string())
+        };
         let dialog_task = tokio::spawn(async move {
             let mut rx = cdp_for_dialogs.subscribe();
             // G03: track the main frame's last-known URL so an armed
-            // expectation can refuse dialogs on a different origin.
-            let mut last_main_url: Option<String> = None;
+            // expectation can refuse dialogs on a different origin (including
+            // on the initial page before any navigation).
+            let mut last_main_url: Option<String> = initial_dialog_url;
             loop {
                 match rx.recv().await {
                     Ok(ev) if ev.method == "Page.frameNavigated" => {
@@ -372,9 +415,18 @@ impl Page {
                         if let Some(pt) = &prompt_to_send {
                             params["promptText"] = serde_json::json!(pt);
                         }
-                        let _ = cdp_for_dialogs
-                            .send("Page.handleJavaScriptDialog", Some(params))
-                            .await;
+                        // Dispatch off the recv loop so a stalled/dead CDP
+                        // call never blocks rx.recv() and lags the event bus.
+                        let cdp_reply = cdp_for_dialogs.clone();
+                        tokio::spawn(async move {
+                            let _ = cdp_reply
+                                .send_with_timeout(
+                                    "Page.handleJavaScriptDialog",
+                                    Some(params),
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                        });
                         if let Ok(mut q) = dq.lock() {
                             q.push(DialogInfo {
                                 kind,
@@ -384,6 +436,10 @@ impl Page {
                                 via,
                                 note,
                             });
+                            if q.len() > MAX_DIALOGS_TRACKED {
+                                let excess = q.len() - MAX_DIALOGS_TRACKED;
+                                q.drain(0..excess);
+                            }
                         }
                     }
                     Ok(_) => continue,
@@ -446,11 +502,12 @@ impl Page {
                                 q.drain(0..n);
                             }
                         }
-                        if let Ok(mut a) = dl_ambient.lock() {
-                            a.push(format!("download started: {filename}"));
-                        }
+                        push_ambient_capped(&dl_ambient, format!("download started: {filename}"));
                     }
-                    Ok(ev) if ev.method == "Page.downloadProgress" => {
+                    Ok(ev)
+                        if ev.method == "Page.downloadProgress"
+                            || ev.method == "Browser.downloadProgress" =>
+                    {
                         let guid = ev
                             .params
                             .get("guid")
@@ -473,11 +530,20 @@ impl Page {
                             .get("totalBytes")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
+                        let file_path = ev
+                            .params
+                            .get("filePath")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
                         if let Ok(mut q) = dlq.lock() {
                             if let Some(d) = q.iter_mut().find(|d| d.guid == guid) {
                                 d.state = state;
                                 d.received_bytes = received;
                                 d.total_bytes = total;
+                                if let Some(fp) = file_path {
+                                    d.path = fp;
+                                }
                             }
                         }
                     }
@@ -795,6 +861,20 @@ impl Page {
                             }
                         }
                     }
+                    // Main-frame navigation destroys the cached isolated world
+                    // immediately: invalidate it here so click/back/reload
+                    // navigations never hit "Cannot find context" on the next
+                    // isolated eval.
+                    Some(Ok(ev)) if ev.method == "Page.frameNavigated" => {
+                        if ev
+                            .params
+                            .get("frame")
+                            .and_then(|f| f.get("parentId"))
+                            .is_none()
+                        {
+                            cdp_for_net.reset_isolated();
+                        }
+                    }
                     // A main-frame client-side route change: the url has moved
                     // but the previous route's DOM is still mounted. Arm the
                     // guard so the next read waits for the swap instead of
@@ -916,6 +996,7 @@ impl Page {
             is_busy,
             hum_task: Some(hum_task),
             worker_task,
+            auto_attach_cfg,
             stealth_script_id,
             active_locale,
             emulation,
@@ -945,19 +1026,14 @@ impl Page {
 /// Page and aborted on Drop.
 async fn start_auto_attach(
     cdp: &CdpSession,
-    worker_script: Option<String>,
-    full_script: Option<String>,
+    cfg: Arc<std::sync::RwLock<AutoAttachConfig>>,
     dbg: bool,
 ) -> tokio::task::JoinHandle<()> {
     // Subscribe BEFORE turning auto-attach on: Chrome attaches the targets
     // that already exist (and any created meanwhile) before it replies, so a
     // subscription taken after the reply missed them - running workers went
     // unpatched (live: page de-DE, worker en-US after open-tab) and one
-    // created paused in that window stayed paused forever. And this page's
-    // own session view, not the client-wide bus: in pipe mode every Page
-    // shares one connection, and Chrome tags each attach with the session
-    // whose auto-attach produced it, so a client-wide handler patched and
-    // resumed other pages' targets too (twice, while two Pages coexist).
+    // created paused in that window stayed paused forever.
     let mut rx = cdp.subscribe();
     let _ = cdp
         .send(
@@ -969,15 +1045,6 @@ async fn start_auto_attach(
             })),
         )
         .await;
-    // Shared workers are never reported to a page-level auto-attach
-    // (Chromium 157: the page read the masked renderer while its own
-    // SharedWorker read the real one). Attaching them at the browser level
-    // was tried and reverted: under CI it delayed the first page-level
-    // commands enough that the agent-contract probe's popup/dialog steps
-    // timed out on Linux and Windows. The constructor wrapper that used to
-    // cover them broke module workers, cross-tab sharing and relative
-    // importScripts (#86), so shared workers stay native and the mask gap is
-    // documented rather than paid for with either failure mode.
     let client = cdp.client().clone();
     tokio::spawn(async move {
         loop {
@@ -1001,40 +1068,19 @@ async fn start_auto_attach(
                     if dbg {
                         eprintln!("[workers] attach type={target_type} sid={session_id}");
                     }
-                    // SECURITY: handle each attach in its OWN task. A
-                    // sequential handler parked in a per-attach send
-                    // (e.g. a busy-looping service worker eating the
-                    // 3s eval timeout) froze this loop's recv(),
-                    // pinning the broadcast ring's retention window at
-                    // capacity (16384 × per-event bytes of
-                    // page-authored events) and dropping attach/
-                    // dialog events — the exact failure the
-                    // EVENT_BUS_CAPACITY comment warns about. The
-                    // loop itself now only ever awaits recv();
-                    // per-target ordering (resume → eval → resume) is
-                    // preserved inside the task, and tasks are
-                    // bounded by the same 3–5s/30s command timeouts.
-                    // A browser-level attach event would carry no envelope
-                    // session id; with only page-level auto-attach every
-                    // target belongs to this page's connection.
                     let client = client.clone();
-                    let worker_script = worker_script.clone();
-                    let full_script = full_script.clone();
+                    let snap = cfg.read().map(|g| g.clone()).unwrap_or_default();
+                    let sid_for_detach = session_id.clone();
                     tokio::spawn(async move {
-                        let worker_session = CdpSession::child(client, session_id);
-                        // Runtime.evaluate against a PAUSED service
-                        // worker deadlocks — its execution context
-                        // only exists once the script runs — and the
-                        // 30s command timeout then froze the old
-                        // sequential handler (every later target
-                        // stayed paused; live effect: hung SW
-                        // registration and CreepJS's worker card
-                        // reading `blocked`). Service workers are
-                        // resumed FIRST, then patched best-effort.
+                        let worker_session = CdpSession::child(client.clone(), session_id);
                         let is_sw = target_type == "service_worker";
                         if is_sw {
                             let res = worker_session
-                                .send("Runtime.runIfWaitingForDebugger", None)
+                                .send_with_timeout(
+                                    "Runtime.runIfWaitingForDebugger",
+                                    None,
+                                    std::time::Duration::from_secs(5),
+                                )
                                 .await;
                             if dbg {
                                 eprintln!(
@@ -1047,11 +1093,35 @@ async fn start_auto_attach(
                                 );
                             }
                         }
+                        // Propagate active timezone/locale emulation to child
+                        // Workers and OOPIFs so cross-realm Intl checks agree
+                        // with the main frame.
+                        if matches!(
+                            target_type.as_str(),
+                            "worker" | "shared_worker" | "service_worker" | "iframe" | "oopif"
+                        ) {
+                            if let Some(ref tz) = snap.tz {
+                                let _ = worker_session
+                                    .send_with_timeout(
+                                        "Emulation.setTimezoneOverride",
+                                        Some(serde_json::json!({ "timezoneId": tz })),
+                                        std::time::Duration::from_secs(3),
+                                    )
+                                    .await;
+                            }
+                            if let Some(ref loc) = snap.locale {
+                                let _ = worker_session
+                                    .send_with_timeout(
+                                        "Emulation.setLocaleOverride",
+                                        Some(serde_json::json!({ "locale": loc })),
+                                        std::time::Duration::from_secs(3),
+                                    )
+                                    .await;
+                            }
+                        }
                         match target_type.as_str() {
                             "worker" | "shared_worker" => {
-                                if let Some(ref script) = worker_script {
-                                    // Bounded: a pathological target must not
-                                    // stall the pipeline.
+                                if let Some(ref script) = snap.worker_script {
                                     let res = worker_session
                                         .send_with_timeout(
                                             "Runtime.evaluate",
@@ -1075,11 +1145,7 @@ async fn start_auto_attach(
                                 }
                             }
                             "service_worker" => {
-                                // Already resumed above. The SW realm
-                                // has no WebGL; this only matters for
-                                // the locale patch — best-effort,
-                                // bounded.
-                                if let Some(ref script) = worker_script {
+                                if let Some(ref script) = snap.worker_script {
                                     let res = worker_session
                                         .send_with_timeout(
                                             "Runtime.evaluate",
@@ -1103,12 +1169,20 @@ async fn start_auto_attach(
                                 }
                             }
                             "iframe" | "oopif" => {
-                                // Full stealth into out-of-process
-                                // frames: document_start semantics via
-                                // evaluate before resume, so the
-                                // frame's scripts run against the
-                                // patched environment.
-                                if let Some(ref script) = full_script {
+                                // Register on new documents too so subsequent
+                                // navigations/redirects inside cross-origin
+                                // challenge iframes stay patched.
+                                if let Some(ref script) = snap.full_script {
+                                    let _ = worker_session
+                                        .send_with_timeout(
+                                            "Page.addScriptToEvaluateOnNewDocument",
+                                            Some(serde_json::json!({
+                                                "source": script,
+                                                "runImmediately": true,
+                                            })),
+                                            std::time::Duration::from_secs(5),
+                                        )
+                                        .await;
                                     let _ = worker_session
                                         .send_with_timeout(
                                             "Runtime.evaluate",
@@ -1123,12 +1197,14 @@ async fn start_auto_attach(
                             }
                             _ => {}
                         }
-                        // ALWAYS resume — an unresumed target stays
-                        // frozen. (Service workers were already
-                        // resumed above.)
+                        // ALWAYS resume — an unresumed target stays frozen.
                         if !is_sw {
                             let res = worker_session
-                                .send("Runtime.runIfWaitingForDebugger", None)
+                                .send_with_timeout(
+                                    "Runtime.runIfWaitingForDebugger",
+                                    None,
+                                    std::time::Duration::from_secs(5),
+                                )
                                 .await;
                             if dbg {
                                 eprintln!(
@@ -1140,6 +1216,19 @@ async fn start_auto_attach(
                                     }
                                 );
                             }
+                        }
+                        // Detach patched worker sessions once resumed so Chrome
+                        // does not keep a DevTools inspector agent allocated in
+                        // every background worker process (the JS realm patch
+                        // persists for the worker's lifetime).
+                        if matches!(target_type.as_str(), "worker" | "service_worker") {
+                            let _ = client
+                                .send_with_timeout(
+                                    "Target.detachFromTarget",
+                                    Some(serde_json::json!({ "sessionId": sid_for_detach })),
+                                    std::time::Duration::from_secs(3),
+                                )
+                                .await;
                         }
                     });
                 }
@@ -1300,7 +1389,11 @@ mod auto_attach_tests {
         // and one created paused stayed paused forever.
         let (client, mut seen, _inject) = fake_browser(vec![attached("PAGE-A", "W1")]).await;
         let page = CdpSession::child(client, "PAGE-A");
-        let task = start_auto_attach(&page, Some("1".into()), None, false).await;
+        let cfg = Arc::new(std::sync::RwLock::new(AutoAttachConfig {
+            worker_script: Some("1".into()),
+            ..Default::default()
+        }));
+        let task = start_auto_attach(&page, cfg, false).await;
         let mut log = Vec::new();
         let resumed = saw(&mut seen, &mut log, "W1", "Runtime.runIfWaitingForDebugger").await;
         task.abort();
@@ -1314,7 +1407,11 @@ mod auto_attach_tests {
         // fallback), so each patched and resumed the other's targets too.
         let (client, mut seen, inject) = fake_browser(Vec::new()).await;
         let page = CdpSession::child(client, "PAGE-A");
-        let task = start_auto_attach(&page, Some("1".into()), None, false).await;
+        let cfg = Arc::new(std::sync::RwLock::new(AutoAttachConfig {
+            worker_script: Some("1".into()),
+            ..Default::default()
+        }));
+        let task = start_auto_attach(&page, cfg, false).await;
         let mut log = Vec::new();
         assert!(saw(&mut seen, &mut log, "PAGE-A", "Target.setAutoAttach").await);
         inject.send(attached("PAGE-B", "W-OTHER")).unwrap();

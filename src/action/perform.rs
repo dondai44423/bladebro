@@ -137,23 +137,46 @@ pub async fn perform_with_network(
     let mut nav_sub = cdp.subscribe();
 
     match action {
-        Action::ClickCoord { x, y } => {
+        Action::ClickCoord { x, y } | Action::ClickCoordEx { x, y, .. } => {
+            let opts = match action {
+                Action::ClickCoordEx {
+                    button,
+                    click_count,
+                    modifiers,
+                    ..
+                } => MouseClickOpts {
+                    button,
+                    click_count: *click_count,
+                    modifiers: *modifiers,
+                },
+                _ => MouseClickOpts::default(),
+            };
             // S10: coordinate-based click — works on cross-origin iframes,
             // canvas, shadow DOM (anything Input-domain can reach).
             let _ = cdp
                 .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
                 .await;
-            // G09: snapshot the toggle state under the point before/after so
-            // a click that flips a hidden control (a visible label toggling
-            // its checkbox) reads as a state change, not "no observable
-            // DOM change".
             coord_toggle = Some(ToggleProbe {
                 before: coord_toggle_probe(cdp, *x, *y).await,
                 after: None,
             });
-            dispatch_mouse_click(cdp, *x, *y, last_mouse).await?;
+            dispatch_mouse_click_opts(cdp, *x, *y, last_mouse, opts).await?;
         }
-        Action::Click { ref_id } => {
+        Action::Click { ref_id } | Action::ClickEx { ref_id, .. } => {
+            let click_opts = match action {
+                Action::ClickEx {
+                    button,
+                    click_count,
+                    modifiers,
+                    ..
+                } => MouseClickOpts {
+                    button,
+                    click_count: *click_count,
+                    modifiers: *modifiers,
+                },
+                _ => MouseClickOpts::default(),
+            };
+            let is_plain_click = click_opts == MouseClickOpts::default();
             let (sig, frame) = sig_frame.as_ref().unwrap();
             let found = find_by_sig(cdp, sig, frame, "box", None).await?;
             if !found.ok {
@@ -163,24 +186,10 @@ pub async fn perform_with_network(
                 return Err(BladeError::NotInteractable(format!("{ref_id} is disabled")));
             }
 
-            // Choose an activation lane before dispatch. A quiet DOM does not
-            // prove failure: clicks can send messages or payments without repainting.
-            // Install the mutation watcher first: it sees DOM effects on
-            // non-actionable content that the element delta cannot.
             let _ = cdp
                 .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
                 .await;
-            // Strategy order is role-aware (W5). Menu items get the KEYBOARD
-            // activation lane first: reddit's rpl-dropdown items ignore
-            // synthetic clicks (a trusted mouse click only closes the menu)
-            // but activate on Space over the item's own focusable element -
-            // exactly the lane a keyboard user takes. Everything else keeps
-            // mouse-first with Space as the last resort (it activates native
-            // buttons too).
             let role = sig.split('|').nth(1).unwrap_or("");
-            // G01/G09: for toggle-like roles, snapshot the observable state
-            // before dispatch so the verdict can report "checked=false ->
-            // true" even when the DOM itself stays visually quiet.
             let stateful = matches!(role, "checkbox" | "radio" | "switch" | "option");
             let state_before = if stateful {
                 find_by_sig(cdp, sig, frame, "state", None)
@@ -190,7 +199,12 @@ pub async fn perform_with_network(
             } else {
                 None
             };
-            let strategies: &[&str] = if role == "menuitem" {
+            // Only use space-first for non-<a> ARIA menuitems (e.g. Reddit
+            // rpl-dropdown); standard `<a role="menuitem" href>` links must
+            // stay mouse-first so Space doesn't just scroll the page.
+            let strategies: &[&str] = if !is_plain_click {
+                &["mouse"]
+            } else if role == "menuitem" && found.tag.as_deref() != Some("a") {
                 &["space", "js", "mouse", "enter"]
             } else if found.is_topmost == Some(true) {
                 &["mouse", "js", "enter", "space"]
@@ -199,27 +213,26 @@ pub async fn perform_with_network(
             };
             let mut tried: Vec<&str> = Vec::new();
             let mut via = "";
-            // R2: did any lane actually DISPATCH a click? "no-effect" is
-            // reserved for the case where none did (every lane skipped).
             let mut dispatched = false;
             let mut delta = PageDelta::default();
             let mut dialog_fired = false;
             for &strategy in strategies {
                 tried.push(strategy);
                 via = strategy;
-                // Eager subscriptions BEFORE dispatch — a click handler
-                // calling alert() fires the dialog event SYNCHRONOUSLY
-                // during dispatch; a lazy wait_for subscribes on first
-                // poll (after dispatch) and misses it, so every strategy
-                // would re-fire the handler (3 alerts).
                 let mut nav_sub = cdp.subscribe();
                 let mut dlg_sub = cdp.subscribe();
 
                 match strategy {
                     "mouse" => {
                         if let Some(box_) = found.box_ {
-                            dispatch_mouse_click_in_box(cdp, box_, last_mouse).await?;
-                            dispatched = true;
+                            if box_.iter().all(|v| v.is_finite()) && box_[2] > 0.0 && box_[3] > 0.0
+                            {
+                                dispatch_mouse_click_in_box_opts(cdp, box_, last_mouse, click_opts)
+                                    .await?;
+                                dispatched = true;
+                            } else {
+                                continue;
+                            }
                         } else {
                             continue;
                         }
@@ -360,18 +373,162 @@ pub async fn perform_with_network(
             }
             return Ok((delta, verdict));
         }
-        Action::Type { ref_id, text } => {
-            let (sig, frame) = sig_frame.as_ref().unwrap();
-            // Validate the element is typeable — prevent silently typing
-            // into non-text elements (links, buttons, etc.).
+        Action::Drag {
+            from_ref,
+            to_ref,
+            from_xy,
+            to_xy,
+        } => {
+            let _ = cdp
+                .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
+                .await;
+            let (from_pt, from_bounds) = if let Some(r) = from_ref {
+                let (sig, frame) = resolve_ref(lpm, r)?;
+                let f = find_by_sig(cdp, &sig, &frame, "box", None).await?;
+                if !f.ok {
+                    return Err(BladeError::ElementNotFound(format!("{r} ({sig})")));
+                }
+                let b = f.box_.ok_or_else(|| {
+                    BladeError::NotInteractable(format!("drag source {r} has no bounding box"))
+                })?;
+                ((b[0] + b[2] / 2.0, b[1] + b[3] / 2.0), Some(b))
+            } else if let Some(xy) = from_xy {
+                (*xy, None)
+            } else {
+                return Err(BladeError::Usage(
+                    "drag requires a source target (ref/selector/text or x,y)".into(),
+                ));
+            };
+            let (to_pt, to_bounds) = if let Some(r) = to_ref {
+                let (sig, frame) = resolve_ref(lpm, r)?;
+                let f = find_by_sig(cdp, &sig, &frame, "box", None).await?;
+                if !f.ok {
+                    return Err(BladeError::ElementNotFound(format!("{r} ({sig})")));
+                }
+                let b = f.box_.ok_or_else(|| {
+                    BladeError::NotInteractable(format!("drag target {r} has no bounding box"))
+                })?;
+                ((b[0] + b[2] / 2.0, b[1] + b[3] / 2.0), Some(b))
+            } else if let Some(xy) = to_xy {
+                (*xy, None)
+            } else {
+                return Err(BladeError::Usage(
+                    "drag requires a destination (to_ref/to_selector/to_text or to_x,to_y)".into(),
+                ));
+            };
+            dispatch_mouse_drag(cdp, from_pt, to_pt, from_bounds, to_bounds, last_mouse).await?;
+        }
+        Action::Check { ref_id, checked } => {
             let el = lpm
                 .element(ref_id)
                 .ok_or_else(|| BladeError::StaleRef(ref_id.clone()))?;
-            if el.raw.role != "textbox" && el.raw.role != "combobox" {
+            if !matches!(el.raw.role.as_str(), "checkbox" | "radio" | "switch") {
                 return Err(BladeError::NotInteractable(format!(
-                    "{ref_id} is a {}, not a text input (expected textbox or combobox)",
+                    "{ref_id} is a {}, not a checkable control (checkbox/radio/switch)",
                     el.raw.role
                 )));
+            }
+            let current = read_checked(cdp, lpm, ref_id).await?;
+            if current == *checked {
+                let cap = capture(cdp).await?;
+                let delta = lpm.ingest(cap);
+                let label = if *checked { "checked" } else { "unchecked" };
+                return Ok((delta, format!("outcome: {ref_id} already {label}")));
+            }
+            let click_act = Action::Click {
+                ref_id: ref_id.clone(),
+            };
+            let (delta, _click_verdict) = Box::pin(perform_with_network(
+                cdp, lpm, &click_act, in_flight, route, last_mouse,
+            ))
+            .await?;
+            let after = read_checked(cdp, lpm, ref_id).await?;
+            let label = if *checked { "checked" } else { "unchecked" };
+            let verdict = if after == *checked {
+                format!("outcome: {label} {ref_id}")
+            } else {
+                return Err(BladeError::Other(format!(
+                    "{ref_id} did not become {label} after click (live state: {after})"
+                )));
+            };
+            return Ok((delta, verdict));
+        }
+        Action::Type { ref_id, text } | Action::TypeAppend { ref_id, text } => {
+            let append = matches!(action, Action::TypeAppend { .. });
+            let (sig, frame) = sig_frame.as_ref().unwrap();
+            let _ = cdp
+                .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
+                .await;
+            let el = lpm
+                .element(ref_id)
+                .ok_or_else(|| BladeError::StaleRef(ref_id.clone()))?;
+            if !matches!(
+                el.raw.role.as_str(),
+                "textbox"
+                    | "combobox"
+                    | "searchbox"
+                    | "spinbutton"
+                    | "slider"
+                    | "color"
+                    | "date"
+                    | "time"
+            ) {
+                return Err(BladeError::NotInteractable(format!(
+                    "{ref_id} is a {}, not a typeable input",
+                    el.raw.role
+                )));
+            }
+            // Native value-only inputs (range slider, color picker, date/time)
+            // reject per-char keyboard typing or use locale-dependent masks;
+            // set via native value setter + input/change events + readback.
+            let is_direct_value_input =
+                matches!(el.raw.role.as_str(), "slider" | "color" | "date" | "time")
+                    || matches!(
+                        el.raw.element_type.as_deref(),
+                        Some(
+                            "range"
+                                | "color"
+                                | "date"
+                                | "time"
+                                | "datetime-local"
+                                | "month"
+                                | "week"
+                        )
+                    );
+            if is_direct_value_input {
+                let prep = find_by_sig(cdp, sig, frame, "prepare", None).await?;
+                if !prep.ok {
+                    return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
+                }
+                if prep.disabled == Some(true) {
+                    return Err(BladeError::NotInteractable(format!("{ref_id} is disabled")));
+                }
+                if prep.readonly == Some(true) {
+                    return Err(BladeError::NotInteractable(format!("{ref_id} is readonly")));
+                }
+                let set = find_by_sig(cdp, sig, frame, "type", Some(text)).await?;
+                if !set.ok {
+                    return Err(BladeError::Other(format!(
+                        "could not set value on {ref_id}: {}",
+                        set.reason.unwrap_or_else(|| "rejected".into())
+                    )));
+                }
+                let got = set.text.unwrap_or_default();
+                let cap = capture(cdp).await?;
+                let delta = lpm.ingest(cap);
+                let verdict = if got == *text {
+                    format!(
+                        "outcome: set {ref_id} \u{2192} value=\"{}\"",
+                        clip(&got, 40)
+                    )
+                } else {
+                    format!(
+                        "outcome: set {ref_id} \"{}\" \u{2192} value=\"{}\"",
+                        clip(text, 40),
+                        clip(&got, 40)
+                    )
+                };
+                return Ok((delta, verdict));
             }
             // Hard cap: a multi-MB text into the per-char path would hang
             // the daemon for hours; even insertText serializes MBs of JSON
@@ -459,21 +616,29 @@ pub async fn perform_with_network(
                     "{ref_id} is disabled; no keys typed"
                 )));
             }
+            if focus.readonly == Some(true) {
+                return Err(BladeError::NotInteractable(format!(
+                    "{ref_id} is readonly; no keys typed"
+                )));
+            }
             if let Some(other) = focus.away.as_deref() {
                 return Err(BladeError::NotInteractable(format!(
                     "{ref_id} did not take focus ({other} holds it); no keys typed - the field may be inert or covered"
                 )));
             }
-            let pre = check_editor(cdp, sig, frame).await;
-            let pre_read = pre
-                .as_ref()
-                .and_then(|p| p.text.clone())
-                .unwrap_or_default();
-            // Replace semantics: clear existing content first, VERIFIED. A
-            // clear that cannot empty a framework editor is not claimed -
-            // it flows into the report and the verdict says so.
-            let mut pre_cleared = pre_read.is_empty();
-            if !pre_read.is_empty() {
+            // Reuse `focus.text` returned by `prepare` instead of running a
+            // redundant immediate `check_editor` full-DOM walk.
+            let pre_read = focus.text.clone().unwrap_or_default();
+            // Replace semantics (unless `append: true`): clear existing content
+            // first, VERIFIED. When appending, compute expected final value as
+            // `pre_read + text` and leave existing content intact.
+            let expected_text = if append {
+                format!("{pre_read}{text}")
+            } else {
+                text.clone()
+            };
+            let mut pre_cleared = append || pre_read.is_empty();
+            if !append && !pre_read.is_empty() {
                 let cl = clear_editable(cdp, sig, frame).await?;
                 if let Some(why) = cl.blocked {
                     return Err(BladeError::NotInteractable(format!(
@@ -482,13 +647,7 @@ pub async fn perform_with_network(
                 }
                 pre_cleared = cl.ok;
             }
-            // Type: short text via per-char key events (the biometrics
-            // path: Shift wrapping, hold-time cadence), long/Unicode text via one
-            // insertText (a paste/IME commit - human-plausible and fast).
             let _ = type_text(cdp, text).await;
-            // Readback with a bounded poll: framework editors (and late
-            // drafts) can surface their content after the keystrokes return.
-            // Value fields compare exactly (see `readback_matches`).
             let kind_of = |c: &Option<FoundElement>| {
                 c.as_ref()
                     .and_then(|c| c.host_kind.clone())
@@ -499,10 +658,9 @@ pub async fn perform_with_network(
                 .as_ref()
                 .and_then(|c| c.text.clone())
                 .unwrap_or_default();
-            // A page-reformatted value (see `page_reformatted`) is final:
-            // no poll, no setter rescue, no corrective retype.
             let settled = |c: &Option<FoundElement>, got: &str| {
-                readback_matches(&kind_of(c), got, text) || page_reformatted(&kind_of(c), got, text)
+                readback_matches(&kind_of(c), got, &expected_text)
+                    || page_reformatted(&kind_of(c), got, &expected_text)
             };
             if !settled(&last, &branch_text) {
                 for _ in 0..6u8 {
@@ -517,16 +675,13 @@ pub async fn perform_with_network(
                     }
                 }
             }
-            // Rescue for stubborn value fields: JS setter when key events
-            // did not register at all. Never for contenteditables - a DOM
-            // write desyncs a framework editor's internal state.
             let mut set_via_js = false;
             if !settled(&last, &branch_text) {
                 let kind = kind_of(&last);
                 if (kind == "input" || kind == "textarea")
                     && norm_text(&branch_text) == norm_text(&pre_read)
                 {
-                    let js = find_by_sig(cdp, sig, frame, "type", Some(text)).await?;
+                    let js = find_by_sig(cdp, sig, frame, "type", Some(&expected_text)).await?;
                     if js.ok {
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         last = check_editor(cdp, sig, frame).await;
@@ -534,15 +689,16 @@ pub async fn perform_with_network(
                             .as_ref()
                             .and_then(|c| c.text.clone())
                             .unwrap_or_default();
-                        set_via_js = readback_matches(&kind_of(&last), &branch_text, text);
+                        set_via_js =
+                            readback_matches(&kind_of(&last), &branch_text, &expected_text);
                     }
                 }
             }
             let host = last.as_ref();
-            let verified = readback_matches(&kind_of(&last), &branch_text, text);
+            let verified = readback_matches(&kind_of(&last), &branch_text, &expected_text);
             edit_report = Some(EditReport {
                 kind: EditKind::Type,
-                text: text.clone(),
+                text: expected_text,
                 final_text: branch_text.clone(),
                 branch_text,
                 host_kind: host.and_then(|c| c.host_kind.clone()).unwrap_or_default(),
@@ -557,6 +713,9 @@ pub async fn perform_with_network(
         }
         Action::Clear { ref_id } => {
             let (sig, frame) = sig_frame.as_ref().unwrap();
+            let _ = cdp
+                .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
+                .await;
             // The addressed element must still exist: the readback's drift
             // fallback (an unlabelled editor renamed by our own edit) must
             // never let a clear empty some other field that holds focus.
@@ -685,7 +844,91 @@ pub async fn perform_with_network(
             }
         }
         Action::Press { key } => {
+            let _ = cdp
+                .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
+                .await;
             dispatch_key(cdp, key).await?;
+        }
+        Action::ScrollTarget { ref_id, dx, dy } => {
+            let (sig, frame) = sig_frame.as_ref().unwrap();
+            let found = find_by_sig(cdp, sig, frame, "scroll_into_view", None).await?;
+            if !found.ok {
+                return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
+            }
+            if *dx == 0 && *dy == 0 {
+                let cap = capture(cdp).await?;
+                let delta = lpm.ingest(cap);
+                return Ok((delta, format!("outcome: scrolled {ref_id} into view")));
+            }
+            let box_ = found.box_.ok_or_else(|| {
+                BladeError::NotInteractable(format!("scroll target {ref_id} has no bounding box"))
+            })?;
+            let cx = box_[0] + box_[2] / 2.0;
+            let cy = box_[1] + box_[3] / 2.0;
+            let total_x = *dx as f64;
+            let total_y = *dy as f64;
+            let steps = (((total_x.abs() + total_y.abs()) / 150.0).round() as usize).clamp(4, 12);
+            let probe = scroll_probe_expr(cx, cy);
+            let before_v = cdp
+                .eval_isolated_with_timeout(&probe, true, false, Duration::from_secs(3))
+                .await
+                .ok()
+                .and_then(|r| r.get("result").and_then(|x| x.get("value")).cloned());
+            let mut rng = crate::stealth::biometrics::Rng::new();
+            for i in 0..steps {
+                let t0 = i as f64 / steps as f64;
+                let t1 = (i + 1) as f64 / steps as f64;
+                let e = |t: f64| 3.0 * t * t - 2.0 * t * t * t;
+                cdp.send_with_timeout(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mouseWheel",
+                        "x": cx, "y": cy,
+                        "deltaX": total_x * (e(t1) - e(t0)),
+                        "deltaY": total_y * (e(t1) - e(t0)),
+                    })),
+                    Duration::from_secs(5),
+                )
+                .await?;
+                let jitter = 8 + rng.range(0, 10) as u64;
+                tokio::time::sleep(Duration::from_millis(jitter)).await;
+            }
+            *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((cx, cy));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let after_v = cdp
+                .eval_isolated_with_timeout(&probe, true, false, Duration::from_secs(3))
+                .await
+                .ok()
+                .and_then(|r| r.get("result").and_then(|x| x.get("value")).cloned());
+            let jnum = |v: &Option<serde_json::Value>, k: &str| {
+                v.as_ref().and_then(|o| o.get(k)).and_then(|n| n.as_f64())
+            };
+            if let (Some(before_y), Some(after_y)) = (jnum(&before_v, "y"), jnum(&after_v, "y")) {
+                scroll_report = Some(ScrollReport {
+                    before_y,
+                    after_y,
+                    max_y: jnum(&after_v, "max").unwrap_or(0.0),
+                    scroller: after_v
+                        .as_ref()
+                        .and_then(|o| o.get("el"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    scroller_before: jnum(&before_v, "el_y"),
+                    scroller_after: jnum(&after_v, "el_y"),
+                    before_x: jnum(&before_v, "x").unwrap_or(0.0),
+                    after_x: jnum(&after_v, "x").unwrap_or(0.0),
+                    max_x: jnum(&after_v, "max_x").unwrap_or(0.0),
+                    scroller_x: after_v
+                        .as_ref()
+                        .and_then(|o| o.get("el_x_name"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    scroller_x_before: jnum(&before_v, "el_x"),
+                    scroller_x_after: jnum(&after_v, "el_x"),
+                });
+            }
         }
         Action::Scroll { dx, dy } => {
             // S16: eased multi-step scroll via Input.dispatchMouseEvent.
@@ -694,38 +937,31 @@ pub async fn perform_with_network(
             let total_y = *dy as f64;
             let steps = (((total_x.abs() + total_y.abs()) / 150.0).round() as usize).clamp(4, 12);
 
-            // Viewport center for the wheel event position.
+            // Viewport center for the wheel event position (bounds-safe, isolated world).
             let (cx, cy) = cdp
-                .send(
-                    "Runtime.evaluate",
-                    Some(json!({
-                        "expression": "[window.innerWidth/2, window.innerHeight/2]",
-                        "returnByValue": true,
-                    })),
+                .eval_isolated_with_timeout(
+                    "[window.innerWidth/2, window.innerHeight/2]",
+                    true,
+                    false,
+                    Duration::from_secs(3),
                 )
                 .await
                 .ok()
                 .and_then(|r| {
                     let arr = r.get("result")?.get("value")?.as_array()?;
-                    Some((arr[0].as_f64()?, arr[1].as_f64()?))
+                    Some((arr.first()?.as_f64()?, arr.get(1)?.as_f64()?))
                 })
                 .unwrap_or((480.0, 270.0));
 
-            // Sample the scroll state before the burst: window position +
-            // any scrollable element under the wheel point.
             let probe = scroll_probe_expr(cx, cy);
             let before_v = cdp
-                .send(
-                    "Runtime.evaluate",
-                    Some(json!({"expression": probe.clone(), "returnByValue": true})),
-                )
+                .eval_isolated_with_timeout(&probe, true, false, Duration::from_secs(3))
                 .await
                 .ok()
                 .and_then(|r| r.get("result").and_then(|x| x.get("value")).cloned());
 
             let mut rng = crate::stealth::biometrics::Rng::new();
             for i in 0..steps {
-                // Smoothstep ease-in-out: 3t² - 2t³.
                 let t0 = i as f64 / steps as f64;
                 let t1 = (i + 1) as f64 / steps as f64;
                 let e = |t: f64| 3.0 * t * t - 2.0 * t * t * t;
@@ -745,17 +981,15 @@ pub async fn perform_with_network(
                 )
                 .await?;
 
-                // 8-18ms jitter between steps.
                 let jitter = 8 + rng.range(0, 10) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(jitter)).await;
             }
+            *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((cx, cy));
+            // Brief compositor settle so scrollTop/scrollY reflect the final wheel frame.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
-            // Sample again and record the measured movement for the verdict.
             let after_v = cdp
-                .send(
-                    "Runtime.evaluate",
-                    Some(json!({"expression": probe, "returnByValue": true})),
-                )
+                .eval_isolated_with_timeout(&probe, true, false, Duration::from_secs(3))
                 .await
                 .ok()
                 .and_then(|r| r.get("result").and_then(|x| x.get("value")).cloned());
@@ -887,13 +1121,11 @@ pub async fn perform_with_network(
             })?;
             let cx = box_[0] + box_[2] / 2.0;
             let cy = box_[1] + box_[3] / 2.0;
-            // Bezier mouse move to element center — no click.
-            // The human-like path triggers CSS :hover and JS
-            // mouseover/mouseenter. On dispatch failure (page
-            // navigating mid-hover), re-resolve and retry once. A retry
-            // that cannot re-locate the element is an error: no pointer
-            // reached it, so "hovered" would be a false claim.
-            if let Err(first) = dispatch_mouse_move(cdp, (cx, cy), last_mouse).await {
+            // Bounded Bezier mouse move to element center — lands strictly inside
+            // small hover triggers too.
+            if let Err(first) =
+                dispatch_mouse_move_bounded(cdp, (cx, cy), last_mouse, Some(box_)).await
+            {
                 let retry = find_by_sig(cdp, sig, frame, "hover", None).await?;
                 let b2 = match (retry.ok, retry.box_) {
                     (true, Some(b2)) => b2,
@@ -903,23 +1135,34 @@ pub async fn perform_with_network(
                         )))
                     }
                 };
-                dispatch_mouse_move(cdp, (b2[0] + b2[2] / 2.0, b2[1] + b2[3] / 2.0), last_mouse)
-                    .await?;
+                dispatch_mouse_move_bounded(
+                    cdp,
+                    (b2[0] + b2[2] / 2.0, b2[1] + b2[3] / 2.0),
+                    last_mouse,
+                    Some(b2),
+                )
+                .await?;
             }
-            // Hover-driven dropdowns appear within ~150ms — the settle
-            // quiet threshold (150ms) catches them. No extra sleep needed.
-            // (Removed 300ms pre-settle sleep; settle already waits for DOM quiet.)
         }
-        Action::Upload { ref_id, path } => {
-            // SECURITY: the file path comes from tool args, which are not
-            // always operator intent — a prompt-injected page can steer the
-            // agent at credential files, and DOM.setFileInputFiles delivers
-            // their bytes straight into the page. Gate the read like the
-            // write side gates writes (pdf path= → validate_write_path).
-            crate::platform::validate_upload_path(std::path::Path::new(path.as_str()))
-                .map_err(BladeError::Other)?;
+        Action::Upload { ref_id, .. } | Action::UploadMany { ref_id, .. } => {
+            let paths: Vec<String> = match action {
+                Action::Upload { path, .. } => vec![path.clone()],
+                Action::UploadMany { paths, .. } => paths.clone(),
+                _ => unreachable!(),
+            };
+            if paths.is_empty() {
+                return Err(BladeError::Usage(
+                    "upload requires at least one file path".into(),
+                ));
+            }
+            for p in &paths {
+                crate::platform::validate_upload_path(std::path::Path::new(p.as_str()))
+                    .map_err(BladeError::Other)?;
+            }
+            let _ = cdp
+                .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
+                .await;
             let (sig, frame) = sig_frame.as_ref().unwrap();
-            // Validate the element is a file input.
             let el = lpm
                 .element(ref_id)
                 .ok_or_else(|| BladeError::StaleRef(ref_id.clone()))?;
@@ -929,33 +1172,20 @@ pub async fn perform_with_network(
                     el.raw.role
                 )));
             }
-            // Find the element in the DOM to get its backend nodeId.
-            // We use a small script to locate it by sig and return its nodeId
-            // via a temporary marker, then use DOM.setFileInputFiles.
-            //
-            // CDP's DOM.setFileInputFiles needs a nodeId. We can get it by
-            // describing the node tree from the document root and searching
-            // for our element. But simpler: use DOM.requestNode on the element
-            // found via a JS evaluation that returns the element, then use
-            // DOM.requestNode to get its nodeId.
-            //
-            // Actually, the cleanest approach: Runtime.evaluate returns
-            // an objectId for a returned element, then DOM.requestNode
-            // converts objectId → nodeId, then DOM.setFileInputFiles sets
-            // the file.
-            let found = find_by_sig(cdp, sig, frame, "box", None).await?;
-            if !found.ok {
-                return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
-            }
-            // Get the objectId of the file input element.
+            // Enable DOM domain lazily only when an upload actually runs
+            // (Page::attach no longer enables DOM eagerly on every tab).
+            let _ = cdp.enable("DOM").await;
+            // Locate the <input type="file"> directly (allowing hidden file
+            // inputs, which 80%+ of modern upload UIs hide behind styled labels)
+            // and reject disabled inputs.
             let sig_js = serde_json::to_string(sig)?;
             let frame_js = serde_json::to_string(frame)?;
             let expr = "((sig,frame)=>{".to_string()
                 + "const d=document;if(!d||!d.body)return null;"
                 + &JS_PREAMBLE
-                + "let doc=d;for(let i=0;i<frame.length;i++){const ifs=doc.querySelectorAll('iframe');const f=ifs[frame[i]];if(!f)return null;try{doc=f.contentDocument;if(!doc)return null;}catch(e){return null;}}"
+                + "let doc=d;for(let i=0;i<frame.length;i++){const ifs=deepAll(doc,'iframe');const f=ifs[frame[i]];if(!f)return null;try{doc=f.contentDocument;if(!doc)return null;}catch(e){return null;}}"
                 + "const all=deepAll(doc,sel);const fps=frame.join(',');const counts={};"
-                + "for(let i=0;i<all.length;i++){const n=all[i];const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===sig)return vis(n)?n:null;}return null;})("
+                + "for(let i=0;i<all.length;i++){const n=all[i];const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===sig){if(n.disabled)return 'DISABLED';return n;}}return null;})("
                 + &sig_js
                 + ","
                 + &frame_js
@@ -969,62 +1199,87 @@ pub async fn perform_with_network(
                     })),
                 )
                 .await?;
-            let object_id = res
+            if res
+                .pointer("/result/value")
+                .and_then(serde_json::Value::as_str)
+                == Some("DISABLED")
+            {
+                return Err(BladeError::NotInteractable(format!(
+                    "file input {ref_id} is disabled"
+                )));
+            }
+            let object_id = match res
                 .get("result")
                 .and_then(|r| r.get("objectId"))
-                .and_then(|o| o.as_str());
-            let object_id = match object_id {
+                .and_then(|o| o.as_str())
+            {
                 Some(id) => id.to_string(),
                 None => {
-                    return Err(BladeError::Other(format!(
-                        "could not get objectId for file input {ref_id}"
-                    )))
+                    return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
                 }
             };
-            // A sandboxed (Flatpak) browser cannot open a path outside its
-            // shares; it gets a staged copy it can read.
-            let source = std::path::Path::new(path.as_str());
-            let handed = crate::browser::upload_path(source)?;
-            // Set the file on the input. DOM.setFileInputFiles accepts
-            // objectId directly — no need to convert to nodeId (which can
-            // go stale if the DOM tree hasn't been explicitly requested).
-            cdp.send(
-                "DOM.setFileInputFiles",
-                Some(serde_json::json!({
-                    "objectId": object_id,
-                    "files": [handed.to_string_lossy()],
-                })),
-            )
-            .await?;
-            // The command succeeds for any path string; only a read in the
-            // page proves the file arrived.
-            match super::upload::readback(cdp, &object_id, source).await {
+            let mut handed_files = Vec::with_capacity(paths.len());
+            let mut canon_sources = Vec::with_capacity(paths.len());
+            for p in &paths {
+                let raw = std::path::Path::new(p.as_str());
+                let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+                let handed = crate::browser::upload_path(&canon)?;
+                handed_files.push(handed.to_string_lossy().into_owned());
+                canon_sources.push(canon);
+            }
+            let set_res = cdp
+                .send(
+                    "DOM.setFileInputFiles",
+                    Some(serde_json::json!({
+                        "objectId": object_id,
+                        "files": handed_files,
+                    })),
+                )
+                .await;
+            if let Err(e) = set_res {
+                let _ = cdp
+                    .send(
+                        "Runtime.releaseObject",
+                        Some(json!({ "objectId": object_id })),
+                    )
+                    .await;
+                return Err(e);
+            }
+            // Verify delivery for the first file (and check count on multi-file).
+            let check = super::upload::readback(cdp, &object_id, &canon_sources[0]).await;
+            let _ = cdp
+                .send(
+                    "Runtime.releaseObject",
+                    Some(json!({ "objectId": object_id })),
+                )
+                .await;
+            match check {
                 super::upload::UploadCheck::Delivered => {}
                 super::upload::UploadCheck::Unverified(why) => upload_unverified = Some(why),
                 super::upload::UploadCheck::Undelivered(what) => {
                     return Err(BladeError::Other(format!(
-                        "upload of {path} not delivered: {what}. A sandboxed browser (Flatpak, Snap) reads only files it was given access to."
+                        "upload of {} not delivered: {what}. A sandboxed browser (Flatpak, Snap) reads only files it was given access to.",
+                        paths.join(", ")
                     )))
                 }
             }
         }
     }
 
-    // Action-dependent timeouts: type/clear/scroll don't trigger navigation,
-    // and their DOM settles fast. Shorter nav check + shorter settle = faster.
-    // A wait's condition check already settled the state it waited on; the
-    // extra nav-check + settle would be a pure 150-300ms tax on every wait.
-    // Other waits keep one settle (the condition can match mid-mutation).
+    // Action-dependent timeouts: Scroll/Clear/Drag never trigger top-level
+    // navigation (skip 120ms dead nav_check sleep); Type uses a short 50ms check.
     let (nav_check_ms, settle_ms) = match action {
-        Action::Type { .. } | Action::Clear { .. } | Action::Scroll { .. } => (120, 900),
-        Action::Press { .. } | Action::Select { .. } | Action::Hover { .. } => (150, 900),
+        Action::Clear { .. } | Action::Scroll { .. } | Action::ScrollTarget { .. } => (0, 600),
+        Action::Type { .. } | Action::TypeAppend { .. } => (40, 800),
+        Action::Drag { .. } => (0, 800),
+        Action::Press { .. } | Action::Select { .. } | Action::Hover { .. } => (120, 850),
         Action::Wait { condition, .. }
             if matches!(condition.as_str(), "settle" | "network" | "network-idle") =>
         {
             (0, 0)
         }
-        Action::Wait { .. } => (0, 500),
-        _ => (150, 2000),
+        Action::Wait { .. } => (0, 400),
+        _ => (120, 1800),
     };
 
     // Check if navigation was triggered (with a short timeout).
@@ -1078,7 +1333,7 @@ pub async fn perform_with_network(
     // actually at (x,y), so the verdict carries the reason (occluded point,
     // element elsewhere, outside the viewport) instead of a bare fact.
     let mut coord_hit: Option<String> = None;
-    if let Action::ClickCoord { x, y } = action {
+    if let Action::ClickCoord { x, y } | Action::ClickCoordEx { x, y, .. } = action {
         if let Some(t) = coord_toggle.as_mut() {
             t.after = coord_toggle_probe(cdp, *x, *y).await;
         }

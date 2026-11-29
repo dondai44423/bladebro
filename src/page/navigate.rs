@@ -38,7 +38,8 @@ impl Page {
         // (N navigations = N document_start scripts). Locale changes are
         // handled by apply_domain_profile swapping the registration.
         // S11: apply per-domain stealth settings from ~/.blade/profiles.json.
-        self.apply_domain_profile(url).await;
+        let target = with_scheme(url);
+        self.apply_domain_profile(&target).await;
         // Reset isolated world on navigation — old context is destroyed.
         self.reset_isolated();
         // Reset previous navigation's HTTP document status so non-HTTP targets
@@ -49,7 +50,7 @@ impl Page {
         // Stored block configs apply ONLY when no explicit session block override
         // is active, and revert cleanly to `none` when leaving for a domain
         // without a stored config (never leaking domain A's rules onto domain B).
-        let domain = crate::knowledge::domain_from_url(url);
+        let domain = crate::knowledge::domain_from_url(&target);
         let (stored_block, learned_settle, is_chirpy, domain_risk) = self
             .knowledge
             .as_ref()
@@ -85,10 +86,10 @@ impl Page {
                 eprintln!("[nav-timing] {label}: {:?}", _nav_t.elapsed());
             }
         };
-        let wait = self
-            .cdp
-            .wait_for("Page.frameNavigated", Duration::from_secs(10));
-        let target = with_scheme(url);
+        // Subscribe BEFORE Page.navigate and filter strictly to main-frame
+        // `Page.frameNavigated` events (parentId absent) so active ad/widget
+        // child iframes on the old document never short-circuit main navigation.
+        let mut nav_sub = self.cdp.subscribe();
         let nav_res = self
             .cdp
             .send("Page.navigate", Some(serde_json::json!({ "url": &target })))
@@ -125,7 +126,41 @@ impl Page {
         let nav_event = if same_document {
             None
         } else {
-            Some(tokio::time::timeout(grace, wait).await)
+            let expected_loader = if nav_error.is_none() {
+                loader_id.clone()
+            } else {
+                None
+            };
+            Some(
+                tokio::time::timeout(grace, async move {
+                    loop {
+                        match nav_sub.recv().await {
+                            Ok(ev) if ev.method == "Page.frameNavigated" => {
+                                let frame = ev.params.get("frame");
+                                let is_main = frame.and_then(|f| f.get("parentId")).is_none();
+                                if !is_main {
+                                    continue;
+                                }
+                                if let Some(ref want_lid) = expected_loader {
+                                    let got_lid = frame
+                                        .and_then(|f| f.get("loaderId"))
+                                        .and_then(Value::as_str);
+                                    if got_lid.is_some() && got_lid != Some(want_lid.as_str()) {
+                                        continue;
+                                    }
+                                }
+                                return Ok::<_, BladeError>(ev);
+                            }
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                return Err(BladeError::Closed);
+                            }
+                        }
+                    }
+                })
+                .await,
+            )
         };
         _t("frameNavigated");
         if matches!(nav_event, Some(result) if !matches!(result, Ok(Ok(_)))) {
@@ -198,20 +233,9 @@ impl Page {
             let _ = re_settle(&self.cdp).await;
         }
         _t("settle");
-        // Knowledge: learn this domain's real settle duration (only when it
-        // finished early — a cap timeout is not a settle sample) and whether
-        // its network drain plateaued on persistent background connections.
-        if !domain.is_empty() {
-            let elapsed = _settle_t.elapsed().as_millis() as u64;
-            if let Some(kb) = self.knowledge.as_ref() {
-                if let Ok(mut kb) = kb.lock() {
-                    if elapsed + 150 < settle_cap {
-                        kb.update_timing(&domain, elapsed);
-                    }
-                    kb.record_net_drain(&domain, settle_report.net_plateaued);
-                }
-            }
-        }
+        // Track settle duration to record under the final post-redirect domain
+        // after recapture (instead of crediting e.g. t.co or bit.ly).
+        let settle_elapsed_ms = _settle_t.elapsed().as_millis() as u64;
         // M4+M6: Check for consent banners and block pages after navigation.
         // Knowledge-base integration: fused single-round-trip stored selector
         // + fallback ladder, downgrading stale stored selectors when missed.
@@ -225,6 +249,11 @@ impl Page {
                 .await
                 .unwrap_or_default();
         let consent = consent_outcome.matched;
+        if consent.is_some() {
+            // Brief settle after clicking a consent button so overlays/reloads
+            // finish before block detection & recapture.
+            let _ = re_settle(&self.cdp).await;
+        }
         let blocked = detect_block(&self.cdp).await.unwrap_or(None);
         // JS challenge handling: many anti-bot systems (Reddit, Cloudflare)
         // serve a JS challenge page that a real browser solves automatically.
@@ -365,6 +394,9 @@ impl Page {
                             .unwrap_or(200)
                             % 350;
                     tokio::time::sleep(Duration::from_millis(jitter)).await;
+                    let reload_wait = self
+                        .cdp
+                        .wait_for("Page.frameNavigated", Duration::from_secs(10));
                     let _ = self
                         .cdp
                         .send(
@@ -372,6 +404,7 @@ impl Page {
                             Some(serde_json::json!({ "ignoreCache": false })),
                         )
                         .await;
+                    let _ = reload_wait.await;
                     let _ = wait_for_load(&self.cdp, Duration::from_secs(10)).await;
                     let _ = wait_for_settle_with_network(
                         &self.cdp,
@@ -400,47 +433,57 @@ impl Page {
             }
             other => other.map(String::from),
         };
-        // Knowledge: persist what this domain does to us — a real block wall
-        // counts in stats and raises risk (resetting clean streak); a solved JS
-        // challenge records the solve and marks medium risk; a clean load feeds
-        // the gradual decay streak so one-time cold-profile walls recover.
-        if !domain.is_empty() {
+        _t("consent/block");
+        let r = self.recapture().await.map(|d| landed(d, from_unanswered));
+        _t("recapture");
+        // Use the final post-redirect domain when available so shorteners and
+        // redirects credit timing, consent, risk, and visits to the destination.
+        let learn_domain = {
+            let post = crate::knowledge::domain_from_url(self.lpm.url());
+            if !post.is_empty() {
+                post
+            } else {
+                domain.clone()
+            }
+        };
+        // Batch all post-navigation knowledge updates into a single lock.
+        if !learn_domain.is_empty() {
             if let Some(kb) = self.knowledge.as_ref() {
                 if let Ok(mut kb) = kb.lock() {
+                    if settle_elapsed_ms + 150 < settle_cap {
+                        kb.update_timing(&learn_domain, settle_elapsed_ms);
+                    }
+                    kb.record_net_drain(&learn_domain, settle_report.net_plateaued);
                     if let Some(ref bt) = blocked {
                         kb.record_block_detected();
-                        kb.record_block(&domain, crate::knowledge::vendor_risk(bt));
+                        kb.record_block(&learn_domain, crate::knowledge::vendor_risk(bt));
                     } else if challenge_seen {
                         kb.record_challenge_solved();
-                        kb.record_block(&domain, crate::knowledge::BotRiskLevel::Medium);
+                        kb.record_block(&learn_domain, crate::knowledge::BotRiskLevel::Medium);
                     } else {
-                        kb.record_clean_visit(&domain);
+                        kb.record_clean_visit(&learn_domain);
                     }
-                    self.current_domain_risk = kb.get_bot_risk(&domain);
-                }
-            }
-        }
-        // Learn from successful consent dismissal (only specific selectors, not "generic").
-        // If a stored selector missed and the generic pass had to dismiss the live
-        // banner instead, downgrade the stale stored selector's confidence.
-        if let Some(ref result) = consent {
-            if !domain.is_empty() {
-                if let Some(kb) = self.knowledge.as_ref() {
-                    if let Ok(mut kb) = kb.lock() {
+                    self.current_domain_risk = kb.get_bot_risk(&learn_domain);
+                    if let Some(ref result) = consent {
                         if result == "generic" {
                             if consent_outcome.stored_missed {
-                                kb.downgrade_consent(&domain);
+                                kb.downgrade_consent(&learn_domain);
                             }
                             kb.record_consent_dismissed();
                         } else if !result.is_empty() {
-                            kb.learn_consent_result(&domain, result);
+                            kb.learn_consent_result(&learn_domain, result);
                             kb.record_consent_dismissed();
                         }
                     }
+                    kb.record_visit(&learn_domain);
+                    kb.record_navigation();
                 }
             }
-            if let Ok(mut a) = self.ambient.lock() {
-                a.push(format!(
+        }
+        if let Some(ref result) = consent {
+            attach::push_ambient_capped(
+                &self.ambient,
+                format!(
                     "consent: {} ({})",
                     if std::env::var("BLADE_CONSENT").unwrap_or_else(|_| "reject".into())
                         != "accept"
@@ -450,29 +493,15 @@ impl Page {
                         "accepted"
                     },
                     result
-                ));
-            }
+                ),
+            );
         }
         if let Some(ref bt) = blocked {
-            if let Ok(mut a) = self.ambient.lock() {
-                a.push(format!("blocked: {}", bt));
-                for step in crate::page::perception::remediation_ladder(bt) {
-                    a.push(format!("  remediation: {}", step));
-                }
+            attach::push_ambient_capped(&self.ambient, format!("blocked: {}", bt));
+            for step in crate::page::perception::remediation_ladder(bt) {
+                attach::push_ambient_capped(&self.ambient, format!("  remediation: {}", step));
             }
         }
-        // Record visit + navigation for this domain.
-        if !domain.is_empty() {
-            if let Some(kb) = self.knowledge.as_ref() {
-                if let Ok(mut kb) = kb.lock() {
-                    kb.record_visit(&domain);
-                    kb.record_navigation();
-                }
-            }
-        }
-        _t("consent/block");
-        let r = self.recapture().await.map(|d| landed(d, from_unanswered));
-        _t("recapture");
         // P1: query parameters the caller asked for that the final URL does not
         // carry. Sites silently rewrite their own URLs (Amazon drops rh=p_36,
         // search engines strip filters); the page then renders happily and the
@@ -589,13 +618,10 @@ impl Page {
             // a swapped locale with a stale header is a cross-layer
             // mismatch fingerprint. No locale: both overrides cleared.
             let (locale_params, headers) = match want.locale.as_deref() {
-                Some(locale) => {
-                    let base = locale.split('-').next().unwrap_or(locale);
-                    (
-                        serde_json::json!({ "locale": locale }),
-                        serde_json::json!({ "Accept-Language": format!("{locale},{base};q=0.9") }),
-                    )
-                }
+                Some(locale) => (
+                    serde_json::json!({ "locale": locale }),
+                    serde_json::json!({ "Accept-Language": attach::accept_language_header(locale) }),
+                ),
                 None => (serde_json::json!({}), serde_json::json!({})),
             };
             let applied = self
@@ -644,6 +670,15 @@ impl Page {
                 Err(e) => eprintln!("[bladebro] WARNING: locale swap injection failed: {e}"),
             }
         }
+        // Keep the live worker/OOPIF auto-attach handler in sync with the
+        // latest locale, timezone, and scripts so newly spawned child realms
+        // never drift from the main frame.
+        if let Ok(mut cfg) = self.auto_attach_cfg.write() {
+            cfg.tz = self.emulation.tz.clone();
+            cfg.locale = self.emulation.locale.clone();
+            cfg.worker_script = crate::stealth::worker_gl_spoof(self.active_locale.as_deref());
+            cfg.full_script = crate::stealth::full_script();
+        }
     }
 }
 
@@ -651,8 +686,8 @@ impl Page {
 /// override: the browser's own value).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Emulation {
-    tz: Option<String>,
-    locale: Option<String>,
+    pub(crate) tz: Option<String>,
+    pub(crate) locale: Option<String>,
 }
 
 impl Emulation {
@@ -753,11 +788,12 @@ struct DomainProfile {
 
 type ProfilesCacheKey = (std::path::PathBuf, Option<(u64, u64)>);
 type ProfilesMap = std::collections::HashMap<String, DomainProfile>;
+type ProfilesCacheEntry = Option<(ProfilesCacheKey, std::sync::Arc<ProfilesMap>)>;
 
 /// Mtime+size cached loader for `~/.blade/profiles.json`: avoids blocking
 /// disk read + JSON parse on every navigation while reflecting edits instantly.
-fn load_domain_profiles_cached(path: &std::path::Path) -> ProfilesMap {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(ProfilesCacheKey, ProfilesMap)>>> =
+fn load_domain_profiles_cached(path: &std::path::Path) -> std::sync::Arc<ProfilesMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProfilesCacheEntry>> =
         std::sync::OnceLock::new();
     let stamp = std::fs::metadata(path).ok().map(|m| {
         let mtime = m
@@ -773,20 +809,20 @@ fn load_domain_profiles_cached(path: &std::path::Path) -> ProfilesMap {
     if let Ok(guard) = cell.lock() {
         if let Some((cached_key, map)) = guard.as_ref() {
             if *cached_key == key {
-                return map.clone();
+                return std::sync::Arc::clone(map);
             }
         }
     }
-    let parsed: ProfilesMap = if stamp.is_some() {
+    let parsed = std::sync::Arc::new(if stamp.is_some() {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     } else {
         ProfilesMap::new()
-    };
+    });
     if let Ok(mut guard) = cell.lock() {
-        *guard = Some((key, parsed.clone()));
+        *guard = Some((key, std::sync::Arc::clone(&parsed)));
     }
     parsed
 }

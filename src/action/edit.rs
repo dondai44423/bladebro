@@ -87,20 +87,34 @@ pub(super) fn readback_matches(host_kind: &str, got: &str, want: &str) -> bool {
     if matches!(host_kind, "input" | "textarea") {
         got == want
     } else {
-        norm_text(got) == norm_text(want)
+        let ng = norm_text(got);
+        let nw = norm_text(want);
+        if ng.is_empty() && !want.is_empty() && nw.is_empty() {
+            // Typing pure spaces into a CE that stayed empty must not read as verified.
+            return !got.is_empty();
+        }
+        ng == nw
     }
 }
 
-/// A value field holds the typed words with different whitespace: the page
-/// trimmed or reformatted the input. Waiting, a JS rewrite or a retype
-/// cannot change that - the page does it again - and each retry repeats
-/// every keystroke and input event (autocomplete queries). The verdict
-/// reports it as "whitespace differs".
+/// A value field holds the typed content with different whitespace or mask
+/// formatting (trimmed whitespace, uppercase promo codes, phone/card masks).
 pub(super) fn page_reformatted(host_kind: &str, got: &str, want: &str) -> bool {
-    matches!(host_kind, "input" | "textarea")
-        && got != want
-        && !norm_text(got).is_empty()
-        && norm_text(got) == norm_text(want)
+    if !matches!(host_kind, "input" | "textarea") || got == want || norm_text(got).is_empty() {
+        return false;
+    }
+    if norm_text(got) == norm_text(want) {
+        return true;
+    }
+    let alnum = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let ag = alnum(got);
+    let aw = alnum(want);
+    !aw.is_empty() && ag == aw
 }
 
 /// Readback of the effective editing host via the "check" mode. `None`
@@ -301,24 +315,21 @@ pub(super) async fn js_select_all(
 /// commit - human-plausible and fast). Returns true when a dispatch path
 /// reported success; the readback remains the authority on what landed.
 pub(super) async fn type_text(cdp: &CdpSession, text: &str) -> bool {
-    const PER_CHAR_MAX: usize = 120;
-    let mut typed = false;
+    const PER_CHAR_MAX: usize = 80;
     // VK 229 without an IME commit acknowledges the key events but inserts
-    // nothing. Commit Unicode natively, including combining/emoji sequences;
-    // never repair it with a DOM setter that desyncs framework editors.
+    // nothing. Commit Unicode or long text natively via Input.insertText;
+    // short ASCII text uses humanized per-char key events.
     if text.is_ascii() && text.len() <= PER_CHAR_MAX {
-        typed = type_per_char(cdp, text).await;
+        if type_per_char(cdp, text).await {
+            return true;
+        }
+        // Only fall back to insertText on failure if nothing was partially typed
+        // (or let finalize_edit's clear+retype handle partial strings safely).
+        return false;
     }
-    if !typed {
-        typed = cdp
-            .send("Input.insertText", Some(json!({ "text": text })))
-            .await
-            .is_ok();
-    }
-    if !typed {
-        let _ = type_per_char(cdp, text).await;
-    }
-    typed
+    cdp.send("Input.insertText", Some(json!({ "text": text })))
+        .await
+        .is_ok()
 }
 
 /// Post-settle finalization for editor actions: one last readback of the

@@ -954,14 +954,14 @@ fn truncated_delta_counts_the_elements_it_cut() {
     let view = lpm.compress_delta(&d, head(&full, 3) + 1, 0);
     assert_eq!(more(&view), "\u{2026}(2 more)", "{view}");
 
-    // Title changed (three header lines) and only the headers fit: the
-    // single element is the one that was cut.
+    // Title changed (two header lines: Page + title →) and only the headers fit:
+    // the single element is the one that was cut.
     let mut lpm = LivePageModel::new();
     lpm.ingest(titled("https://x.test/", "Old title", els(1)));
     let d = lpm.ingest(titled("https://x.test/", "New title", els(1)));
     assert!(d.title_changed);
     let full = lpm.compress_delta(&d, 100_000, 0);
-    let view = lpm.compress_delta(&d, head(&full, 3) + 1, 0);
+    let view = lpm.compress_delta(&d, head(&full, 2) + 1, 0);
     assert_eq!(more(&view), "\u{2026}(1 more)", "{view}");
 
     // Large page (diff view): 20 added, a title line, room for two.

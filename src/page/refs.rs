@@ -297,7 +297,7 @@ fn diff_state_opt(prev: Option<&StateProbe>, el: &RawElement) -> Option<StateCha
 }
 
 fn diff_state(prev: &StateProbe, el: &RawElement) -> Option<StateChange> {
-    let value_changed = prev.value != el.value && el.value.is_some();
+    let value_changed = prev.value != el.value && (el.value.is_some() || prev.value.is_some());
     let disabled_changed = prev.disabled != el.disabled;
     let checked_changed = prev.checked != el.checked;
     if !value_changed && !disabled_changed && !checked_changed {
@@ -305,7 +305,7 @@ fn diff_state(prev: &StateProbe, el: &RawElement) -> Option<StateChange> {
     }
     Some(StateChange {
         value: if value_changed {
-            el.value.clone()
+            Some(el.value.clone().unwrap_or_default())
         } else {
             None
         },

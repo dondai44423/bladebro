@@ -150,7 +150,14 @@ impl Page {
                 .await;
         }
         match crate::stealth::apply_stealth(&self.cdp, self.active_locale.as_deref()).await {
-            Ok(id) => self.stealth_script_id = Some(id),
+            Ok(id) => {
+                self.stealth_script_id = Some(id);
+                if let Ok(mut cfg) = self.auto_attach_cfg.write() {
+                    cfg.worker_script =
+                        crate::stealth::worker_gl_spoof(self.active_locale.as_deref());
+                    cfg.full_script = crate::stealth::full_script();
+                }
+            }
             Err(e) => eprintln!("[stealth] WARNING: GL injection rebuild failed: {e}"),
         }
     }

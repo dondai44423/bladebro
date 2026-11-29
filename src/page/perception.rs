@@ -150,19 +150,36 @@ impl SelectOptions {
     /// Returns `(tokens, hidden)` — `hidden` is how many options exist beyond
     /// the ones shown.
     pub fn tokens(&self, max: usize) -> (Vec<String>, usize) {
+        let fmt = |t: &str, v: &str| -> Option<String> {
+            match (t.is_empty(), v.is_empty() || v == t) {
+                (true, true) => None,
+                (true, false) => Some(format!("={v}")),
+                (false, true) => Some(t.to_string()),
+                (false, false) => Some(format!("{t}={v}")),
+            }
+        };
+        let sel_idx = usize::try_from(self.sel).ok();
+        let sel_beyond = sel_idx.is_some_and(|idx| idx >= max && idx < self.items.len());
+        let take_n = if sel_beyond && max > 1 { max - 1 } else { max };
         let mut out = Vec::new();
-        for (i, (t, v)) in self.items.iter().take(max).enumerate() {
-            let base = match (t.is_empty(), v.is_empty() || v == t) {
-                (true, true) => continue, // nothing on either side to show
-                (true, false) => format!("={v}"),
-                (false, true) => t.clone(),
-                (false, false) => format!("{t}={v}"),
+        for (i, (t, v)) in self.items.iter().take(take_n).enumerate() {
+            let Some(base) = fmt(t, v) else {
+                continue;
             };
             out.push(if i as i64 == self.sel {
                 format!("»{base}")
             } else {
                 base
             });
+        }
+        // Always surface the currently selected option even when it sits past
+        // the display cap (e.g. country #185 in a 200-option <select>).
+        if sel_beyond {
+            if let Some((t, v)) = sel_idx.and_then(|idx| self.items.get(idx)) {
+                if let Some(base) = fmt(t, v) {
+                    out.push(format!("»{base}"));
+                }
+            }
         }
         let hidden = self.total.saturating_sub(out.len());
         (out, hidden)
@@ -234,7 +251,7 @@ impl PageCapture {
 /// `role()` collapses every label that does NOT proxy for a hidden
 /// checkbox/radio to `'hidden'`, so only genuine proxies survive the
 /// universe in every consumer (capture, find, sig, marks, eval-with-ref).
-pub const JS_SELECTOR: &str = r#"a[href], button, input, select, textarea, summary, [contenteditable=""], [contenteditable="true"], [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="switch"], [role="textbox"], [role="combobox"], [onclick], [role="option"], label"#;
+pub const JS_SELECTOR: &str = r#"a[href], area[href], button, input, select, textarea, summary, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="switch"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="slider"], [role="spinbutton"], [role="treeitem"], [popovertarget], [onclick], [role="option"], label"#;
 
 /// Visibility check: returns false for zero-size, display:none, visibility:hidden, opacity:0.
 pub const JS_VIS_FN: &str = include_str!("js/vis_fn.js");
@@ -386,7 +403,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // vis work. Reachable via see find= or self-heal (click scrolls).
         + "const rect=n.getBoundingClientRect();"
         + "const ay=rect.y+oy;"
-        + "if(ay+rect.height<-VM||ay>VH+VM)continue;"
+        + "if(rect.height>0&&(ay+rect.height<-VM||ay>VH+VM))continue;"
         // Pending-mount capture (W3): an editable control that is CONNECTED
         // but not rendered - the empty-computed-style signature of a light
         // child not assigned to any slot (site components mid-hydration,
@@ -394,17 +411,23 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // ancestor and surface it with pending:true so the agent knows the
         // control exists and is coming (it cannot be clicked yet). Capped:
         // the class is transient and must never flood the model.
-        + "if(!vis(n)){"
+        + "if(!vis(n,rect)){"
         + "if(pendN<5&&r==='textbox'){try{var _pd='';try{_pd=getComputedStyle(n).display;}catch(_e){}"
         + "if(_pd===''){var _anc=n,_ab=null;for(var _ai=0;_ai<8&&_anc;_ai++){var _ar=null;try{_ar=_anc.getBoundingClientRect();}catch(_e2){}if(_ar&&_ar.width>0&&_ar.height>0){_ab=_ar;break;}_anc=_anc.parentElement||(_anc.getRootNode&&_anc.getRootNode().host)||null;}"
-        + "if(_ab){var _ayp=_ab.y+oy;if(_ayp+_ab.height>=-VM&&_ayp<=VH+VM){var _pnm=name(n,true);if(_pnm){"
+        + "if(_ab){var _ayp=_ab.y+oy;if(_ayp+_ab.height>=-VM&&_ayp<=VH+VM){var _pnm=snm||(n.tagName==='INPUT'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');if(_pnm){"
         + "var _pkids=n.children&&n.children.length?Array.from(n.children).slice(0,3).map(function(c){return c.tagName.toLowerCase();}).join(','):'';"
         + "var _pcst=(n.type||'')+','+(n.name||'')+','+(n.getAttribute('data-testid')||'');"
         + "var _pfp=fnv(nc(n)+','+n.tagName.toLowerCase()+','+_pkids+'|'+_pcst);pendN++;"
         + "out.push({tag:n.tagName.toLowerCase(),role:r,name:_pnm,type:n.type||null,value:null,disabled:false,checked:null,href:null,placeholder:n.placeholder||null,required:false,haspopup:false,landmark:landmarkOf(n),box:[Math.round(_ab.x+ox)||0,Math.round(_ab.y+oy)||0,Math.round(_ab.width)||0,Math.round(_ab.height)||0],sig:fps+'|'+r+'|'+snm+'|'+rank,fingerprint:_pfp,shadow:n.getRootNode()!==doc,frame:fp,ctx:ctxOf(n),pending:true});"
         + "}}}}}catch(_e3){}}"
         + "continue;}"
-        + "const nm=name(n,true);"
+        // Avoid calling name(n,true) twice: snm is already computed with includeValue=false,
+        // and includeValue only activates when snm is empty on an <input>.
+        + "const nm=snm||(n.tagName==='INPUT'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');"
+        + "const lpc=lp(n)||n;"
+        + "const _ac=lpc.getAttribute&&lpc.getAttribute('aria-checked');"
+        + "const _chk=(r==='checkbox'||r==='radio'||r==='switch')?(_ac!=null?_ac==='true':!!lpc.checked):null;"
+        + "const _dis=!!lpc.disabled||(lpc.getAttribute&&lpc.getAttribute('aria-disabled')==='true')||(n.getAttribute&&n.getAttribute('aria-disabled')==='true');"
         // Structural identity fingerprint (D48): hash of ancestor chain +
         // tag + first children + identity attrs. Survives re-renders that
         // keep structure but change text/class values (React, Vue, Angular).
@@ -413,9 +436,9 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "const _cust=(n.type||'')+','+(n.name||'')+','+(n.getAttribute('data-testid')||'');"
         + "const _fp=fnv(nc(n)+','+n.tagName.toLowerCase()+','+_kids+'|'+_cust);"
         + "out.push({tag:n.tagName.toLowerCase(),role:r,name:nm,type:n.type||null,"
-        + "value:n.isContentEditable?((n.innerText||n.textContent||'').replace(/\\s+/g,' ').trim().slice(0,200)||null):(n.value&&n.value.length<=200?n.value:null),"
-        + "disabled:!!((lp(n)||n).disabled),"
-        + "checked:(r==='checkbox'||r==='radio')?!!((lp(n)||n).checked):null,"
+        + "value:n.isContentEditable?((n.innerText||n.textContent||'').replace(/\\s+/g,' ').trim().slice(0,200)||null):(typeof n.value==='string'&&n.value.length>0?n.value.slice(0,200):null),"
+        + "disabled:_dis,"
+        + "checked:_chk,"
         // An SVG <a href> matches `a[href]`, but its `.href` is an
         // SVGAnimatedString object, not a string: returned by value it
         // serialized as `{}` and failed the WHOLE capture ("invalid type:
@@ -433,7 +456,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "shadow:n.getRootNode()!==doc,"
         + "frame:fp,ctx:ctxOf(n),pending:false});"
         + "}"
-        + "const ifs=doc.querySelectorAll('iframe');"
+        + "const ifs=deepAll(doc,'iframe');"
         + "for(let i=0;i<ifs.length;i++){"
         + "try{const fdoc=ifs[i].contentDocument;if(fdoc&&fdoc.body){"
         + "const ir=ifs[i].getBoundingClientRect();"

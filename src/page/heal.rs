@@ -55,6 +55,18 @@ impl Page {
                 self.lpm.url()
             )));
         } else if let Some((sig, role, name)) = self.lpm.graveyard_lookup(ref_id) {
+            // Guard graveyard heals against async page navigations just like
+            // live refs: never silently rebind a graveyard ref onto a new URL.
+            let model_url = self.lpm.url();
+            if !model_url.is_empty() {
+                let live_url = super::navigate::eval_location_href(&self.cdp).await;
+                if !live_url.is_empty() && !same_page_url(&live_url, model_url) {
+                    return Err(crate::error::BladeError::StaleRef(format!(
+                        "{ref_id} ({role} \"{}\") was from a previous page ({model_url}) and is invalid after navigation to {live_url} — run see to get fresh refs",
+                        crate::page::model::truncate_pub(&name, 40)
+                    )));
+                }
+            }
             (role, name, Some(sig))
         } else {
             // Never-seen ref — let the normal StaleRef path handle it.

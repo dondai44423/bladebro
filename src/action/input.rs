@@ -10,9 +10,29 @@ use crate::cdp::CdpSession;
 use crate::error::{BladeError, Result};
 use crate::stealth::biometrics::gaussian;
 
+/// Options for mouse clicks: button ("left"|"right"|"middle"), click count
+/// (1 = single, 2 = double, 3 = triple), and modifier bitmask (Alt=1, Ctrl=2,
+/// Meta=4, Shift=8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseClickOpts {
+    pub button: &'static str,
+    pub click_count: u8,
+    pub modifiers: u8,
+}
+
+impl Default for MouseClickOpts {
+    fn default() -> Self {
+        Self {
+            button: "left",
+            click_count: 1,
+            modifiers: 0,
+        }
+    }
+}
+
 /// Dispatch a human-like mouse move from a random start point to `target`.
-/// Returns the final (click) position after bezier path + overshoot correction.
-/// Shared by click (adds press/release after) and hover (no click).
+/// Returns the final position after bezier path + overshoot correction.
+#[allow(dead_code)]
 pub(super) async fn dispatch_mouse_move(
     cdp: &CdpSession,
     target: (f64, f64),
@@ -21,15 +41,13 @@ pub(super) async fn dispatch_mouse_move(
     dispatch_mouse_move_bounded(cdp, target, last_mouse, None).await
 }
 
-async fn dispatch_mouse_move_bounded(
+pub(super) async fn dispatch_mouse_move_bounded(
     cdp: &CdpSession,
     target: (f64, f64),
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
     bounds: Option<[f64; 4]>,
 ) -> Result<(f64, f64)> {
     let mut rng = crate::stealth::Rng::new();
-    // Random start point — offset from the target by 100-300px.
-    // If we have a last position, start from there instead (continuity).
     let start = {
         let lm = last_mouse.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((lx, ly)) = *lm {
@@ -38,81 +56,168 @@ async fn dispatch_mouse_move_bounded(
             let angle = rng.uniform() * 2.0 * std::f64::consts::PI;
             let start_dist = 100.0 + rng.uniform() * 200.0;
             (
-                target.0 + angle.cos() * start_dist,
-                target.1 + angle.sin() * start_dist,
+                (target.0 + angle.cos() * start_dist).max(4.0),
+                (target.1 + angle.sin() * start_dist).max(4.0),
             )
         }
     };
 
-    // Generate the bezier path with overshoot + gaussian click offset.
     let mut path = crate::stealth::mouse_path(start, target, &mut rng);
     if let Some(box_) = bounds {
-        // Overshoot is natural; the correction/hesitation must land on the
-        // addressed control. Unbounded Gaussian tails miss small checkboxes.
-        for point in path.iter_mut().rev().take(2) {
+        // Keep the final correction point strictly inside the addressed control.
+        if let Some(point) = path.last_mut() {
             (point.x, point.y) = bounded_click_point((point.x, point.y), box_);
         }
+    } else if let Some(point) = path.last_mut() {
+        // Explicit coordinate target: keep jitter tight (±0.8px) so small
+        // canvas / cross-origin iframe targets are never missed by 7–10px.
+        point.x = target.0 + (point.x - target.0).clamp(-0.8, 0.8);
+        point.y = target.1 + (point.y - target.1).clamp(-0.8, 0.8);
     }
 
-    // Move along the path, dispatching mouseMoved events with natural delays.
-    // Include movementX/movementY deltas — PerimeterX/HUMAN tracks these
-    // coordinate deltas as behavioral biometrics; missing or zero values
-    // are an instant bot flag.
-    // 5s timeout: if Chrome is stuck (e.g. new tab loading), don't hang 30s.
     let to = Duration::from_secs(5);
     for pt in &path {
+        let px = pt.x.max(0.0);
+        let py = pt.y.max(0.0);
         let (mx, my) = {
             let lm = last_mouse.lock().unwrap_or_else(|e| e.into_inner());
-            lm.map(|(lx, ly)| ((pt.x - lx).round() as i64, (pt.y - ly).round() as i64))
+            lm.map(|(lx, ly)| ((px - lx).round() as i64, (py - ly).round() as i64))
                 .unwrap_or((0, 0))
         };
         cdp.send_with_timeout(
             "Input.dispatchMouseEvent",
             Some(json!({
                 "type": "mouseMoved",
-                "x": pt.x, "y": pt.y,
+                "x": px, "y": py,
                 "movementX": mx, "movementY": my,
             })),
             to,
         )
         .await?;
-        *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((pt.x, pt.y));
+        *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((px, py));
         tokio::time::sleep(pt.delay).await;
     }
 
-    // Return the final click point (after overshoot correction).
-    Ok(crate::stealth::click_target(&path))
+    let (fx, fy) = crate::stealth::click_target(&path);
+    Ok((fx.max(0.0), fy.max(0.0)))
 }
 
-/// Dispatch a real mouse click at (x, y) via `Input.dispatchMouseEvent`,
-/// with a human-like bezier mouse path from a random start point.
+/// Dispatch a real mouse click at (x, y) via `Input.dispatchMouseEvent`.
 pub(crate) async fn dispatch_mouse_click(
     cdp: &CdpSession,
     x: f64,
     y: f64,
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
 ) -> Result<()> {
-    dispatch_mouse_click_bounded(cdp, x, y, last_mouse, None).await
+    dispatch_mouse_click_bounded_opts(cdp, x, y, last_mouse, None, MouseClickOpts::default()).await
 }
 
-pub(super) async fn dispatch_mouse_click_in_box(
+pub(super) async fn dispatch_mouse_click_opts(
+    cdp: &CdpSession,
+    x: f64,
+    y: f64,
+    last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+    opts: MouseClickOpts,
+) -> Result<()> {
+    dispatch_mouse_click_bounded_opts(cdp, x, y, last_mouse, None, opts).await
+}
+
+pub(super) async fn dispatch_mouse_click_in_box_opts(
     cdp: &CdpSession,
     box_: [f64; 4],
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+    opts: MouseClickOpts,
 ) -> Result<()> {
     if box_.iter().any(|v| !v.is_finite()) || box_[2] <= 0.0 || box_[3] <= 0.0 {
         return Err(BladeError::NotInteractable(
             "click target has no positive area; refresh the target before clicking".into(),
         ));
     }
-    dispatch_mouse_click_bounded(
+    dispatch_mouse_click_bounded_opts(
         cdp,
         box_[0] + box_[2] / 2.0,
         box_[1] + box_[3] / 2.0,
         last_mouse,
         Some(box_),
+        opts,
     )
     .await
+}
+
+/// Dispatch a smooth Bezier drag-and-drop from `from` to `to` (mousePressed
+/// with left button, Bezier mouseMoved steps with `buttons: 1`, mouseReleased).
+pub(super) async fn dispatch_mouse_drag(
+    cdp: &CdpSession,
+    from: (f64, f64),
+    to_pt: (f64, f64),
+    from_bounds: Option<[f64; 4]>,
+    to_bounds: Option<[f64; 4]>,
+    last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+) -> Result<()> {
+    let (sx, sy) = dispatch_mouse_move_bounded(cdp, from, last_mouse, from_bounds).await?;
+    let to = Duration::from_secs(5);
+    let mut rng = crate::stealth::Rng::new();
+    cdp.send_with_timeout(
+        "Input.dispatchMouseEvent",
+        Some(json!({
+            "type": "mousePressed",
+            "x": sx, "y": sy,
+            "button": "left",
+            "buttons": 1,
+            "clickCount": 1,
+            "movementX": 0, "movementY": 0,
+        })),
+        to,
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(35 + rng.range(0, 25) as u64)).await;
+
+    let mut drag_path = crate::stealth::mouse_path((sx, sy), to_pt, &mut rng);
+    if let Some(box_) = to_bounds {
+        if let Some(last) = drag_path.last_mut() {
+            (last.x, last.y) = bounded_click_point((last.x, last.y), box_);
+        }
+    } else if let Some(last) = drag_path.last_mut() {
+        last.x = to_pt.0;
+        last.y = to_pt.1;
+    }
+    let mut cur = (sx, sy);
+    for pt in &drag_path {
+        let px = pt.x.max(0.0);
+        let py = pt.y.max(0.0);
+        let mx = (px - cur.0).round() as i64;
+        let my = (py - cur.1).round() as i64;
+        cdp.send_with_timeout(
+            "Input.dispatchMouseEvent",
+            Some(json!({
+                "type": "mouseMoved",
+                "x": px, "y": py,
+                "button": "left",
+                "buttons": 1,
+                "movementX": mx, "movementY": my,
+            })),
+            to,
+        )
+        .await?;
+        cur = (px, py);
+        *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some(cur);
+        tokio::time::sleep(pt.delay).await;
+    }
+    cdp.send_with_timeout(
+        "Input.dispatchMouseEvent",
+        Some(json!({
+            "type": "mouseReleased",
+            "x": cur.0, "y": cur.1,
+            "button": "left",
+            "buttons": 0,
+            "clickCount": 1,
+            "movementX": 0, "movementY": 0,
+        })),
+        to,
+    )
+    .await?;
+    *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some(cur);
+    Ok(())
 }
 
 // A continuous bounded distribution preserves variation without clipping
@@ -129,67 +234,87 @@ fn bounded_click_point(point: (f64, f64), box_: [f64; 4]) -> (f64, f64) {
     )
 }
 
-async fn dispatch_mouse_click_bounded(
+async fn dispatch_mouse_click_bounded_opts(
     cdp: &CdpSession,
     x: f64,
     y: f64,
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
     bounds: Option<[f64; 4]>,
+    opts: MouseClickOpts,
 ) -> Result<()> {
     let (cx, cy) = dispatch_mouse_move_bounded(cdp, (x, y), last_mouse, bounds).await?;
 
     let mut rng = crate::stealth::Rng::new();
     let to = Duration::from_secs(5);
-    // Micro-tremors: 1-3 tiny jitter points (1-3px) before clicking.
-    // Real humans have involuntary hand tremors even when "holding still".
-    // A perfectly stationary cursor before a click is a bot signal.
-    let tremor_count = rng.range(1, 3) as usize;
-    for _ in 0..tremor_count {
-        let jx = gaussian(&mut rng, 0.0, 1.5).clamp(-3.0, 3.0);
-        let jy = gaussian(&mut rng, 0.0, 1.5).clamp(-3.0, 3.0);
-        let (tx, ty) = bounds
-            .map(|box_| bounded_click_point((cx + jx, cy + jy), box_))
-            .unwrap_or((cx + jx, cy + jy));
-        let (mx, my) = {
-            let lm = last_mouse.lock().unwrap_or_else(|e| e.into_inner());
-            lm.map(|(lx, ly)| ((tx - lx).round() as i64, (ty - ly).round() as i64))
-                .unwrap_or((0, 0))
-        };
+    let mut final_x = cx;
+    let mut final_y = cy;
+    // Micro-tremors (1-2 tiny points) inside the hitbox before pressing, then
+    // press/release AT the final tremor coordinate (never teleporting back).
+    if bounds.is_some() {
+        let tremor_count = rng.range(1, 2) as usize;
+        for _ in 0..tremor_count {
+            let jx = gaussian(&mut rng, 0.0, 1.2).clamp(-2.5, 2.5);
+            let jy = gaussian(&mut rng, 0.0, 1.2).clamp(-2.5, 2.5);
+            let (tx, ty) = bounds
+                .map(|box_| bounded_click_point((cx + jx, cy + jy), box_))
+                .unwrap_or((cx + jx, cy + jy));
+            let (mx, my) = {
+                let lm = last_mouse.lock().unwrap_or_else(|e| e.into_inner());
+                lm.map(|(lx, ly)| ((tx - lx).round() as i64, (ty - ly).round() as i64))
+                    .unwrap_or((0, 0))
+            };
+            if mx != 0 || my != 0 {
+                cdp.send_with_timeout(
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mouseMoved",
+                        "x": tx, "y": ty,
+                        "movementX": mx, "movementY": my,
+                    })),
+                    to,
+                )
+                .await?;
+                *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, ty));
+                final_x = tx;
+                final_y = ty;
+                tokio::time::sleep(Duration::from_millis(rng.range(8, 22) as u64)).await;
+            }
+        }
+    }
+    let clicks = opts.click_count.clamp(1, 3);
+    for c in 1..=clicks {
         cdp.send_with_timeout(
             "Input.dispatchMouseEvent",
             Some(json!({
-                "type": "mouseMoved",
-                "x": tx, "y": ty,
-                "movementX": mx, "movementY": my,
+                "type": "mousePressed",
+                "x": final_x, "y": final_y,
+                "button": opts.button,
+                "clickCount": c,
+                "modifiers": opts.modifiers,
+                "movementX": 0, "movementY": 0,
             })),
             to,
         )
         .await?;
-        *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, ty));
-        tokio::time::sleep(Duration::from_millis(rng.range(8, 24) as u64)).await;
+        tokio::time::sleep(Duration::from_millis(24 + rng.range(0, 36) as u64)).await;
+        cdp.send_with_timeout(
+            "Input.dispatchMouseEvent",
+            Some(json!({
+                "type": "mouseReleased",
+                "x": final_x, "y": final_y,
+                "button": opts.button,
+                "clickCount": c,
+                "modifiers": opts.modifiers,
+                "movementX": 0, "movementY": 0,
+            })),
+            to,
+        )
+        .await?;
+        if c < clicks {
+            tokio::time::sleep(Duration::from_millis(45 + rng.range(0, 35) as u64)).await;
+        }
     }
-    // Press + release at the final position.
-    cdp.send_with_timeout(
-        "Input.dispatchMouseEvent",
-        Some(json!({
-            "type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1,
-            "movementX": 0, "movementY": 0,
-        })),
-        to,
-    )
-    .await?;
-    // Small delay between press and release (28-70ms).
-    tokio::time::sleep(Duration::from_millis(28 + rng.range(0, 42) as u64)).await;
-    cdp.send_with_timeout(
-        "Input.dispatchMouseEvent",
-        Some(json!({
-            "type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1,
-            "movementX": 0, "movementY": 0,
-        })),
-        to,
-    )
-    .await?;
-    *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((cx, cy));
+    *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((final_x, final_y));
     Ok(())
 }
 
@@ -275,6 +400,8 @@ pub(super) fn named_key(key: &str) -> Option<(&'static str, &'static str, u32)> 
         "escape" | "esc" => Some(("Escape", "Escape", 27)),
         "backspace" => Some(("Backspace", "Backspace", 8)),
         "delete" => Some(("Delete", "Delete", 46)),
+        "insert" => Some(("Insert", "Insert", 45)),
+        "contextmenu" => Some(("ContextMenu", "ContextMenu", 93)),
         "arrowdown" | "down" => Some(("ArrowDown", "ArrowDown", 40)),
         "arrowup" | "up" => Some(("ArrowUp", "ArrowUp", 38)),
         "arrowleft" | "left" => Some(("ArrowLeft", "ArrowLeft", 37)),
@@ -284,6 +411,19 @@ pub(super) fn named_key(key: &str) -> Option<(&'static str, &'static str, u32)> 
         "pagedown" => Some(("PageDown", "PageDown", 34)),
         "pageup" => Some(("PageUp", "PageUp", 33)),
         "space" | " " => Some((" ", "Space", 32)),
+        "plus" => Some(("+", "Equal", 187)),
+        "f1" => Some(("F1", "F1", 112)),
+        "f2" => Some(("F2", "F2", 113)),
+        "f3" => Some(("F3", "F3", 114)),
+        "f4" => Some(("F4", "F4", 115)),
+        "f5" => Some(("F5", "F5", 116)),
+        "f6" => Some(("F6", "F6", 117)),
+        "f7" => Some(("F7", "F7", 118)),
+        "f8" => Some(("F8", "F8", 119)),
+        "f9" => Some(("F9", "F9", 120)),
+        "f10" => Some(("F10", "F10", 121)),
+        "f11" => Some(("F11", "F11", 122)),
+        "f12" => Some(("F12", "F12", 123)),
         _ => None,
     }
 }
@@ -419,13 +559,19 @@ pub(super) fn combo_events(
 // Carry Chrome's editing command on that keydown; canceled key events still
 // suppress it, and unrelated chords keep their ordinary event semantics.
 fn shortcut_commands(combo: &KeyCombo, macos: bool) -> Option<Vec<String>> {
-    (macos
-        && combo.meta
-        && !combo.ctrl
-        && !combo.alt
-        && !combo.shift
-        && combo.key.eq_ignore_ascii_case("a"))
-    .then(|| vec!["selectAll".to_string()])
+    if !macos || !combo.meta || combo.ctrl || combo.alt {
+        return None;
+    }
+    let cmd = match (combo.shift, combo.key.to_ascii_lowercase().as_str()) {
+        (false, "a") => "selectAll",
+        (false, "c") => "copy",
+        (false, "v") => "paste",
+        (false, "x") => "cut",
+        (false, "z") => "undo",
+        (true, "z") => "redo",
+        _ => return None,
+    };
+    Some(vec![cmd.to_string()])
 }
 
 /// Dispatch a key press (keyDown + keyUp) via `Input.dispatchKeyEvent`.
@@ -457,7 +603,6 @@ pub(super) async fn dispatch_key(cdp: &CdpSession, key: &str) -> Result<()> {
             Some(json!({
                 "type": "keyDown", "key": key, "code": code,
                 "windowsVirtualKeyCode": vk, "text": key, "modifiers": modifiers,
-                "keyChar": key,
             })),
         )
         .await?;
@@ -556,9 +701,23 @@ pub(super) async fn dispatch_combo(
 pub(super) async fn type_per_char(cdp: &CdpSession, text: &str) -> bool {
     let mut rng = crate::stealth::Rng::new();
     let cadence = crate::stealth::typing_cadence(text, &mut rng);
-    for (i, ch) in text.chars().enumerate() {
-        let ch_str = ch.to_string();
-        let (code, vk, shift) = char_to_key_code(ch);
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        // Skip '\r' in CRLF pairs so "\r\n" produces one Enter press.
+        if ch == '\r' && chars.get(i + 1) == Some(&'\n') {
+            continue;
+        }
+        let (key_name, code, vk, shift, text_field): (String, String, u32, bool, Option<String>) =
+            match ch {
+                '\n' | '\r' => ("Enter".into(), "Enter".into(), 13, false, Some("\r".into())),
+                '\t' => ("Tab".into(), "Tab".into(), 9, false, None),
+                _ => {
+                    let (c, v, sh) = char_to_key_code(ch);
+                    let s = ch.to_string();
+                    let tf = ch.is_ascii().then(|| s.clone());
+                    (s, c, v, sh, tf)
+                }
+            };
         let modifiers: u8 = if shift { 8 } else { 0 };
         if shift
             && cdp
@@ -576,47 +735,51 @@ pub(super) async fn type_per_char(cdp: &CdpSession, text: &str) -> bool {
         }
         let mut down = json!({
             "type": "keyDown",
-            "key": ch_str,
+            "key": key_name,
             "code": code,
             "windowsVirtualKeyCode": vk,
             "modifiers": modifiers,
         });
-        // `text` produces the char + keypress; non-ASCII uses IME VK 229
-        // without text (the input event comes from the IME commit path).
-        if ch.is_ascii() {
-            down["text"] = json!(ch_str);
+        if let Some(ref tf) = text_field {
+            down["text"] = json!(tf);
         }
-        if cdp
-            .send("Input.dispatchKeyEvent", Some(down))
-            .await
-            .is_err()
-        {
+        let down_ok = cdp.send("Input.dispatchKeyEvent", Some(down)).await.is_ok();
+        if !down_ok {
+            if shift {
+                let _ = cdp
+                    .send(
+                        "Input.dispatchKeyEvent",
+                        Some(json!({
+                            "type": "keyUp", "key": "Shift", "code": "ShiftLeft",
+                            "windowsVirtualKeyCode": 16, "modifiers": 0,
+                        })),
+                    )
+                    .await;
+            }
             return false;
         }
-        // HOLD the key for the inter-key interval.
-        if i < cadence.len() {
-            tokio::time::sleep(cadence[i]).await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        if cdp
+        // Realistic split: key dwell (24-62ms) between keyDown and keyUp, and
+        // any longer flight/thinking pause AFTER keyUp (never holding a key
+        // down for 1 second during a thinking pause).
+        let total = cadence.get(i).copied().unwrap_or(Duration::from_millis(50));
+        let dwell_ms = (24 + rng.range(0, 38) as u64).min(total.as_millis() as u64);
+        let flight = total.saturating_sub(Duration::from_millis(dwell_ms));
+        tokio::time::sleep(Duration::from_millis(dwell_ms)).await;
+        let up_ok = cdp
             .send(
                 "Input.dispatchKeyEvent",
                 Some(json!({
                     "type": "keyUp",
-                    "key": ch_str,
+                    "key": key_name,
                     "code": code,
                     "windowsVirtualKeyCode": vk,
                     "modifiers": modifiers,
                 })),
             )
             .await
-            .is_err()
-        {
-            return false;
-        }
-        if shift
-            && cdp
+            .is_ok();
+        if shift {
+            let shift_up_ok = cdp
                 .send(
                     "Input.dispatchKeyEvent",
                     Some(json!({
@@ -625,9 +788,15 @@ pub(super) async fn type_per_char(cdp: &CdpSession, text: &str) -> bool {
                     })),
                 )
                 .await
-                .is_err()
-        {
+                .is_ok();
+            if !up_ok || !shift_up_ok {
+                return false;
+            }
+        } else if !up_ok {
             return false;
+        }
+        if !flight.is_zero() {
+            tokio::time::sleep(flight).await;
         }
     }
     true
@@ -683,19 +852,23 @@ mod mac_shortcut_tests {
     use super::*;
     #[test]
     fn macos_meta_a_requests_native_select_all_without_other_chords() {
-        let select = parse_key_combo("Meta+a").unwrap().unwrap();
-        assert_eq!(
-            shortcut_commands(&select, true),
-            Some(vec!["selectAll".into()])
-        );
-        assert_eq!(shortcut_commands(&select, false), None);
-        for key in [
-            "Control+a",
-            "Meta+Shift+a",
-            "Meta+Alt+a",
-            "Meta+Enter",
-            "Meta+z",
+        for (combo, expected) in [
+            ("Meta+a", "selectAll"),
+            ("Meta+c", "copy"),
+            ("Meta+v", "paste"),
+            ("Meta+x", "cut"),
+            ("Meta+z", "undo"),
+            ("Meta+Shift+z", "redo"),
         ] {
+            let parsed = parse_key_combo(combo).unwrap().unwrap();
+            assert_eq!(
+                shortcut_commands(&parsed, true),
+                Some(vec![expected.into()]),
+                "{combo}"
+            );
+            assert_eq!(shortcut_commands(&parsed, false), None, "{combo} non-mac");
+        }
+        for key in ["Control+a", "Meta+Shift+a", "Meta+Alt+a", "Meta+Enter"] {
             assert_eq!(
                 shortcut_commands(&parse_key_combo(key).unwrap().unwrap(), true),
                 None,

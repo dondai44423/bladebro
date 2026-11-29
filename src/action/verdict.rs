@@ -219,7 +219,7 @@ pub(super) fn compute_verdict(
     let (click_via, coord_hit, toggle, dispatched) =
         (click.via, click.coord_hit, click.toggle, click.dispatched);
     match action {
-        Action::ClickCoord { x, y } => {
+        Action::ClickCoord { x, y } | Action::ClickCoordEx { x, y, .. } => {
             if delta.navigated {
                 format!(
                     "outcome: navigated \u{2192} {} via coord-click({x:.0},{y:.0})",
@@ -264,7 +264,7 @@ pub(super) fn compute_verdict(
                 }
             }
         }
-        Action::Click { .. } => {
+        Action::Click { .. } | Action::ClickEx { .. } => {
             let (via, tried, tgt_meta) = click_via.unwrap_or(("", &[][..], ""));
             let via = click_lane(via, click.leaf);
             if delta.navigated {
@@ -323,7 +323,25 @@ pub(super) fn compute_verdict(
                 clicked_quiet_verdict(tried, tgt_meta, toggle.and_then(|t| t.after.as_deref()))
             }
         }
-        Action::Type { ref_id, text } => {
+        Action::Drag { .. } => {
+            if delta.navigated {
+                format!(
+                    "outcome: dragged \u{2192} navigated \u{2192} {}",
+                    shorten_url(&delta.url)
+                )
+            } else if let Some(eff) = dom_effect_summary(delta) {
+                format!("outcome: dragged \u{2192} dom-changed ({eff})")
+            } else if delta.content_changed {
+                "outcome: dragged \u{2192} dom-changed (content-only)".to_string()
+            } else {
+                "outcome: dragged".to_string()
+            }
+        }
+        Action::Check { ref_id, checked } => {
+            let label = if *checked { "checked" } else { "unchecked" };
+            format!("outcome: {label} {ref_id}")
+        }
+        Action::Type { ref_id, text } | Action::TypeAppend { ref_id, text } => {
             if let Some(rep) = edit {
                 return type_verdict_text(ref_id, text, rep, lpm);
             }
@@ -363,7 +381,9 @@ pub(super) fn compute_verdict(
                 format!("outcome: pressed {key}")
             }
         }
-        Action::Scroll { dx, dy } => scroll_verdict(*dx, *dy, scroll),
+        Action::Scroll { dx, dy } | Action::ScrollTarget { dx, dy, .. } => {
+            scroll_verdict(*dx, *dy, scroll)
+        }
         Action::Read { .. } => "outcome: read".to_string(),
         Action::Wait { condition, .. } => format!("outcome: waited ({condition})"),
         Action::Back => {
@@ -410,6 +430,9 @@ pub(super) fn compute_verdict(
             }
         }
         Action::Upload { path, .. } => format!("outcome: uploaded \"{}\"", clip(path, 40)),
+        Action::UploadMany { paths, .. } => {
+            format!("outcome: uploaded {} file(s)", paths.len())
+        }
     }
 }
 
@@ -485,13 +508,16 @@ pub(super) fn scroll_verdict(dx: i64, dy: i64, scroll: Option<&ScrollReport>) ->
                 s.after_x, s.max_x
             )
         }
-    } else if s.max_y > 1.0 && (s.after_y - s.max_y).abs() < 2.0 {
+    } else if dy < 0 && s.after_y <= 0.5 {
+        "outcome: no movement - page already at the top".to_string()
+    } else if s.max_y <= 1.0 && s.scroller.is_empty() {
+        "outcome: no movement - page is not scrollable vertically (fits viewport height)"
+            .to_string()
+    } else if dy > 0 && s.max_y > 1.0 && (s.after_y - s.max_y).abs() < 2.0 {
         format!(
             "outcome: no movement - page already at the bottom (y {:.0} of {:.0})",
             s.after_y, s.max_y
         )
-    } else if s.after_y <= 0.5 {
-        "outcome: no movement - page already at the top".to_string()
     } else {
         format!(
             "outcome: no movement - wheel dispatched, nothing scrolled (y {:.0} of {:.0})",
@@ -544,7 +570,8 @@ pub(super) fn absence_confirmed(
 }
 
 /// Element conditions traverse visible light DOM, shadows and same-origin
-/// frames. A control shown in the model must not read as absent in a branch.
+/// frames, matching ONLY actionable elements (`sel`) with exact role match or
+/// accessible-name match (never raw `<div>`/`<p>`/`<a>` tag substrings).
 pub(crate) fn element_condition_expr(needle: &str) -> String {
     let needle_js =
         serde_json::to_string(&needle.to_lowercase()).unwrap_or_else(|_| "\"\"".to_string());
@@ -554,7 +581,7 @@ pub(crate) fn element_condition_expr(needle: &str) -> String {
         + JS_READ_TREE
         + "const t="
         + &needle_js
-        + ";let found=false;walkReadTree(d.body,n=>{if(n.nodeType!==1||!vis(n))return;const r=(n.getAttribute('role')||n.tagName.toLowerCase());const nm=(n.getAttribute('aria-label')||n.innerText||n.placeholder||'').trim();if(r.toLowerCase().includes(t)||nm.toLowerCase().includes(t)){found=true;return false;}});return found;})()"
+        + ";let found=false;walkReadTree(d.body,n=>{if(n.nodeType!==1||!vis(n))return;if(typeof n.matches==='function'){let ok=false;try{ok=n.matches(sel);}catch(_e){}if(!ok)return;}const r=role(n);if(r==='hidden')return;const nm=name(n,true).toLowerCase();if(r===t||nm.includes(t)){found=true;return false;}});return found;})()"
 }
 
 /// Text conditions use rendered light-DOM text first; the bounded fallback
@@ -672,23 +699,116 @@ pub async fn eval_condition(
                 tokio::time::sleep(Duration::from_millis(60)).await;
             }
         }
-        "selector" => {
+        "selector" | "selector-gone" => {
+            let want_gone = condition == "selector-gone";
             let selector = serde_json::to_string(text)?;
-            let expr = "(()=>{const d=document;".to_string() + &JS_PREAMBLE + JS_READ_TREE
-                + "const s=" + &selector + ";d.querySelector(s);let found=false;walkReadTree(d.documentElement,n=>{if(n.nodeType===1&&n.matches(s)&&vis(n)){found=true;return false;}});return found;})()";
+            // Fast path: check light DOM via querySelectorAll(s) before walking
+            // shadow/iframe trees with walkReadTree (avoids full-DOM computedStyle
+            // 16x/sec when the selector matches in light DOM).
+            let expr = "(()=>{const d=document;if(!d||!d.documentElement)return false;".to_string()
+                + &JS_PREAMBLE
+                + JS_READ_TREE
+                + "const s="
+                + &selector
+                + ";const q=d.querySelectorAll(s);for(let i=0;i<q.length;i++){if(vis(q[i]))return true;}let found=false;walkReadTree(d.documentElement,n=>{if(n.nodeType===1&&n.matches(s)&&vis(n)){found=true;return false;}});return found;})()";
             loop {
                 let res = cdp
-                    .send(
-                        "Runtime.evaluate",
-                        Some(json!({"expression":expr,"returnByValue":true})),
-                    )
-                    .await?;
-                if let Some((_, message)) = res.get("exceptionDetails").and_then(js_exception) {
-                    return Ok(CondOutcome::Error(format!(
-                        "selector wait failed: {message}"
-                    )));
+                    .eval_isolated_with_timeout(&expr, true, false, Duration::from_secs(5))
+                    .await;
+                if matches!(res, Err(BladeError::Closed)) {
+                    return Err(BladeError::Closed);
                 }
-                if res.pointer("/result/value").and_then(|v| v.as_bool()) == Some(true) {
+                if let Ok(ref r) = res {
+                    if let Some((is_syntax, message)) =
+                        r.get("exceptionDetails").and_then(js_exception)
+                    {
+                        if is_syntax || message.contains("not a valid selector") {
+                            return Ok(CondOutcome::Error(format!(
+                                "selector wait failed: {message}"
+                            )));
+                        }
+                    } else if let Some(present) = r.pointer("/result/value").and_then(|v| v.as_bool())
+                    {
+                        if present != want_gone {
+                            return Ok(CondOutcome::Met);
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline
+                    || absence_confirmed(&mut absent_since, absence_probe)
+                {
+                    return Ok(CondOutcome::Timeout);
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+        "element-gone" => {
+            let check = element_condition_expr(text);
+            loop {
+                let res = cdp
+                    .eval_isolated_with_timeout(&check, true, false, Duration::from_secs(5))
+                    .await;
+                if matches!(res, Err(BladeError::Closed)) {
+                    return Err(BladeError::Closed);
+                }
+                if res
+                    .ok()
+                    .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_bool()))
+                    == Some(false)
+                {
+                    return Ok(CondOutcome::Met);
+                }
+                if tokio::time::Instant::now() >= deadline
+                    || absence_confirmed(&mut absent_since, absence_probe)
+                {
+                    return Ok(CondOutcome::Timeout);
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+        "text-gone" => {
+            let check = text_condition_expr(text);
+            loop {
+                let res = cdp
+                    .eval_isolated_with_timeout(&check, true, false, Duration::from_secs(5))
+                    .await;
+                if matches!(res, Err(BladeError::Closed)) {
+                    return Err(BladeError::Closed);
+                }
+                if res
+                    .ok()
+                    .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_bool()))
+                    == Some(false)
+                {
+                    return Ok(CondOutcome::Met);
+                }
+                if tokio::time::Instant::now() >= deadline
+                    || absence_confirmed(&mut absent_since, absence_probe)
+                {
+                    return Ok(CondOutcome::Timeout);
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        }
+        "url-change" => {
+            let initial = cdp
+                .eval_isolated_with_timeout("location.href", true, false, Duration::from_secs(3))
+                .await
+                .ok()
+                .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).map(String::from))
+                .unwrap_or_default();
+            loop {
+                let res = cdp
+                    .eval_isolated_with_timeout("location.href", true, false, Duration::from_secs(3))
+                    .await;
+                if matches!(res, Err(BladeError::Closed)) {
+                    return Err(BladeError::Closed);
+                }
+                let cur = res
+                    .ok()
+                    .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).map(String::from))
+                    .unwrap_or_default();
+                if !cur.is_empty() && cur != initial {
                     return Ok(CondOutcome::Met);
                 }
                 if tokio::time::Instant::now() >= deadline
@@ -849,9 +969,9 @@ pub async fn eval_condition(
                     None => {
                         let truthy = resp
                             .and_then(|r| {
-                                r.get("result")
-                                    .and_then(|r| r.get("value"))
-                                    .map(|v| match v {
+                                let res_obj = r.get("result")?;
+                                if let Some(v) = res_obj.get("value") {
+                                    Some(match v {
                                         serde_json::Value::Bool(b) => *b,
                                         serde_json::Value::Null => false,
                                         serde_json::Value::Number(n) => {
@@ -860,6 +980,15 @@ pub async fn eval_condition(
                                         serde_json::Value::String(s) => !s.is_empty(),
                                         _ => true,
                                     })
+                                } else {
+                                    // DOM nodes / non-serializable objects / functions have no
+                                    // `value` field under returnByValue:true; treat any non-null
+                                    // object or function remote object as truthy (e.g.
+                                    // `document.querySelector('#ready')`).
+                                    let ty = res_obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    let sub = res_obj.get("subtype").and_then(|t| t.as_str());
+                                    Some((ty == "object" && sub != Some("null")) || ty == "function")
+                                }
                             })
                             .unwrap_or(false);
                         if truthy {
@@ -897,14 +1026,25 @@ pub async fn eval_condition(
                 ));
             };
             let mut quiet_since = None;
+            let mut lowest = counter.load(std::sync::atomic::Ordering::Relaxed);
+            let mut last_drop = tokio::time::Instant::now();
             loop {
-                if counter.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
+                if cur == 0 {
                     let since = *quiet_since.get_or_insert_with(tokio::time::Instant::now);
                     if since.elapsed() >= Duration::from_millis(300) {
                         return Ok(CondOutcome::Met);
                     }
                 } else {
                     quiet_since = None;
+                    if cur < lowest {
+                        lowest = cur;
+                        last_drop = tokio::time::Instant::now();
+                    } else if last_drop.elapsed() >= Duration::from_millis(1500) {
+                        // Plateau fallback for persistent WebSocket/SSE/long-poll
+                        // connections so network-idle does not time out forever.
+                        return Ok(CondOutcome::Met);
+                    }
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Ok(CondOutcome::Timeout);
@@ -916,11 +1056,9 @@ pub async fn eval_condition(
             wait_for_settle(cdp, timeout).await?;
             Ok(CondOutcome::Met)
         }
-        _ => {
-            // Unknown condition name — not met, so the agent sees an honest
-            // timeout instead of a false positive.
-            Ok(CondOutcome::Timeout)
-        }
+        other => Ok(CondOutcome::Error(format!(
+            "unknown wait condition '{other}' (valid: text, text-gone, selector, selector-gone, element, element-gone, title, url, url-change, js, settle, network, network-idle)"
+        ))),
     }
 }
 

@@ -211,6 +211,9 @@ pub struct Page {
     /// into worker sessions, the full stealth script into out-of-process
     /// iframes, and resumes every attached target. Aborted on Drop.
     worker_task: Option<tokio::task::JoinHandle<()>>,
+    /// Live auto-attach config shared with `worker_task`, updated whenever
+    /// per-domain profiles swap locale/tz or GL health re-arms the mask.
+    auto_attach_cfg: Arc<std::sync::RwLock<attach::AutoAttachConfig>>,
     /// Active stealth-injection registration — swapped (not stacked) when a
     /// per-domain profile changes the locale (S11 coherence).
     stealth_script_id: Option<crate::stealth::ScriptId>,

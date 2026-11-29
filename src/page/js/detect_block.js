@@ -1,12 +1,14 @@
-(()=>{const d=document;if(!d)return null;const t=(d.title||'').toLowerCase();const h=(location.hostname||'').toLowerCase();const raw=(()=>{if(!d.body)return'';if(d.querySelectorAll('*').length<=1500)return d.body.innerText||d.body.textContent||'';let s='';const w=n=>{if(s.length>1600)return;for(const c of n.childNodes){if(s.length>1600)return;if(c.nodeType===3)s+=c.textContent;else if(c.nodeType===1){const tg=c.tagName;if(tg==='SCRIPT'||tg==='STYLE'||tg==='NOSCRIPT'||tg==='TEMPLATE')continue;if(c.shadowRoot)w(c.shadowRoot);w(c);}}};w(d.body);return s;})();const body=raw.toLowerCase();const bl=body.length;const q=s=>!!d.querySelector(s);
-// Cloudflare interstitial: the title is the strongest signal. A bare
+(()=>{const d=document;if(!d)return null;const t=(d.title||'').toLowerCase();const h=(location.hostname||'').toLowerCase();const raw=(()=>{if(!d.body)return'';if(!d.getElementsByTagName||d.getElementsByTagName('*').length<=1500)return d.body.innerText||d.body.textContent||'';let s='';const w=n=>{if(s.length>1600)return;for(const c of n.childNodes){if(s.length>1600)return;if(c.nodeType===3)s+=c.textContent;else if(c.nodeType===1){const tg=c.tagName;if(tg==='SCRIPT'||tg==='STYLE'||tg==='NOSCRIPT'||tg==='TEMPLATE')continue;if(c.shadowRoot)w(c.shadowRoot);w(c);}}};w(d.body);return s;})();const body=raw.toLowerCase();const bl=body.length;const q=s=>!!d.querySelector(s);
+// Cloudflare interstitial: the title is the strongest signal (including
+// localized Cloudflare titles when BLADE_LOCALE is non-English). A bare
 // turnstile/challenge-platform SCRIPT is NOT — sites embed Turnstile
 // widgets in ordinary forms. Only call it a block when the title matches
 // or the classic challenge form is present or (challenge script AND the
-// page is nearly empty — a real interstitial).
-if(t.includes('just a moment'))return 'cloudflare';
+// page is nearly empty — a real interstitial). Do NOT return null early when
+// bl >= 800, or downstream DataDome/PerimeterX/reCAPTCHA/Akamai checks get skipped!
+if(t.includes('just a moment')||t.includes('un instant')||t.includes('nur einen moment')||t.includes('un momento')||t.includes('um momento')||t.includes('один момент')||t.includes('请稍候')||t.includes('しばらくお待ちください')||t.includes('잠시만 기다려'))return 'cloudflare';
 if(q('#challenge-form'))return 'cloudflare';
-if(q('script[src*=challenge-platform]')){if(bl<800)return 'cloudflare';return null;}
+if(q('script[src*=challenge-platform]')&&bl<800)return 'cloudflare';
 // A Turnstile WIDGET (a class, `<div class="cf-turnstile">`; there is no
 // cf-turnstile element) is a wall only on a nearly empty page that has no
 // field of its own and whose widget is still unsolved. Login, signup and

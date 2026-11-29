@@ -20,12 +20,13 @@ use super::wait_for_settle_with_network;
 /// Overall budget for one guard pass (a route change that never stabilizes is
 /// reported, never waited out forever).
 pub const ROUTE_BUDGET: Duration = Duration::from_millis(2500);
-/// Minimum patience measured from the navigation event before a stable
-/// signature pair is trusted — covers a router render scheduled behind its
-/// own fetch completion, which lands after the DOM has already gone quiet.
-const PATIENCE_MS: u64 = 800;
+/// Minimum patience measured from the navigation event while the DOM signature
+/// has NOT yet changed from the initial pre-swap snapshot. Once content actually
+/// swaps (`sig != initial`), `swapped = true` lets the pass return right after
+/// one stability tail without waiting out the full patience window.
+const PATIENCE_MS: u64 = 1050;
 /// Gap between signature samples inside one pass.
-const TAIL: Duration = Duration::from_millis(350);
+const TAIL: Duration = Duration::from_millis(160);
 /// Per-pass settle cap (DOM quiet + network drain).
 const SETTLE_CAP: Duration = Duration::from_millis(1500);
 /// How long after a read an "unsettled" observation stays attachable to it.
@@ -124,12 +125,17 @@ impl RouteEpoch {
         let nav_at = self.nav_at_ms.load(Ordering::Relaxed);
         let deadline = tokio::time::Instant::now() + budget;
         let pass = async {
-            let mut prev = route_signature(cdp).await;
+            let initial = route_signature(cdp).await;
+            let mut prev = initial.clone();
+            let mut swapped = false;
             loop {
                 let _ = wait_for_settle_with_network(cdp, SETTLE_CAP, in_flight).await;
                 tokio::time::sleep(TAIL).await;
                 let sig = route_signature(cdp).await;
-                let patient = now_ms().saturating_sub(nav_at) >= PATIENCE_MS;
+                if sig.is_some() && initial.is_some() && sig != initial {
+                    swapped = true;
+                }
+                let patient = swapped || now_ms().saturating_sub(nav_at) >= PATIENCE_MS;
                 if sig.is_some() && sig == prev && patient {
                     return RouteSettle::Settled;
                 }
@@ -162,22 +168,19 @@ const t=m?String(m.textContent||'').slice(0,120):'';\
 var sh='';var stack=m?[m]:[];var n=0;\
 while(stack.length&&n<1200&&sh.length<120){var e=stack.pop();n++;\
 if(!e||e.nodeType!==1)continue;\
-var sr=e.shadowRoot;if(sr){sh+=String(sr.textContent||'');if(sh.length>=120)break;var a=sr.querySelectorAll('*');for(var i=0;i<a.length;i++)stack.push(a[i]);}\
+var sr=e.shadowRoot;if(sr){sh+=String(sr.textContent||'');if(sh.length>=120)break;var sc=sr.children;for(var i=0;i<sc.length;i++)stack.push(sc[i]);}\
 if(e.tagName==='IFRAME'){try{var fd=e.contentDocument;if(fd&&fd.body)sh+=String(fd.body.textContent||'');}catch(_e){}}\
 var cs=e.children;if(cs){for(var i2=0;i2<cs.length;i2++)stack.push(cs[i2]);}}\
 return location.href+'\\u0001'+document.title+'\\u0001'+document.getElementsByTagName('*').length+'\\u0001'+t+'\\u0001'+sh.slice(0,120);})()";
-    cdp.send(
-        "Runtime.evaluate",
-        Some(serde_json::json!({ "expression": expr, "returnByValue": true })),
-    )
-    .await
-    .ok()
-    .and_then(|r| {
-        r.get("result")
-            .and_then(|x| x.get("value"))
-            .and_then(|v| v.as_str())
-            .map(String::from)
-    })
+    cdp.eval_isolated_with_timeout(expr, true, false, Duration::from_secs(3))
+        .await
+        .ok()
+        .and_then(|r| {
+            r.get("result")
+                .and_then(|x| x.get("value"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
 }
 
 fn now_ms() -> u64 {

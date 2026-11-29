@@ -56,6 +56,9 @@ pub(crate) fn validate_key(key: &str) -> crate::error::Result<()> {
 /// the CLI carried a private copy), so every consumer reads THIS list.
 pub const ACT_ACTIONS: &[&str] = &[
     "click",
+    "drag",
+    "check",
+    "uncheck",
     "type",
     "clear",
     "select",
@@ -247,11 +250,38 @@ mod action_vocabulary_tests {
 pub enum Action {
     /// Click an element by its ref id.
     Click { ref_id: String },
+    /// Extended click: supports right/middle button, double/triple click, and
+    /// modifier keys (Alt=1, Control=2, Meta=4, Shift=8).
+    ClickEx {
+        ref_id: String,
+        button: &'static str,
+        click_count: u8,
+        modifiers: u8,
+    },
     /// S10: Click at exact viewport coordinates — works on cross-origin
     /// iframes, canvas, shadow DOM (anything Input-domain can reach).
     ClickCoord { x: f64, y: f64 },
+    /// Extended coordinate click (button, click_count, modifiers).
+    ClickCoordEx {
+        x: f64,
+        y: f64,
+        button: &'static str,
+        click_count: u8,
+        modifiers: u8,
+    },
+    /// Smooth humanized drag-and-drop between elements or viewport coordinates.
+    Drag {
+        from_ref: Option<String>,
+        to_ref: Option<String>,
+        from_xy: Option<(f64, f64)>,
+        to_xy: Option<(f64, f64)>,
+    },
+    /// Idempotent checkbox/radio/switch toggle verified by live readback.
+    Check { ref_id: String, checked: bool },
     /// Type text into a textbox, replacing existing content.
     Type { ref_id: String, text: String },
+    /// Append text into a textbox without clearing existing content first.
+    TypeAppend { ref_id: String, text: String },
     /// Clear a textbox.
     Clear { ref_id: String },
     /// Select an option in a `<select>` by value or visible text.
@@ -260,6 +290,9 @@ pub enum Action {
     Press { key: String },
     /// Scroll by (dx, dy) CSS pixels.
     Scroll { dx: i64, dy: i64 },
+    /// Scroll an element into view (`dx == 0 && dy == 0`) or wheel inside a
+    /// specific scrollable container element (`dx != 0 || dy != 0`).
+    ScrollTarget { ref_id: String, dx: i64, dy: i64 },
     /// Read the text content of a specific element by ref id.
     Read { ref_id: String },
     /// Wait for a condition: "element" (element with matching role/name appears),
@@ -280,20 +313,28 @@ pub enum Action {
     Hover { ref_id: String },
     /// Upload a file to an `<input type="file">` element.
     Upload { ref_id: String, path: String },
+    /// Upload multiple files to an `<input type="file">` element.
+    UploadMany { ref_id: String, paths: Vec<String> },
 }
 
 impl Action {
     /// Returns the ref id this action targets, if any.
     pub fn ref_id(&self) -> Option<&str> {
         match self {
-            Action::ClickCoord { .. } => None,
+            Action::ClickCoord { .. } | Action::ClickCoordEx { .. } => None,
             Action::Click { ref_id }
+            | Action::ClickEx { ref_id, .. }
+            | Action::Check { ref_id, .. }
             | Action::Type { ref_id, .. }
+            | Action::TypeAppend { ref_id, .. }
             | Action::Clear { ref_id }
             | Action::Select { ref_id, .. }
+            | Action::ScrollTarget { ref_id, .. }
             | Action::Read { ref_id }
             | Action::Hover { ref_id }
-            | Action::Upload { ref_id, .. } => Some(ref_id),
+            | Action::Upload { ref_id, .. }
+            | Action::UploadMany { ref_id, .. } => Some(ref_id),
+            Action::Drag { from_ref, .. } => from_ref.as_deref(),
             Action::Press { .. }
             | Action::Scroll { .. }
             | Action::Wait { .. }
@@ -310,14 +351,21 @@ impl Action {
         matches!(
             self,
             Action::Click { .. }
+                | Action::ClickEx { .. }
                 | Action::ClickCoord { .. }
+                | Action::ClickCoordEx { .. }
+                | Action::Drag { .. }
+                | Action::Check { .. }
                 | Action::Type { .. }
+                | Action::TypeAppend { .. }
                 | Action::Clear { .. }
                 | Action::Select { .. }
                 | Action::Press { .. }
                 | Action::Scroll { .. }
+                | Action::ScrollTarget { .. }
                 | Action::Hover { .. }
                 | Action::Upload { .. }
+                | Action::UploadMany { .. }
         )
     }
 
@@ -625,8 +673,12 @@ mod action_tests {
             "outcome: no movement - page already at the bottom (y 2000 of 2000)"
         );
         assert_eq!(
-            scroll_verdict(0, 300, Some(&at_rest)),
+            scroll_verdict(0, -300, Some(&at_rest)),
             "outcome: no movement - page already at the top"
+        );
+        assert_eq!(
+            scroll_verdict(0, 300, Some(&at_rest)),
+            "outcome: no movement - page is not scrollable vertically (fits viewport height)"
         );
         assert!(scroll_verdict(0, 300, None).contains("movement not measured"));
     }

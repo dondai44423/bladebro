@@ -93,19 +93,22 @@ pub(crate) async fn wait_for_settle_adaptive(
     chirpy: bool,
 ) -> Result<SettleReport> {
     let ms = timeout.as_millis() as u64;
+    // Debounced MutationObserver (light DOM + open shadow roots): resolves
+    // right at 110ms of quiet instead of 25ms polling jitter, and enforces
+    // readyState !== 'loading' cleanly via DOMContentLoaded.
     let expr = format!(
         "new Promise(function(res){{\
-            var t0=performance.now();var last=t0;var done=false;\
-            var mo=null;\
-            try{{mo=new MutationObserver(function(){{last=performance.now();}});\
-            mo.observe(document.documentElement||document,{{childList:true,subtree:true,characterData:true}});}}catch(e){{}}\
-            function fin(v){{if(done)return;done=true;try{{if(mo)mo.disconnect();}}catch(e){{}}res(v);}}\
-            (function tick(){{\
-                var now=performance.now();\
-                if(document.readyState!=='loading'&&(now-last)>=110){{fin('settled');return;}}\
-                if((now-t0)>={ms}){{fin('timeout');return;}}\
-                setTimeout(tick,25);\
-            }})();\
+            var done=false,mo=null,qt=null,ct=null,left=200;\
+            var seen=new WeakSet();\
+            function fin(v){{if(done)return;done=true;if(qt)clearTimeout(qt);if(ct)clearTimeout(ct);try{{if(mo)mo.disconnect();}}catch(e){{}}res(v);}}\
+            function arm(){{if(done)return;if(qt)clearTimeout(qt);if(document.readyState==='loading')return;qt=setTimeout(function(){{fin('settled');}},110);}}\
+            function obs(r){{try{{if(!r||seen.has(r)||left<=0)return;seen.add(r);mo.observe(r,{{childList:true,subtree:true,characterData:true}});left--;}}catch(e){{}}}}\
+            function scan(root){{try{{var all=root.querySelectorAll?root.querySelectorAll('*'):[];for(var i=0;i<all.length&&left>0;i++){{if(all[i].shadowRoot){{obs(all[i].shadowRoot);scan(all[i].shadowRoot);}}}}}}catch(e){{}}}}\
+            try{{mo=new MutationObserver(function(l){{arm();for(var i=0;i<l.length&&left>0;i++){{var a=l[i].addedNodes;if(a)for(var j=0;j<a.length;j++){{if(a[j]&&a[j].nodeType===1){{if(a[j].shadowRoot)obs(a[j].shadowRoot);scan(a[j]);}}}}}}}});\
+            obs(document.documentElement||document);scan(document);}}catch(e){{}}\
+            if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',arm,{{once:true}});}}\
+            else{{arm();}}\
+            ct=setTimeout(function(){{fin('timeout');}},{ms});\
         }})",
     );
     let dom_res = cdp
@@ -187,14 +190,13 @@ pub async fn re_settle(cdp: &CdpSession) -> Result<()> {
     const CAP_MS: u64 = 700;
     let expr = format!(
         "new Promise(function(res){{\
-         var t0=performance.now();var last=t0;var done=false;var mo=null;\
-         try{{mo=new MutationObserver(function(){{last=performance.now();}});\
+         var done=false,mo=null,qt=null,ct=null;\
+         function fin(v){{if(done)return;done=true;if(qt)clearTimeout(qt);if(ct)clearTimeout(ct);try{{if(mo)mo.disconnect();}}catch(e){{}}res(v);}}\
+         function arm(){{if(done)return;if(qt)clearTimeout(qt);qt=setTimeout(function(){{fin('quiet');}},110);}}\
+         try{{mo=new MutationObserver(arm);\
          mo.observe(document.documentElement||document,{{childList:true,subtree:true,characterData:true}});}}catch(e){{}}\
-         function fin(v){{if(done)return;done=true;try{{if(mo)mo.disconnect();}}catch(e){{}}res(v);}}\
-         (function tick(){{var now=performance.now();\
-           if((now-last)>=110){{fin('quiet');return;}}\
-           if((now-t0)>={CAP_MS}){{fin('timeout');return;}}\
-           setTimeout(tick,25);}})();\
+         arm();\
+         ct=setTimeout(function(){{fin('timeout');}},{CAP_MS});\
          }})"
     );
     let _ = cdp

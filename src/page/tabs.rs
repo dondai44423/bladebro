@@ -226,11 +226,58 @@ impl Page {
         // Attach to the NEW target FIRST. The old code detached
         // the current session first — if the attach then failed,
         // the session was detached from everything (bricked).
-        let new_page = self.attach_tab_target(target_id).await?;
+        let mut new_page = self.attach_tab_target(target_id).await?;
         // Honor BLADE_NO_ACTIVATE and avoid raising the OS window when the
         // target is already its window's active tab (#100). A real background
         // tab still gets activated when BLADE_NO_ACTIVATE is unset.
-        new_page.activate_if_needed_with(no_activate).await?;
+        if let Err(e) = new_page.activate_if_needed_with(no_activate).await {
+            // Detach the newly attached pipe session so we don't leak a
+            // dangling auto-attach target on error.
+            if let Some(client) = &self.browser_client {
+                if let Some(sid) = new_page.cdp.session_id() {
+                    let _ = client
+                        .send(
+                            "Target.detachFromTarget",
+                            Some(serde_json::json!({ "sessionId": sid })),
+                        )
+                        .await;
+                }
+            }
+            return Err(e);
+        }
+        // Carry over session-scoped state across tab switches so switching
+        // tabs never silently disables the knowledge engine, compression
+        // setting, downloads history, or active resource-blocking rules.
+        if let Some(kb) = self.knowledge.clone() {
+            new_page.set_knowledge(kb);
+        }
+        new_page.compress_enabled.store(
+            self.compress_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let (Ok(old_dls), Ok(mut new_dls)) = (self.downloads.lock(), new_page.downloads.lock()) {
+            if !old_dls.is_empty() {
+                let mut combined = old_dls.clone();
+                combined.extend(new_dls.drain(..));
+                if combined.len() > 50 {
+                    let excess = combined.len() - 50;
+                    combined.drain(0..excess);
+                }
+                *new_dls = combined;
+            }
+        }
+        let rules = self.block_rules();
+        if rules != 0 {
+            new_page.block_from_knowledge = self.block_from_knowledge;
+            if let Err(e) = new_page
+                .intercept
+                .apply_rules(new_page.cdp_ref(), rules)
+                .await
+            {
+                eprintln!("[bladebro] carrying block rules across tab switch failed: {e}");
+            }
+        }
         // New session attached — now detach the OLD one (pipe
         // mode) so only one session stays attached. Failure
         // here is harmless (two sessions attached briefly).

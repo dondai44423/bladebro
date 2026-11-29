@@ -471,20 +471,22 @@ impl KnowledgeBase {
         let dir = root.join("domains");
         let _ = crate::platform::secure_create_dir_all(&dir);
 
-        // Write only the domains that changed. Rewriting every file (two
-        // fsyncs each, up to MAX_DOMAINS of them) on each 60 s tick held
-        // the shared knowledge mutex that navigation waits on. A failed
-        // write stays queued for the next sync.
+        // Write only the domains that changed. Pass the final path directly to
+        // `secure_write_file` (which already creates a unique temp file, fsyncs,
+        // and atomically renames into place) so we avoid double-fsyncs and never
+        // race with another process's `load_from` sweeping `*.tmp`.
         let mut failed = HashSet::new();
         for domain in std::mem::take(&mut self.changed) {
             let Some(dk) = self.domains.get(&domain) else {
                 continue;
             };
-            let path = dir.join(format!("{domain}.json"));
-            let tmp = dir.join(format!("{domain}.json.tmp"));
+            let safe = sanitize_domain_filename(&domain);
+            if safe.is_empty() {
+                continue;
+            }
+            let path = dir.join(format!("{safe}.json"));
             let written = serde_json::to_string_pretty(dk).is_ok_and(|json| {
-                crate::platform::secure_write_file(&tmp, json.as_bytes()).is_ok()
-                    && std::fs::rename(&tmp, &path).is_ok()
+                crate::platform::secure_write_file(&path, json.as_bytes()).is_ok()
             });
             if !written {
                 failed.insert(domain);
@@ -493,7 +495,11 @@ impl KnowledgeBase {
         // An evicted domain's file must go too, or it reloads at the next
         // start and MAX_DOMAINS never bounds the store on disk.
         for domain in std::mem::take(&mut self.evicted) {
-            let path = dir.join(format!("{domain}.json"));
+            let safe = sanitize_domain_filename(&domain);
+            if safe.is_empty() {
+                continue;
+            }
+            let path = dir.join(format!("{safe}.json"));
             if let Err(e) = std::fs::remove_file(&path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     self.evicted.insert(domain);
@@ -503,11 +509,8 @@ impl KnowledgeBase {
 
         // Write stats.
         let stats_path = root.join("stats.json");
-        let stats_tmp = root.join("stats.json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(&self.stats) {
-            if crate::platform::secure_write_file(&stats_tmp, json.as_bytes()).is_ok() {
-                let _ = std::fs::rename(&stats_tmp, &stats_path);
-            }
+            let _ = crate::platform::secure_write_file(&stats_path, json.as_bytes());
         }
         self.dirty = !failed.is_empty() || !self.evicted.is_empty();
         self.changed = failed;
@@ -517,19 +520,16 @@ impl KnowledgeBase {
     pub fn prune(&mut self) {
         let now = now_secs();
         let evict_age = EVICT_AGE_DAYS * 86400;
+        let stale_domain_age = 180 * 86400;
         let mut evicted = Vec::new();
         self.domains.retain(|domain, dk| {
-            let consent_ok = dk
-                .consent
-                .as_ref()
-                .map(|c| {
-                    c.confidence >= EVICT_THRESHOLD
-                        || now.saturating_sub(c.last_validated) < evict_age
-                })
-                .unwrap_or(true);
+            let consent_ok = dk.consent.as_ref().is_some_and(|c| {
+                c.confidence >= EVICT_THRESHOLD || now.saturating_sub(c.last_validated) < evict_age
+            });
             let domain_fresh = dk.visit_count > 0 && now.saturating_sub(dk.last_visit) < evict_age;
-            let keep =
-                consent_ok || domain_fresh || dk.block_config.is_some() || dk.timing.is_some();
+            let timing_fresh = dk.timing.is_some()
+                && (dk.last_visit == 0 || now.saturating_sub(dk.last_visit) < stale_domain_age);
+            let keep = consent_ok || domain_fresh || dk.block_config.is_some() || timing_fresh;
             if !keep {
                 evicted.push(domain.clone());
             }
@@ -643,11 +643,12 @@ impl KnowledgeBase {
 
     // ── Timing & network-drain knowledge ──────────────────────────────
 
-    /// Get stored settle time for a domain.
+    /// Get stored settle time for a domain (only once at least one real sample exists).
     pub fn get_settle_ms(&self, domain: &str) -> Option<u64> {
         self.domains
             .get(domain)
             .and_then(|d| d.timing.as_ref())
+            .filter(|t| t.sample_count > 0)
             .map(|t| t.settle_ms)
     }
 
@@ -666,7 +667,7 @@ impl KnowledgeBase {
         let now = now_secs();
         let dk = self.domains.entry(domain.to_string()).or_default();
         dk.timing = Some(match &dk.timing {
-            Some(t) => {
+            Some(t) if t.sample_count > 0 => {
                 let ewma = (TIMING_ALPHA * settle_ms as f64
                     + (1.0 - TIMING_ALPHA) * t.settle_ms as f64) as u64;
                 TimingKnowledge {
@@ -675,6 +676,13 @@ impl KnowledgeBase {
                     net_plateau_streak: t.net_plateau_streak,
                 }
             }
+            Some(t) => TimingKnowledge {
+                // `record_net_drain` may have created a 0-sample placeholder;
+                // do not blend the first real sample with 0.
+                settle_ms,
+                sample_count: 1,
+                net_plateau_streak: t.net_plateau_streak,
+            },
             None => TimingKnowledge {
                 settle_ms,
                 sample_count: 1,
@@ -1193,11 +1201,22 @@ fn record_working_gl_stage_to(
         updated_at: now,
     };
     let _ = crate::platform::secure_create_dir_all(root);
-    let tmp = root.join("host_launch.json.tmp");
     if let Ok(json) = serde_json::to_string_pretty(&rec) {
-        if crate::platform::secure_write_file(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = crate::platform::secure_write_file(&p, json.as_bytes());
+    }
+}
+
+/// Keep domain filenames safe on Linux, macOS, and Windows (no path separators,
+/// query/bracket chars, or `..`).
+fn sanitize_domain_filename(domain: &str) -> String {
+    let cleaned: String = domain
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.contains("..") {
+        String::new()
+    } else {
+        cleaned
     }
 }
 

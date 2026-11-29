@@ -2,8 +2,6 @@
 //! `BLADE_CONSENT` accept/off policy, and the stored-selector fast path.
 //! Split from the `perception` core.
 
-use serde_json::json;
-
 use crate::cdp::CdpSession;
 use crate::error::Result;
 
@@ -81,68 +79,28 @@ fn js_list(list: &[&str]) -> String {
 ///     stale DOM, not a live wall)
 ///   - text must match cookie/consent/GDPR vocabulary ("privacy" alone is
 ///     too weak — it's a footer/header staple)
+///
+/// Shared shadow-piercing query & visibility helpers for consent dismissal
+/// (reaches Shadow-DOM CMPs like Usercentrics `#usercentrics-root` and ignores
+/// `visibility:hidden` / `opacity:0` buttons).
+const CONSENT_HELPERS: &str = concat!(
+    "const isVis=el=>{if(!el)return false;if(el.offsetWidth+el.offsetHeight===0)return false;",
+    "try{const cs=(el.ownerDocument&&el.ownerDocument.defaultView||window).getComputedStyle(el);",
+    "if(cs.display==='none'||cs.visibility==='hidden'||cs.opacity==='0')return false;}catch(e){}return true;};",
+    "const qOne=sel=>{let r=null;try{r=document.querySelector(sel);}catch(e){return null;}if(r)return r;",
+    "const st=[document];let n=0;while(st.length&&n<4000){const cur=st.pop();const all=cur.querySelectorAll?cur.querySelectorAll('*'):[];",
+    "for(let i=0;i<all.length&&n<4000;i++){n++;const sr=all[i].shadowRoot;if(sr){try{const hit=sr.querySelector(sel);if(hit)return hit;}catch(e){}st.push(sr);}}}return null;};",
+    "const qAll=sel=>{const out=[];try{out.push(...document.querySelectorAll(sel));}catch(e){}const st=[document];let n=0;",
+    "while(st.length&&n<4000){const cur=st.pop();const all=cur.querySelectorAll?cur.querySelectorAll('*'):[];",
+    "for(let i=0;i<all.length&&n<4000;i++){n++;const sr=all[i].shadowRoot;if(sr){try{out.push(...sr.querySelectorAll(sel));}catch(e){}st.push(sr);}}}return out;};",
+);
+
 pub async fn dismiss_consent(cdp: &CdpSession) -> Result<Option<String>> {
-    let policy = std::env::var("BLADE_CONSENT").unwrap_or_else(|_| "reject".to_string());
-    if policy == "off" {
-        return Ok(None);
-    }
-    let reject = policy != "accept";
-    let reject_js = if reject { "true" } else { "false" };
-
-    let expression = "(()=>{const reject=".to_string()
-        + reject_js
-        + ";const rs="
-        + &js_list(REJECT_SELECTORS)
-        + ";const as="
-        + &js_list(ACCEPT_SELECTORS)
-        + ";const sels=reject?rs:as;for(const sel of sels){const btn=document.querySelector(sel);if(btn&&btn.offsetWidth+btn.offsetHeight>0){btn.click();return sel;}}"
-        // Generic pass — see the doc comment for why each filter exists.
-        + "const dialogs=document.querySelectorAll('[role=dialog],[class*=cookie i],[id*=cookie i],[class*=consent i],[id*=consent i],[class*=gdpr i],[id*=gdpr i],[class*=onetrust i],[class*=didomi i],[class*=cmp i]');"
-        + "for(const d of dialogs){"
-        + "if(d.offsetWidth+d.offsetHeight===0)continue;"
-        + "const text=(d.textContent||'').toLowerCase();"
-        + "if(!(/cookie|consent|gdpr/.test(text)))continue;"
-        + "const buttons=[...d.querySelectorAll('button,a')];"
-        + "if(buttons.length>12)continue;" // real consent walls are compact; a matching mega-container is site chrome
-        + "const pattern=reject?/reject|decline|refuse|deny|necessary|essential/i:/accept|agree|allow|consent/i;"
-        + "const btn=buttons.find(b=>pattern.test(b.textContent||'')&&b.offsetWidth+b.offsetHeight>0);"
-        + "if(btn){btn.click();return 'generic';}}"
-        + "return null;})()";
-
-    let res = cdp
-        .send(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": expression,
-                "returnByValue": true,
-            })),
-        )
-        .await?;
-
-    if res.get("exceptionDetails").is_some() {
-        return Ok(None);
-    }
-    let framework = res
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    Ok(framework)
+    Ok(dismiss_consent_detailed(cdp, None).await?.matched)
 }
 
 /// Try a stored consent selector first, falling back to the full ladder +
-/// generic pass in ONE single `Runtime.evaluate` round-trip.
-///
-/// Previously, a miss on the stored selector (including every normal revisit
-/// where cookies already dismissed the banner!) ran TWO sequential CDP evals,
-/// and stale stored selectors were never reported back to the knowledge base.
-/// Fusing the stored fast-path and fallback into one script guarantees <= 1
-/// CDP round-trip on every navigation while preserving all security gates:
-///   - Only replays a stored selector present in the current policy's allowlist.
-///   - Re-validates the stored match inside a visible consent-flavored container.
-///   - Reports `stored_missed` ONLY when a live banner was dismissed by a
-///     different button (never downgrades a valid selector just because cookies
-///     kept the banner hidden).
+/// generic pass in ONE single isolated-world round-trip.
 pub(crate) async fn dismiss_consent_detailed(
     cdp: &CdpSession,
     stored: Option<&str>,
@@ -167,9 +125,11 @@ pub(crate) async fn dismiss_consent_detailed(
     // Single-round-trip fused script:
     // 1. If a policy-valid stored selector is provided, test it first with the
     //    consent-context security gate; on match, click and return immediately.
-    // 2. Otherwise walk the policy ladder and then the bounded generic pass.
-    //    Prefix fallback matches with "M:" when a stored selector was present
-    //    and missed so the caller knows the stored selector went stale.
+    //    If it exists visibly but FAILS the consent-container gate, skip it in
+    //    the ladder loop too (so the gate cannot be bypassed).
+    // 2. Otherwise walk the policy ladder (shadow-piercing) and then the bounded
+    //    generic pass. Prefix fallback matches with "M:" when a stored selector
+    //    was present and missed so the caller knows the stored selector went stale.
     let expression = "(()=>{const stored=".to_string()
         + &stored_js
         + ";const reject="
@@ -178,29 +138,26 @@ pub(crate) async fn dismiss_consent_detailed(
         + &js_list(REJECT_SELECTORS)
         + ";const as="
         + &js_list(ACCEPT_SELECTORS)
-        + ";if(stored){const b=document.querySelector(stored);if(b&&b.offsetWidth+b.offsetHeight>0){const d=b.closest('[role=dialog],[class*=cookie i],[id*=cookie i],[class*=consent i],[id*=consent i],[class*=gdpr i],[id*=gdpr i],[class*=onetrust i],[class*=didomi i],[class*=cmp i]');if(d&&/cookie|consent|gdpr/.test((d.textContent||'').toLowerCase())){b.click();return 'H:'+stored;}}}"
+        + ";"
+        + CONSENT_HELPERS
+        + "let storedBlocked=false;"
+        + "if(stored){const b=qOne(stored);if(isVis(b)){const root=b.getRootNode&&b.getRootNode();const host=root&&root.host?root.host:null;const d=b.closest('[role=dialog],[class*=cookie i],[id*=cookie i],[class*=consent i],[id*=consent i],[class*=gdpr i],[id*=gdpr i],[class*=onetrust i],[class*=didomi i],[class*=cmp i]')||(host&&host.matches&&host.matches('[id*=usercentrics i],[class*=cookie i],[id*=cookie i],[class*=consent i],[id*=consent i]')?host:null);const txt=((d&&d.textContent)||(root&&root!==document?root.textContent:'')||'').toLowerCase();if(d&&/cookie|consent|gdpr/.test(txt)){b.click();return 'H:'+stored;}storedBlocked=true;}}"
         + "const pfx=stored?'M:':'H:';"
-        + "const sels=reject?rs:as;for(const sel of sels){const btn=document.querySelector(sel);if(btn&&btn.offsetWidth+btn.offsetHeight>0){btn.click();return (sel===stored?'H:':pfx)+sel;}}"
-        + "const dialogs=document.querySelectorAll('[role=dialog],[class*=cookie i],[id*=cookie i],[class*=consent i],[id*=consent i],[class*=gdpr i],[id*=gdpr i],[class*=onetrust i],[class*=didomi i],[class*=cmp i]');"
+        + "const sels=reject?rs:as;for(const sel of sels){if(storedBlocked&&sel===stored)continue;const btn=qOne(sel);if(isVis(btn)){btn.click();return (sel===stored?'H:':pfx)+sel;}}"
+        + "const dialogs=qAll('[role=dialog],[class*=cookie i],[id*=cookie i],[class*=consent i],[id*=consent i],[class*=gdpr i],[id*=gdpr i],[class*=onetrust i],[class*=didomi i],[class*=cmp i]');"
         + "for(const d of dialogs){"
-        + "if(d.offsetWidth+d.offsetHeight===0)continue;"
+        + "if(!isVis(d))continue;"
         + "const text=(d.textContent||'').toLowerCase();"
         + "if(!(/cookie|consent|gdpr/.test(text)))continue;"
         + "const buttons=[...d.querySelectorAll('button,a')];"
         + "if(buttons.length>12)continue;"
         + "const pattern=reject?/reject|decline|refuse|deny|necessary|essential/i:/accept|agree|allow|consent/i;"
-        + "const btn=buttons.find(b=>pattern.test(b.textContent||'')&&b.offsetWidth+b.offsetHeight>0);"
+        + "const btn=buttons.find(b=>pattern.test(b.textContent||'')&&isVis(b));"
         + "if(btn){btn.click();return pfx+'generic';}}"
         + "return null;})()";
 
     let res = cdp
-        .send(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": expression,
-                "returnByValue": true,
-            })),
-        )
+        .eval_isolated_with_timeout(&expression, true, false, std::time::Duration::from_secs(5))
         .await?;
 
     if res.get("exceptionDetails").is_some() {

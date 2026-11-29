@@ -71,10 +71,37 @@ impl InterceptState {
                 "fonts" | "font" => mask |= BLOCK_FONTS,
                 "media" | "video" | "audio" => mask |= BLOCK_MEDIA,
                 "trackers" | "tracker" | "analytics" | "ads" => mask |= BLOCK_TRACKERS,
+                "all" => mask |= BLOCK_IMAGES | BLOCK_FONTS | BLOCK_MEDIA | BLOCK_TRACKERS,
                 _ => {}
             }
         }
         mask
+    }
+
+    /// Strict variant for tool/CLI input: rejects unknown tokens instead of
+    /// silently turning blocking off when a caller makes a typo.
+    pub fn parse_classes_strict(spec: &str) -> std::result::Result<u32, String> {
+        let mut mask = 0u32;
+        for tok in spec.split(',') {
+            let t = tok.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                continue;
+            }
+            match t.as_str() {
+                "images" | "image" | "img" => mask |= BLOCK_IMAGES,
+                "fonts" | "font" => mask |= BLOCK_FONTS,
+                "media" | "video" | "audio" => mask |= BLOCK_MEDIA,
+                "trackers" | "tracker" | "analytics" | "ads" => mask |= BLOCK_TRACKERS,
+                "all" => mask |= BLOCK_IMAGES | BLOCK_FONTS | BLOCK_MEDIA | BLOCK_TRACKERS,
+                "none" | "off" => {}
+                other => {
+                    return Err(format!(
+                        "unknown block class '{other}' (use images, fonts, media, trackers, all, or none)"
+                    ));
+                }
+            }
+        }
+        Ok(mask)
     }
 
     /// Human-readable list of active classes, for `state op=block get`.
@@ -184,11 +211,25 @@ impl InterceptState {
     }
 }
 
-/// Extract the host (no port, no path) from a URL. Lowercased.
+/// Extract the host (no port, no path, no query/fragment/userinfo) from a URL. Lowercased.
 pub fn url_host(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if let Some(h) = parsed.host_str() {
+            return h
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+        }
+    }
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    let host_port = after_scheme.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
@@ -385,9 +426,22 @@ pub fn should_block(resource_type: &str, url: &str, rules: u32, page_domain: &st
     }
     let req_domain = registrable_domain(&host);
 
-    // NEVER block bot-detection vendors, regardless of class.
+    // NEVER block Cloudflare challenge paths (`/cdn-cgi/...`) on any host.
+    if url.contains("/cdn-cgi/") {
+        return false;
+    }
+
+    // NEVER block bot-detection vendors, regardless of class (label-boundary match).
     for nb in NEVER_BLOCK_DOMAINS {
-        if req_domain == *nb || host.ends_with(nb) || host.contains(nb) {
+        if *nb == "cdn-cgi" {
+            continue;
+        }
+        if req_domain == *nb
+            || host == *nb
+            || host
+                .strip_suffix(nb)
+                .is_some_and(|rest| rest.ends_with('.'))
+        {
             return false;
         }
     }
@@ -464,60 +518,76 @@ pub async fn run_interception(
         state.add_pending(request_id);
         let block = state.verdict(resource_type, url, frame_id, &main_frame);
 
-        let verdict = if block {
-            cdp.send(
-                "Fetch.failRequest",
-                Some(serde_json::json!({
-                    "requestId": request_id,
-                    "errorReason": "BlockedByClient",
-                })),
-            )
-            .await
-        } else {
-            cdp.send(
-                "Fetch.continueRequest",
-                Some(serde_json::json!({ "requestId": request_id })),
-            )
-            .await
-        };
-        if block && verdict.is_ok() {
-            state.blocked_requests.fetch_add(1, Ordering::Relaxed);
-        }
-        state.remove_pending(request_id);
-
-        // A Closed session means the browser died; the serve() loop
-        // relaunches and this task is dropped with the old session.
-        if verdict.is_err() {
-            let is_closed = matches!(
-                verdict.as_ref().err(),
-                Some(crate::error::BladeError::Closed)
-            );
-            if is_closed {
-                return;
+        // Dispatch Fetch.failRequest / Fetch.continueRequest concurrently so
+        // 60+ parallel subresources never serialize into 60 sequential CDP RTTs
+        // and the event loop never stalls behind a slow response.
+        let cdp_req = cdp.clone();
+        let state_req = state.clone();
+        let req_id = request_id.to_string();
+        tokio::spawn(async move {
+            let verdict = if block {
+                cdp_req
+                    .send(
+                        "Fetch.failRequest",
+                        Some(serde_json::json!({
+                            "requestId": &req_id,
+                            "errorReason": "BlockedByClient",
+                        })),
+                    )
+                    .await
+            } else {
+                cdp_req
+                    .send(
+                        "Fetch.continueRequest",
+                        Some(serde_json::json!({ "requestId": &req_id })),
+                    )
+                    .await
+            };
+            if block && verdict.is_ok() {
+                state_req.blocked_requests.fetch_add(1, Ordering::Relaxed);
             }
-        }
+            state_req.remove_pending(&req_id);
+        });
     }
+}
+
+/// Build the minimal CDP `Fetch.enable` pattern list for `mask`.
+/// When `BLOCK_TRACKERS` is off, only inert resource types (`Image`/`Font`/`Media`)
+/// are intercepted by Chrome — Document/Script/Stylesheet/XHR/Fetch pass straight
+/// through Chromium's network stack with zero CDP pause overhead.
+fn fetch_patterns_for_mask(mask: u32) -> Vec<serde_json::Value> {
+    if mask & BLOCK_TRACKERS != 0 {
+        return vec![serde_json::json!({ "urlPattern": "*" })];
+    }
+    let mut patterns = Vec::with_capacity(3);
+    if mask & BLOCK_IMAGES != 0 {
+        patterns.push(serde_json::json!({ "urlPattern": "*", "resourceType": "Image" }));
+    }
+    if mask & BLOCK_FONTS != 0 {
+        patterns.push(serde_json::json!({ "urlPattern": "*", "resourceType": "Font" }));
+    }
+    if mask & BLOCK_MEDIA != 0 {
+        patterns.push(serde_json::json!({ "urlPattern": "*", "resourceType": "Media" }));
+    }
+    if patterns.is_empty() {
+        patterns.push(serde_json::json!({ "urlPattern": "*" }));
+    }
+    patterns
 }
 
 impl InterceptState {
     /// Switch to the `mask` block classes, toggling the CDP Fetch domain on
-    /// the off/on edges so interception costs nothing while blocking is off.
-    ///
-    /// The mask is stored before the toggle (the first requests a fresh
-    /// Fetch.enable pauses must already see it) and rolled back if the
-    /// toggle fails. The stored mask is both what `state block get` reports
-    /// and what decides whether the next call toggles: left in place after
-    /// a failed Fetch.enable it reported blocking that was not happening,
-    /// and every later call (including navigate's stored per-domain config)
-    /// saw a non-zero mask and never retried the enable.
+    /// the off/on edges (and updating patterns when resource-type filters change)
+    /// so interception costs nothing while blocking is off and never pauses
+    /// non-blocked resource types when tracker blocking is off.
     pub async fn apply_rules(&self, cdp: &CdpSession, mask: u32) -> crate::error::Result<u32> {
         let was = self.rules();
         self.set_rules(mask);
-        let toggled = if mask != 0 && was == 0 {
-            // Enable interception: pause every request so we can decide.
+        let toggled = if mask != 0 && mask != was {
+            let patterns = fetch_patterns_for_mask(mask);
             cdp.send(
                 "Fetch.enable",
-                Some(serde_json::json!({ "patterns": [{ "urlPattern": "*" }] })),
+                Some(serde_json::json!({ "patterns": patterns })),
             )
             .await
             .map(drop)
@@ -794,5 +864,41 @@ mod tests {
             InterceptState::describe(BLOCK_IMAGES | BLOCK_MEDIA),
             "images,media"
         );
+    }
+
+    #[test]
+    fn parse_classes_strict_rejects_typos_and_accepts_all() {
+        assert_eq!(
+            InterceptState::parse_classes_strict("images,fonts").unwrap(),
+            BLOCK_IMAGES | BLOCK_FONTS
+        );
+        assert_eq!(
+            InterceptState::parse_classes_strict("all").unwrap(),
+            BLOCK_IMAGES | BLOCK_FONTS | BLOCK_MEDIA | BLOCK_TRACKERS
+        );
+        assert!(InterceptState::parse_classes_strict("imags").is_err());
+        assert!(InterceptState::parse_classes_strict("images,bogus").is_err());
+    }
+
+    #[test]
+    fn url_host_handles_query_fragment_userinfo_and_ipv6() {
+        assert_eq!(url_host("https://example.com?foo=1"), "example.com");
+        assert_eq!(url_host("https://example.com#section"), "example.com");
+        assert_eq!(
+            url_host("https://user:pass@sub.example.com:8443/x"),
+            "sub.example.com"
+        );
+        assert_eq!(url_host("http://[::1]:9222/json"), "::1");
+    }
+
+    #[test]
+    fn cloudflare_cdn_cgi_challenge_path_is_never_blocked() {
+        let r = BLOCK_IMAGES | BLOCK_FONTS | BLOCK_MEDIA | BLOCK_TRACKERS;
+        assert!(!should_block(
+            "Image",
+            "https://example.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1",
+            r,
+            "example.com"
+        ));
     }
 }

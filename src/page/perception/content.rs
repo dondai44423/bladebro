@@ -2,40 +2,36 @@
 //! (`capture_markdown` + scoped), heading outline. The markdown script
 //! lives in `../js/markdown.js`. Split from the `perception` core.
 
-use serde_json::json;
+use std::time::Duration;
 
 use crate::cdp::CdpSession;
-use crate::error::Result;
+use crate::error::{BladeError, Result};
 
 use super::{JS_PREAMBLE, JS_READ_TREE};
 
-/// Extract visible text content from the page body, excluding scripts,
-/// styles, ads, and hidden elements. Returns at most `budget` characters.
-///
-/// Walks the live tree with computed-style visibility, descending open
-/// shadow roots and same-origin iframes. (The old clone-based version lost
-/// every shadow and iframe text — cloneNode does not clone shadow trees —
-/// and, because `innerText` on a detached clone degrades to `textContent`,
-/// leaked display:none text against this contract.) Text collapses to
-/// single spaces and truncates to the budget.
-pub async fn capture_content(cdp: &CdpSession, budget: usize) -> Result<String> {
-    let expr = content_expr(budget);
-    let res = cdp
-        .send(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": expr,
-                "returnByValue": true,
-            })),
-        )
-        .await?;
-
+fn eval_text_result(res: &serde_json::Value, label: &str) -> Result<String> {
+    if let Some(ex) = res.get("exceptionDetails") {
+        let detail = ex
+            .pointer("/exception/description")
+            .or_else(|| ex.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("JS exception");
+        return Err(BladeError::Other(format!("{label} failed: {detail}")));
+    }
     let text = res
         .get("result")
         .and_then(|r| r.get("value"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     Ok(text.to_string())
+}
+
+pub async fn capture_content(cdp: &CdpSession, budget: usize) -> Result<String> {
+    let expr = content_expr(budget);
+    let res = cdp
+        .eval_isolated_with_timeout(&expr, true, false, Duration::from_secs(10))
+        .await?;
+    eval_text_result(&res, "capture_content")
 }
 
 /// Build the visible-text probe used by [`capture_content`]. The script
@@ -100,23 +96,12 @@ pub(super) fn markdown_expr(budget: usize, scoped: Option<(&str, &[usize])>) -> 
         .replace("__SCOPE_MAIN__", &scope_main))
 }
 
-/// Run an assembled markdown expression and return its text.
+/// Run an assembled markdown expression in the isolated world and return its text.
 async fn run_markdown(cdp: &CdpSession, expr: String) -> Result<String> {
     let res = cdp
-        .send(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": expr,
-                "returnByValue": true,
-            })),
-        )
+        .eval_isolated_with_timeout(&expr, true, false, Duration::from_secs(10))
         .await?;
-    let text = res
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    Ok(text.to_string())
+    eval_text_result(&res, "capture_markdown")
 }
 
 /// Outline extraction: return just the page title + heading hierarchy.
@@ -125,20 +110,9 @@ async fn run_markdown(cdp: &CdpSession, expr: String) -> Result<String> {
 pub async fn capture_outline(cdp: &CdpSession) -> Result<String> {
     let expr = outline_expr();
     let res = cdp
-        .send(
-            "Runtime.evaluate",
-            Some(json!({
-                "expression": expr,
-                "returnByValue": true,
-            })),
-        )
+        .eval_isolated_with_timeout(&expr, true, false, Duration::from_secs(10))
         .await?;
-    let text = res
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    Ok(text.to_string())
+    eval_text_result(&res, "capture_outline")
 }
 
 /// Heading outlines traverse the visible shadow/iframe tree; hidden frames
