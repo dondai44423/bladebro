@@ -132,7 +132,8 @@ pub async fn run_daemon() -> Result<()> {
     }
 
     eprintln!("[bladebro] daemon listening on {}", path.display());
-    let _ = std::fs::write(pid_path(), std::process::id().to_string());
+    let _ =
+        crate::platform::secure_write_file(&pid_path(), std::process::id().to_string().as_bytes());
 
     let mut browser: Option<crate::browser::Browser> = None;
     let mut page: Option<Page> = None;
@@ -140,6 +141,8 @@ pub async fn run_daemon() -> Result<()> {
     // latch (see the per-command drift check below).
     let mut launched = 0u64;
     let mut stale_warned = false;
+    // Track resource-blocking config so it survives idle shutdown/relaunch.
+    let mut block_classes: Option<String> = None;
     let mut last_activity = std::time::Instant::now();
     let idle_secs: u64 = std::env::var("BLADE_IDLE_TIMEOUT")
         .ok()
@@ -294,6 +297,11 @@ pub async fn run_daemon() -> Result<()> {
                             if let Some(ref mut p) = page {
                                 p.set_knowledge(knowledge.clone());
                             }
+                            if let Some(ref bc) = block_classes {
+                                if let Some(ref mut p) = page {
+                                    let _ = p.set_block_classes(bc).await;
+                                }
+                            }
                             // Never warm the real lane: it would navigate the
                             // user's own browser to seed sites.
                             if !crate::realbrowser::real_lane()
@@ -357,11 +365,12 @@ pub async fn run_daemon() -> Result<()> {
                     );
                 }
                 advisories.extend(crate::browser::pending_notes());
+                let json_resp = crate::mcp::server::json_response(&args);
                 let with_notes = |text: String| -> String {
                     if advisories.is_empty() {
                         text
                     } else {
-                        format!("{}\n{}", advisories.join("\n"), text)
+                        crate::mcp::server::append_notices(text, &advisories.join("\n"), json_resp)
                     }
                 };
 
@@ -371,6 +380,7 @@ pub async fn run_daemon() -> Result<()> {
                         "ok": true,
                         "text": with_notes(r.text),
                         "image": r.image,
+                        "image_ext": r.image_ext,
                         "image_path": r.image_path,
                         "is_error": r.is_error,
                     }),
@@ -389,6 +399,11 @@ pub async fn run_daemon() -> Result<()> {
                                 if let Some(ref mut p) = page {
                                     p.set_knowledge(knowledge.clone());
                                 }
+                                if let Some(ref bc) = block_classes {
+                                    if let Some(ref mut p) = page {
+                                        let _ = p.set_block_classes(bc).await;
+                                    }
+                                }
                                 let p = page.as_mut().unwrap();
                                 if !crate::mcp::server::retry_safe(tool, &args) {
                                     json!({"ok":false,"error":"Browser connection lost mid-action; outcome UNKNOWN. Chrome restarted. Inspect the destination before repeating the action."})
@@ -397,6 +412,7 @@ pub async fn run_daemon() -> Result<()> {
                                         "ok": true,
                                         "text": with_notes(r.text),
                                         "image": r.image,
+                                        "image_ext": r.image_ext,
                                         "image_path": r.image_path,
                                         "is_error": r.is_error,
                                     }),
@@ -410,8 +426,63 @@ pub async fn run_daemon() -> Result<()> {
                             Err(e) => json!({ "ok": false, "error": format!("reconnect failed: {e}") }),
                         }
                     }
+                    Err(e) if crate::mcp::server::is_dead_tab_error(&e) => {
+                        eprintln!("[bladebro] attached tab died, opening a fresh tab...");
+                        let p = page.as_mut().unwrap();
+                        let recovered = match p.open_tab_target("about:blank").await {
+                            Ok(new_id) => p.switch_tab(&new_id).await,
+                            Err(re) => Err(re),
+                        };
+                        match recovered {
+                            Ok(()) if crate::mcp::server::retry_safe(tool, &args) => {
+                                advisories.push(
+                                    "note: the attached tab closed externally; bladebro opened a fresh tab (about:blank) and retried."
+                                        .into(),
+                                );
+                                match dispatch_or_shutdown(&mut signals, tool, &args, p).await {
+                                    Some(Ok(r)) => json!({
+                                        "ok": true,
+                                        "text": crate::mcp::server::append_notices(
+                                            r.text,
+                                            &advisories.join("\n"),
+                                            json_resp
+                                        ),
+                                        "image": r.image,
+                                        "image_ext": r.image_ext,
+                                        "image_path": r.image_path,
+                                        "is_error": r.is_error,
+                                    }),
+                                    Some(Err(e2)) => json!({ "ok": false, "error": e2.to_string() }),
+                                    None => {
+                                        cancelled = true;
+                                        cancelled_by_signal()
+                                    }
+                                }
+                            }
+                            Ok(()) => json!({
+                                "ok": true,
+                                "text": "Tab closed mid-action; outcome UNKNOWN. A fresh tab is ready. Inspect the destination before repeating the action.",
+                                "is_error": true,
+                            }),
+                            Err(re) => json!({
+                                "ok": false,
+                                "error": format!("{e} (tab recovery failed: {re})")
+                            }),
+                        }
+                    }
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
                 };
+
+                // Track block config for restoration after relaunch.
+                {
+                    let rules = page.as_ref().map(|p| p.block_rules()).unwrap_or(0);
+                    if rules != 0 {
+                        block_classes =
+                            Some(crate::page::intercept::InterceptState::describe(rules));
+                    } else {
+                        block_classes = None;
+                    }
+                }
 
                 let resp_str = serde_json::to_string(&resp).unwrap_or_default();
                 let _ = reader.get_mut().write_all(resp_str.as_bytes()).await;
@@ -478,6 +549,9 @@ pub async fn run_daemon() -> Result<()> {
             }
         }
     }
+
+    // Stop accepting new connections immediately before tearing down Chrome.
+    drop(listener);
 
     // Cleanup: persist live logins, then kill Chrome gracefully.
     // (Never on the real lane — not our cookie store.)

@@ -44,7 +44,7 @@ pub async fn handle_eval(
     // the honest EvalError is surfaced with a hint.
     let wrappers = eval_wrappers(js);
     let expressions: Vec<String> = if ref_id.is_empty() {
-        wrappers.to_vec()
+        wrappers
     } else {
         page.ensure_ref(ref_id).await?;
         let (sig, frame) = {
@@ -54,7 +54,8 @@ pub async fn handle_eval(
                 .ok_or_else(|| BladeError::StaleRef(ref_id.to_string()))?;
             (el.raw.sig.clone(), el.raw.frame.clone())
         };
-        ref_eval_expressions(&[&wrappers[0], &wrappers[1]], &sig, &frame)?
+        let refs: Vec<&str> = wrappers.iter().map(String::as_str).collect();
+        ref_eval_expressions(&refs, &sig, &frame)?
     };
 
     // Baseline of open page targets, captured once before evaluation, so the
@@ -153,7 +154,7 @@ pub async fn handle_eval(
         }
 
         let value = res.get("result").and_then(|r| r.get("value")).cloned();
-        if let Some(ref v) = value {
+        let result = if let Some(ref v) = value {
             if v.get("__blade_not_found").and_then(|b| b.as_bool()) == Some(true) {
                 return Err(BladeError::ElementNotFound(format!(
                     "{ref_id} not found in live DOM"
@@ -161,18 +162,17 @@ pub async fn handle_eval(
             }
             if !ref_id.is_empty() {
                 if v.get("__blade_undef").and_then(|b| b.as_bool()) == Some(true) {
-                    return format_eval_undefined(json_out);
+                    format_eval_undefined(json_out)?
+                } else if let Some(inner) = v.get("__blade_result") {
+                    format_eval_value(inner, json_out).await?
+                } else {
+                    format_eval_value(v, json_out).await?
                 }
-                if let Some(inner) = v.get("__blade_result") {
-                    let inner = inner.clone();
-                    return format_eval_value(&inner, json_out).await;
-                }
+            } else {
+                format_eval_value(v, json_out).await?
             }
-        }
-
-        let result = match &value {
-            Some(v) => format_eval_value(v, json_out).await?,
-            None => format_eval_undefined(json_out)?,
+        } else {
+            format_eval_undefined(json_out)?
         };
 
         // Bug 3: Detect window.open popups. After eval, if the expression
@@ -218,15 +218,21 @@ pub async fn handle_eval(
     unreachable!("at least one expression candidate is always provided");
 }
 
-/// The expression wrapper and the direct-eval fallback (see handle_eval).
-fn eval_wrappers(js: &str) -> [String; 2] {
-    [
-        format!("(function(){{ return ({js}); }})()"),
-        format!(
-            "(function(){{ return eval({}); }})()",
-            serde_json::to_string(js).unwrap_or_else(|_| "\"\"".into())
-        ),
-    ]
+/// Expression wrapper, optional top-level `await` wrappers, and direct-eval
+/// fallback (see handle_eval). Async wrappers run only after a parse-time
+/// SyntaxError (so non-await code pays zero overhead and side effects never
+/// run twice).
+fn eval_wrappers(js: &str) -> Vec<String> {
+    let mut out = vec![format!("(function(){{ return ({js}); }})()")];
+    if js.contains("await") {
+        out.push(format!("(async function(){{ return ({js}); }})()"));
+        out.push(format!("(async function(){{ {js} }})()"));
+    }
+    out.push(format!(
+        "(function(){{ return eval({}); }})()",
+        serde_json::to_string(js).unwrap_or_else(|_| "\"\"".into())
+    ));
+    out
 }
 
 /// The eval-with-ref expressions: locate the element, then run each candidate
@@ -514,5 +520,16 @@ mod eval_contract_tests {
         assert_eq!(shape_of(&json!(1.5)), "number");
         assert_eq!(shape_of(&json!(false)), "boolean");
         assert_eq!(shape_of(&json!(null)), "null");
+    }
+
+    #[test]
+    fn eval_wrappers_include_async_only_when_await_is_present() {
+        let sync_w = super::eval_wrappers("1 + 2");
+        assert_eq!(sync_w.len(), 2);
+        assert!(sync_w.iter().all(|w| !w.contains("async function")));
+        let async_w = super::eval_wrappers("await fetch('/api').then(r => r.json())");
+        assert_eq!(async_w.len(), 4);
+        assert!(async_w[1].contains("async function"));
+        assert!(async_w[2].contains("async function"));
     }
 }

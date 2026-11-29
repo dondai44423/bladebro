@@ -69,7 +69,7 @@ pub fn all_tools() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "act",
-            description: "Interact; returns verified verdict + delta (navigate adds refs + content preview). Prefer ref > text/label > selector; click x,y overrides targets. Refs self-heal on-page; refresh after nav/tab switch. Ambiguity returns candidate refs (pick ref/selector/nth). Popups keep opener active; switch-tab by returned ID.\nActions — Nav: navigate(url,block?), back, forward, reload. Input: click, type(replaces+verifies; press=Enter submits once), clear, select(option), press(key/chord; targeted focuses first), fill(multi-field + opt submit), hover, scroll(dx/dy), upload(ref|selector + text=path). Wait/Inspect: wait(condition + text|selector|js), read(live value/toggle/select options; format=json), dialog(arm expect= before trigger), eval(js; ref|selector binds el; format=json). Data/Files: extract, paginate(next,max,extract), collect(url,max), download(url; body:true for <=32MiB HTTP body), pdf. Compose: batch(sequential steps, incl. see/extract/state; optional:true continues runtime failure; slim inherits).\nurl= navigates first (except download/collect/state). Plans validate before effects (<=1000 steps, depth <=32); runtime failures keep prior effects. Errors include page state + HTTP status (e.g. 429 + Retry-After). trusted:false = untrusted fallback; degraded:true = unknown outcome — inspect before retrying mutations. Quiet clicks never replay.",
+            description: "Interact; returns verified verdict + delta (navigate adds refs + content preview). Prefer ref > text/label > selector; click x,y overrides targets. Refs self-heal on-page; refresh after nav/tab switch. Ambiguity returns candidate refs (pick ref/selector/nth). Popups keep opener active; switch-tab by returned ID.\nActions — Nav: navigate(url,block?), back, forward, reload. Input: click(button/double/modifiers?), drag(to_ref|to_selector|to_x+to_y), check/uncheck, type(append?, press=Enter), clear, select(option), press(key/chord), fill(multi-field + submit?), hover, scroll(dx/dy/direction/target?), upload(ref|selector|label + text|paths). Wait/Inspect: wait(condition + text|selector|js), read(format=json?), dialog(arm expect=), eval(js, top-level await ok; ref|selector binds el). Data/Files: extract, paginate, collect, download(body:true for <=32MiB HTTP), pdf. Compose: batch(steps incl. see/extract/state; optional:true continues; slim inherits).\nurl= (+block?) navigates first (except download/collect/state). Plans validate before effects (<=1000 steps, depth <=32). trusted:false = untrusted fallback; degraded:true = unknown outcome — inspect before retrying mutations.",
             input_schema: json!({
                 "type": "object",
                 "required": ["action"],
@@ -78,37 +78,50 @@ pub fn all_tools() -> Vec<ToolDef> {
                         "type": "string",
                         "enum": ACT_ACTIONS,
                     },
-                    "ref": {"type": "string", "description": "Element ID (e.g. e5); self-heals on-page, refresh after nav/tab switch."},
-                    "text": {"type": "string", "description": "click/hover: visible text; type: replacement value; upload: file path; wait: match text."},
-                    "label": {"type": "string", "description": "Control label for click/type/fill/select/clear/read/hover/press (not upload)."},
-                    "selector": {"type": "string", "description": "CSS selector (open shadows; wait also checks same-origin frames). Hidden targets refuse."},
+                    "ref": {"type": "string", "description": "Element ID (e.g. e5)."},
+                    "text": {"type": "string", "description": "click/hover: visible text; type: value; upload: file path; wait: match text."},
+                    "label": {"type": "string", "description": "Control label for click/type/fill/select/clear/read/hover/press/check/upload."},
+                    "selector": {"type": "string", "description": "CSS selector (open shadows + same-origin frames)."},
                     "role": {"type": "string", "description": "Role filter (button, textbox, link, checkbox, combobox, etc.)."},
-                    "nth": {"type": "integer", "minimum": 1, "description": "1-based match index; out of range refuses with count."},
-                    "key": {"type": "string", "description": "Key/chord: Enter, Tab, Escape, Backspace, ArrowDown, Control+a, Meta+Enter, Shift+Tab."},
-                    "press": {"type": "string", "description": "type: key/chord sent once after verified typing (e.g. Enter)."},
-                    "x": {"type": "number", "description": "click: viewport CSS px (supply x and y; overrides targets)."},
+                    "nth": {"type": "integer", "minimum": 1, "description": "1-based match index."},
+                    "key": {"type": "string", "description": "Key/chord: Enter, Tab, Escape, F1-F12, Control+a, Meta+Enter, Shift+Tab."},
+                    "press": {"type": "string", "description": "type: key/chord sent once after verified typing."},
+                    "append": {"type": "boolean", "description": "type: append instead of replacing field value."},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "click: mouse button."},
+                    "double": {"type": "boolean", "description": "click: double-click."},
+                    "click_count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "click: 1-3 clicks."},
+                    "modifiers": {"type": "array", "items": {"type": "string"}, "description": "click: Alt/Control/Meta/Shift."},
+                    "x": {"type": "number", "description": "Viewport CSS px (supply x and y)."},
                     "y": {"type": "number"},
-                    "block": {"type": "string", "description": "navigate: comma-separated images,fonts,media,trackers (remembered per domain)."},
-                    "url": {"type": "string", "description": "Target URL for navigate/download/collect; on other non-state actions, navigates first."},
+                    "to_ref": {"type": "string", "description": "drag destination ref."},
+                    "to_selector": {"type": "string", "description": "drag destination selector."},
+                    "to_text": {"type": "string", "description": "drag destination text."},
+                    "to_label": {"type": "string", "description": "drag destination label."},
+                    "to_x": {"type": "number", "description": "drag destination x."},
+                    "to_y": {"type": "number", "description": "drag destination y."},
+                    "block": {"type": "string", "description": "images,fonts,media,trackers,all,none (remembered per domain)."},
+                    "url": {"type": "string", "description": "Target URL (navigates first on non-state actions)."},
                     "dx": {"type": "integer"},
                     "dy": {"type": "integer"},
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right", "top", "bottom", "into-view"], "description": "scroll direction."},
                     "condition": {
                         "type": "string",
-                        "enum": ["element", "selector", "title", "settle", "network", "network-idle", "url", "text", "js"],
-                        "description": "wait: element/text/title/url use text=; selector uses selector=; js uses js=; settle=DOM quiet; network=300ms idle."
+                        "enum": ["element", "element-gone", "selector", "selector-gone", "title", "settle", "network", "network-idle", "url", "url-change", "text", "text-gone", "js"],
+                        "description": "wait: *-gone waits for disappearance; url-change waits for navigation; settle=DOM quiet; network=300ms idle."
                     },
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 3600, "description": "Seconds 0-3600. Defaults: wait 10, download/collect/dialog 30."},
-                    "js": {"type": "string", "description": "eval: JS (ref/selector binds el). wait/if/while condition=js: expression."},
-                    "expect": {"type": "string", "description": "dialog: alert|confirm|prompt|beforeunload|any|clear (arm first). Other: navigation|dom-change|none|any."},
+                    "js": {"type": "string", "description": "eval: JS (top-level await ok; ref/selector binds el). wait/if/while: expression."},
+                    "expect": {"type": "string", "description": "dialog: alert|confirm|prompt|beforeunload|any|clear. Other: navigation|dom-change|none|any."},
                     "accept": {"type": "boolean", "description": "dialog: accept (default true) or cancel."},
-                    "prompt_text": {"type": "string", "description": "dialog: text for prompt() when accepting."},
-                    "message": {"type": "string", "description": "dialog: case-insensitive message substring filter."},
+                    "prompt_text": {"type": "string", "description": "dialog: prompt() text."},
+                    "message": {"type": "string", "description": "dialog: message substring filter."},
                     "option": {"type": "string", "description": "select: label, text, or value."},
-                    "slim": {"type": "boolean", "description": "Verdict-only on success (batch/run inherit); reads/errors keep detail."},
-                    "format": {"type": "string", "enum": ["text", "json"], "description": "read/eval/extract: json returns payload, {data,note}, or {artifact,bytes,next_offset:0}."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "upload: multiple file paths."},
+                    "slim": {"type": "boolean", "description": "Verdict-only on success (batch/run inherit)."},
+                    "format": {"type": "string", "enum": ["text", "json"], "description": "read/eval/extract/collect: json payload or artifact envelope."},
                     "fields": {
                         "type": "array",
-                        "description": "fill: [{ref|label|selector, role?, nth?, text|option|check}]. Toggles use check=true/false (omit to toggle).",
+                        "description": "fill: [{ref|label|selector, role?, nth?, text|option|check}].",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -119,16 +132,16 @@ pub fn all_tools() -> Vec<ToolDef> {
                                 "nth": {"type": "integer", "minimum": 1},
                                 "text": {"type": "string"},
                                 "option": {"type": "string"},
-                                "check": {"type": "boolean", "description": "true=check, false=uncheck, omit=toggle."}
+                                "check": {"type": "boolean"}
                             }
                         }
                     },
-                    "submit": {"type": "string", "description": "fill: submit ref, text, or selector=/ref=/text= prefix (dispatched once)."},
+                    "submit": {"type": "string", "description": "fill: submit ref, text, or selector=/ref=/text= prefix."},
                     "name": {"type": "string", "description": "save/load: session name."},
                     "target_id": {"type": "string", "description": "switch-tab/close-tab: tab ID."},
                     "steps": {
                         "type": "array",
-                        "description": "batch: act/see/extract/state steps (no nested batch). optional:true continues runtime failure.",
+                        "description": "batch: act/see/extract/state steps (no nested batch).",
                         "items": {
                             "type": "object",
                             "required": ["action"],
@@ -138,13 +151,13 @@ pub fn all_tools() -> Vec<ToolDef> {
                             }
                         }
                     },
-                    "sort": {"type": "string", "enum": ["confidence", "top", "new", "controversial", "old", "qa"], "description": "Reddit post extract sort."},
+                    "sort": {"type": "string", "enum": ["confidence", "top", "new", "controversial", "old", "qa"]},
                     "next": {"type": "string", "description": "paginate: CSS selector or text=/label=/ref= prefix."},
-                    "max": {"type": "integer", "description": "collect: max items (default 100); paginate: max pages (default 5, max 100)."},
-                    "extract": {"type": "string", "enum": ["auto", "json", "links", "forms"], "description": "extract/paginate read kind (default auto)."},
-                    "template": {"type": "object", "description": "extract=json template (see `see`)."},
-                    "limit": {"type": "integer", "description": "Per-page extraction item cap."},
-                    "body": {"type": "boolean", "description": "download: raw HTTP body (<=32MiB/30s, no cookies; HTTP(S) BLADE_PROXY) vs browser attachment."},
+                    "max": {"type": "integer", "description": "collect: max items (100); paginate: max pages (5, max 100)."},
+                    "extract": {"type": "string", "enum": ["auto", "json", "links", "forms"]},
+                    "template": {"type": "object"},
+                    "limit": {"type": "integer"},
+                    "body": {"type": "boolean", "description": "download: raw HTTP body (<=32MiB, no cookies)."},
                     "path": {"type": "string", "description": "pdf: output path."},
                     "landscape": {"type": "boolean"},
                     "printBackground": {"type": "boolean"},
@@ -218,27 +231,28 @@ pub fn all_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run",
-            description: "Execute multi-step browser plans in ONE call with if/while branching, inline see/extract/state reads, and optional structured JSON receipts. Use `act batch` for simple linear steps; use `run` for conditions, loops, or format=json step receipts.\nSteps reuse act/see/state fields (fill/eval/url/block included) plus optional:true (continues runtime failure locally, incl. nested steps). Control flow: {action:\"if\",condition,text|selector|js,then:[...],else:[...]}, {action:\"while\",condition,text|selector|js,steps:[...],max:10} (exit test required; max 0-100), or wait+else (runs else on timeout). Validated statically before any effect (<=1000 steps, depth <=32). Runtime errors halt and keep prior effects/observations (failed batch halts enclosing run). slim inherits; reads and errors stay full.",
+            description: "Multi-step browser plans in ONE call with if/while, wait+else, save_as/{{var}} interpolation, inline see/extract/state, and JSON receipts. Steps reuse act/see/state fields (fill/eval/url/block included) + optional:true. Validated statically (<=1000 steps, depth <=32); runtime errors halt keeping prior effects. slim inherits; reads/errors stay full.",
             input_schema: json!({
                 "type": "object",
                 "required": ["steps"],
                 "properties": {
-                    "slim": {"type": "boolean", "description": "Inherit verdict-only actions; keep reads and errors."},
-                    "format": {"type": "string", "enum": ["text", "json"], "description": "json: {status:completed|stopped,results:[{step,status:ok|optional_failed|failed,output,error?}],stopped_at?,error?,page?,note?}. Set each read step's format explicitly."},
+                    "slim": {"type": "boolean", "description": "Inherit verdict-only actions; keep reads/errors."},
+                    "format": {"type": "string", "enum": ["text", "json"], "description": "json: {status,results:[{step,status,output,error?}],stopped_at?,error?,page?,note?}."},
                     "steps": {
                         "type": "array",
-                        "description": "Steps reuse act/see/state fields plus optional:true, if/while, and wait+else.",
+                        "description": "act/see/state/if/while/wait+else steps; save_as stores output for {{name}} in later steps.",
                         "items": {
                             "type": "object",
                             "required": ["action"],
                             "properties": {
                                 "action": {"type": "string", "enum": run_step_actions()},
-                                "optional": {"type": "boolean", "description": "Record runtime failure and continue."},
-                                "condition": {"type": "string", "description": "Same as act wait; js= expression, selector= CSS, text= text/title/url."},
-                                "then": {"type": "array", "description": "Sub-steps when condition matches."},
-                                "else": {"type": "array", "description": "Sub-steps on condition false/timeout."},
-                                "steps": {"type": "array", "description": "Body steps for while/batch."},
-                                "max": {"type": "integer", "minimum": 0, "maximum": 100, "description": "while max iterations 0-100 (default 10)."}
+                                "optional": {"type": "boolean"},
+                                "save_as": {"type": "string", "description": "Save step output as {{var}} for later steps."},
+                                "condition": {"type": "string"},
+                                "then": {"type": "array"},
+                                "else": {"type": "array"},
+                                "steps": {"type": "array"},
+                                "max": {"type": "integer", "minimum": 0, "maximum": 100}
                             }
                         }
                     }
@@ -247,11 +261,16 @@ pub fn all_tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "vision",
-            description: "PNG screenshot for visual checks, canvas/image UIs, or layout debugging when act/see cannot answer. marks=true paints numbered ref badges on visible main-frame controls without mutating page DOM. Oversized PNGs offload to an artifact path. Prefer act/see for normal browsing.",
+            description: "Screenshot (png/jpeg/webp) for visual checks, canvas/image UIs, or layout debugging. Supports marks=true (numbered ref badges), full_page=true, or ref/selector crop. Oversized images offload to an artifact path.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "marks": {"type": "boolean", "description": "Overlay numbered ref badges (Set-of-Marks) on visible controls."}
+                    "marks": {"type": "boolean", "description": "Overlay numbered ref badges matching the live model."},
+                    "format": {"type": "string", "enum": ["png", "jpeg", "webp"], "description": "Image format (default png; jpeg/webp smaller)."},
+                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG/WebP quality 1-100."},
+                    "full_page": {"type": "boolean", "description": "Capture beyond viewport."},
+                    "ref": {"type": "string", "description": "Crop to element ref."},
+                    "selector": {"type": "string", "description": "Crop to CSS selector."}
                 }
             }),
         },

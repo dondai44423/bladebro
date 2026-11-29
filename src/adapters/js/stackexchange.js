@@ -54,12 +54,13 @@ if (IS_SE) {
     }).filter(o => o.text);
 
     const hasNextPage = !!document.querySelector('#answers .s-pagination--item[rel="next"]');
+    const capped = ansEls.length > __LIMIT__;
     const out = {
       container: 'stackexchange-question',
       detail: true,
       question,
       count: items.length,
-      complete: !hasNextPage && ansEls.length <= items.length,
+      complete: !hasNextPage && !capped,
       items,
     };
     if (!out.complete) {

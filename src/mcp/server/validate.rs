@@ -14,8 +14,9 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
     let strings: &[&str] = match tool {
         "see" => &[
             "mode", "filter", "find", "extract", "logs", "scope", "artifact", "format", "sort",
-            "url", "block",
+            "url", "block", "save_as",
         ],
+        "vision" => &["format", "ref", "selector"],
         _ => &[
             "action",
             "ref",
@@ -39,6 +40,13 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
             "next",
             "sort",
             "extract",
+            "button",
+            "direction",
+            "to_ref",
+            "to_selector",
+            "to_text",
+            "to_label",
+            "save_as",
         ],
     };
     for key in strings {
@@ -58,21 +66,38 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
         "items",
         "changes",
         "body",
+        "double",
+        "append",
+        "full_page",
     ] {
         if args.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(BladeError::Usage(format!("{tool} {key} must be a boolean")));
         }
     }
-    for key in ["nth", "budget", "limit", "offset", "max"] {
+    for key in [
+        "nth",
+        "budget",
+        "limit",
+        "offset",
+        "max",
+        "click_count",
+        "quality",
+    ] {
         if let Some(value) = args.get(key) {
-            let valid = value.as_u64().is_some_and(|n| key != "nth" || n > 0);
+            let valid = value.as_u64().is_some_and(|n| match key {
+                "nth" => n > 0,
+                "click_count" => (1..=3).contains(&n),
+                "quality" => (1..=100).contains(&n),
+                _ => true,
+            });
             if !valid {
                 return Err(BladeError::Usage(format!(
                     "{tool} {key} must be {} integer",
-                    if key == "nth" {
-                        "a positive (1-based)"
-                    } else {
-                        "a non-negative"
+                    match key {
+                        "nth" => "a positive (1-based)",
+                        "click_count" => "an integer 1-3",
+                        "quality" => "an integer 1-100",
+                        _ => "a non-negative",
                     }
                 )));
             }
@@ -85,7 +110,7 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
             )));
         }
     }
-    for key in ["x", "y", "scale"] {
+    for key in ["x", "y", "to_x", "to_y", "scale"] {
         if args
             .get(key)
             .is_some_and(|v| v.as_f64().is_none_or(|n| !n.is_finite()))
@@ -99,6 +124,54 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
         return Err(BladeError::Usage(
             "coordinate addressing requires both x and y".into(),
         ));
+    }
+    if args.get("to_x").is_some() != args.get("to_y").is_some() {
+        return Err(BladeError::Usage(
+            "destination coordinates require both to_x and to_y".into(),
+        ));
+    }
+    if let Some(mods) = args.get("modifiers") {
+        let arr = mods.as_array().ok_or_else(|| {
+            BladeError::Usage(format!("{tool} modifiers must be an array of strings"))
+        })?;
+        for m in arr {
+            let s = m.as_str().ok_or_else(|| {
+                BladeError::Usage(format!("{tool} modifiers entries must be strings"))
+            })?;
+            if !matches!(
+                s.to_ascii_lowercase().as_str(),
+                "alt" | "option" | "control" | "ctrl" | "meta" | "cmd" | "command" | "shift"
+            ) {
+                return Err(BladeError::Usage(format!(
+                    "unknown modifier '{s}' (use Alt, Control, Meta, or Shift)"
+                )));
+            }
+        }
+    }
+    if let Some(paths) = args.get("paths") {
+        let arr = paths.as_array().ok_or_else(|| {
+            BladeError::Usage(format!("{tool} paths must be an array of file paths"))
+        })?;
+        if arr.is_empty() {
+            return Err(BladeError::Usage(format!(
+                "{tool} paths must be a non-empty array"
+            )));
+        }
+        for p in arr {
+            if p.as_str().is_none_or(|s| s.trim().is_empty()) {
+                return Err(BladeError::Usage(format!(
+                    "{tool} paths entries must be non-empty strings"
+                )));
+            }
+        }
+    }
+    if let Some(block) = args
+        .get("block")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        crate::page::intercept::InterceptState::parse_classes_strict(block)
+            .map_err(BladeError::Usage)?;
     }
     for key in ["steps", "then", "else"] {
         if args.get(key).is_some_and(|v| !v.is_array()) {
@@ -118,7 +191,13 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn act(args: &Value) -> Result<()> {
+pub(crate) fn act(args: &Value) -> Result<()> {
+    if args.get("then").is_some() || args.get("else").is_some() {
+        return Err(BladeError::Usage(
+            "then/else branching is only supported in run (if / wait+else), not standalone act"
+                .into(),
+        ));
+    }
     act_fields(args)?;
     if args.get("action").and_then(Value::as_str) == Some("batch") {
         sequence(args, "steps", true, 0, &mut 0)?;
@@ -202,6 +281,44 @@ fn act_fields(args: &Value) -> Result<()> {
             crate::action::validate_key(key)?;
         }
     }
+    if args.get("then").is_some() {
+        return Err(BladeError::Usage(format!(
+            "then is only supported on action=\"if\" in run, not on action=\"{action}\""
+        )));
+    }
+    if args.get("else").is_some() && action != "wait" {
+        return Err(BladeError::Usage(format!(
+            "else is only supported on action=\"if\" or \"wait\" in run, not on action=\"{action}\""
+        )));
+    }
+    if let Some(button) = args
+        .get("button")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(
+            button.to_ascii_lowercase().as_str(),
+            "left" | "right" | "middle"
+        ) {
+            return Err(BladeError::Usage(format!(
+                "unknown button '{button}' (use left, right, or middle)"
+            )));
+        }
+    }
+    if let Some(dir) = args
+        .get("direction")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(
+            dir.to_ascii_lowercase().as_str(),
+            "up" | "down" | "left" | "right" | "top" | "bottom" | "into-view"
+        ) {
+            return Err(BladeError::Usage(format!(
+                "unknown scroll direction '{dir}' (use up, down, left, right, top, bottom, or into-view)"
+            )));
+        }
+    }
     match action {
         "wait" => {
             let (condition, _) = super::run::condition_from_args(args, "settle")?;
@@ -218,7 +335,13 @@ fn act_fields(args: &Value) -> Result<()> {
         }
         "eval" => require_nonempty(args, "js", "eval")?,
         "navigate" => require_nonempty(args, "url", "navigate")?,
-        "upload" => require_nonempty(args, "text", "upload file path")?,
+        "upload" => {
+            if !nonempty(args, "text") && args.get("paths").is_none() {
+                return Err(BladeError::Usage(
+                    "upload requires text (file path) or paths (array of file paths)".into(),
+                ));
+            }
+        }
         "select" if args.get("option").is_none() && args.get("text").is_none() => {
             return Err(BladeError::Usage(
                 "select requires option (text or value; empty string is allowed)".into(),
@@ -242,13 +365,37 @@ fn act_fields(args: &Value) -> Result<()> {
         _ => {}
     }
     if action == "upload" {
-        // The handler resolves only ref/selector to the file input; a label
-        // used to pass here and fail after url= pre-navigation/earlier steps.
-        if !["ref", "selector"].iter().any(|k| nonempty(args, k)) {
+        if !["ref", "selector", "label"]
+            .iter()
+            .any(|k| nonempty(args, k))
+        {
             return Err(BladeError::Usage(
-                "upload requires ref or selector (the file input; label is not resolved for uploads)"
+                "upload requires ref, selector, or label (the file input)".into(),
+            ));
+        }
+    } else if action == "drag" {
+        let has_from = ["ref", "text", "label", "selector"]
+            .iter()
+            .any(|k| nonempty(args, k))
+            || args.get("x").is_some();
+        let has_to = ["to_ref", "to_text", "to_label", "to_selector"]
+            .iter()
+            .any(|k| nonempty(args, k))
+            || args.get("to_x").is_some();
+        if !has_from || !has_to {
+            return Err(BladeError::Usage(
+                "drag requires a source (ref/text/label/selector or x+y) and a destination (to_ref/to_text/to_label/to_selector or to_x+to_y)"
                     .into(),
             ));
+        }
+    } else if matches!(action, "check" | "uncheck") {
+        if !["ref", "label", "selector", "text"]
+            .iter()
+            .any(|k| nonempty(args, k))
+        {
+            return Err(BladeError::Usage(format!(
+                "{action} requires ref, label, selector, or text"
+            )));
         }
     } else if matches!(action, "type" | "clear" | "select" | "read") {
         if !["ref", "label", "selector"]
@@ -335,7 +482,7 @@ pub(super) fn fill(args: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn see(args: &Value) -> Result<()> {
+pub(crate) fn see(args: &Value) -> Result<()> {
     fields(args, "see")?;
     if args.get("preview").and_then(Value::as_bool) == Some(true)
         && args.get("extract").and_then(Value::as_str) != Some("auto")
@@ -361,6 +508,24 @@ pub(super) fn see(args: &Value) -> Result<()> {
     // handle_see answers mode/logs BEFORE extract and extract before
     // find/scope, so these pairs silently dropped one side (format=json then
     // came back as markdown/log text). One read per call; say which.
+    if nonempty(args, "artifact") {
+        if let Some(key) = ["url", "extract", "logs", "find", "scope"]
+            .into_iter()
+            .find(|k| nonempty(args, k))
+        {
+            return Err(BladeError::Usage(format!(
+                "artifact= cannot be combined with {key}=; split into two see calls"
+            )));
+        }
+    }
+    let mode_val = args.get("mode").and_then(Value::as_str).unwrap_or("");
+    if matches!(mode_val, "content" | "outline") {
+        if let Some(key) = ["logs", "find"].into_iter().find(|k| nonempty(args, k)) {
+            return Err(BladeError::Usage(format!(
+                "mode={mode_val} and {key}= are separate reads; split into two see calls"
+            )));
+        }
+    }
     if nonempty(args, "extract") {
         let mode = args.get("mode").and_then(Value::as_str).unwrap_or("");
         if matches!(mode, "model" | "content" | "outline") {
@@ -456,7 +621,7 @@ fn require_nonempty(args: &Value, key: &str, context: &str) -> Result<()> {
     }
 }
 
-pub(super) fn state(args: &Value) -> Result<()> {
+pub(crate) fn state(args: &Value) -> Result<()> {
     fields(args, "state")?;
     for key in [
         "op",
@@ -519,18 +684,49 @@ pub(super) fn state(args: &Value) -> Result<()> {
             "compress mode must be on|off|status".into(),
         ));
     }
-    Ok(())
-}
-
-pub(super) fn vision(args: &Value) -> Result<()> {
-    fields(args, "vision")?;
-    if args.get("marks").is_some_and(|v| !v.is_boolean()) {
-        return Err(BladeError::Usage("vision marks must be a boolean".into()));
+    if op == "block" {
+        if let Some(classes) = args
+            .get("classes")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            crate::page::intercept::InterceptState::parse_classes_strict(classes)
+                .map_err(BladeError::Usage)?;
+        }
     }
     Ok(())
 }
 
-pub(super) fn run(args: &Value) -> Result<()> {
+pub(crate) fn vision(args: &Value) -> Result<()> {
+    fields(args, "vision")?;
+    if args.get("marks").is_some_and(|v| !v.is_boolean()) {
+        return Err(BladeError::Usage("vision marks must be a boolean".into()));
+    }
+    if let Some(fmt) = args
+        .get("format")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(
+            fmt.to_ascii_lowercase().as_str(),
+            "png" | "jpeg" | "jpg" | "webp"
+        ) {
+            return Err(BladeError::Usage(format!(
+                "unknown vision format '{fmt}' (use png, jpeg, or webp)"
+            )));
+        }
+    }
+    if args.get("full_page").and_then(Value::as_bool) == Some(true)
+        && (nonempty(args, "ref") || nonempty(args, "selector"))
+    {
+        return Err(BladeError::Usage(
+            "vision full_page=true cannot be combined with ref/selector crop".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn run(args: &Value) -> Result<()> {
     fields(args, "run")?;
     if args
         .get("format")
@@ -748,18 +944,17 @@ mod tests {
 
     #[test]
     fn upload_requires_the_addressing_its_handler_resolves() {
-        // The upload handler resolves only ref/selector. label used to pass
-        // validation and fail after url= pre-navigation and earlier steps.
-        let upload = json!({"action":"upload","label":"Resume","text":"cv.pdf"});
-        assert!(act(&upload).is_err());
-        let err = run(&json!({"steps":[{"action":"eval","js":"window.count++"}, upload]}))
+        let upload_missing = json!({"action":"upload","text":"cv.pdf"});
+        assert!(act(&upload_missing).is_err());
+        let err = run(&json!({"steps":[{"action":"eval","js":"window.count++"}, upload_missing]}))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("ref or selector"), "{err}");
+        assert!(err.contains("ref, selector, or label"), "{err}");
+        assert!(act(&json!({"action":"upload","label":"Resume","text":"cv.pdf"})).is_ok());
         assert!(
             act(&json!({"action":"upload","selector":"input[type=file]","text":"cv.pdf"})).is_ok()
         );
-        assert!(act(&json!({"action":"upload","ref":"e3","text":"cv.pdf"})).is_ok());
+        assert!(act(&json!({"action":"upload","ref":"e3","paths":["a.pdf","b.pdf"]})).is_ok());
     }
 
     #[test]

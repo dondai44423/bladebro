@@ -49,8 +49,25 @@ pub(crate) use proto::{append_notices, json_response};
 pub use run::handle_run;
 pub use see::{handle_see, handle_see_tool};
 pub use state::handle_state;
+pub(crate) use validate::{
+    act as validate_act, run as validate_run, see as validate_see, state as validate_state,
+    vision as validate_vision,
+};
 pub(crate) use vision::capture_vision;
 pub use vision::handle_vision;
+
+/// True when a CDP error indicates the attached tab was closed/detached
+/// externally while the browser itself is still alive. Shared by `proto`,
+/// `serve`, `act batch`, `run`, and the CLI daemon so dead-tab recovery
+/// triggers uniformly instead of wedging on a closed target.
+pub(crate) fn is_dead_tab_error(e: &crate::error::BladeError) -> bool {
+    let msg = e.to_string();
+    msg.contains("Target closed")
+        || msg.contains("No target with given id")
+        || msg.contains("Session closed")
+        || msg.contains("Target.detachedFromTarget")
+        || msg.contains("Session with given id not found")
+}
 
 /// Default protocol version for legacy clients that don't negotiate.
 const PROTOCOL_VERSION: &str = "2025-06-18";

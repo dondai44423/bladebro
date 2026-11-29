@@ -156,16 +156,18 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                 let version = match request_version(&params) {
                     Ok(v) => v,
                     Err(bad) => {
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32022,
-                                "message": format!("unsupported protocol version: {bad}"),
-                                "data": { "supportedVersions": SUPPORTED_VERSIONS },
-                            }
-                        });
-                        if !send(&mut out, &resp) { break; }
+                        if !is_notification {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32022,
+                                    "message": format!("unsupported protocol version: {bad}"),
+                                    "data": { "supportedVersions": SUPPORTED_VERSIONS },
+                                }
+                            });
+                            if !send(&mut out, &resp) { break; }
+                        }
                         continue;
                     }
                 };
@@ -447,11 +449,7 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                                 // not Closed — detect, open a fresh tab,
                                 // switch, and retry ONCE.
                                 let msg = e.to_string();
-                                let tab_died = msg.contains("Target closed")
-                                    || msg.contains("No target with given id")
-                                    || msg.contains("Session closed")
-                                    || msg.contains("Target.detachedFromTarget");
-                                if tab_died {
+                                if super::is_dead_tab_error(&e) {
                                     eprintln!("[bladebro] attached tab died, opening a fresh tab...");
                                     let p = page.as_mut().unwrap();
                                     match recover_dead_tab(p).await {
@@ -459,6 +457,9 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                                             params.get("name").and_then(Value::as_str).unwrap_or(""),
                                             &params["arguments"],
                                         ) => {
+                                            relaunch_note = Some(
+                                                "note: the attached tab closed externally; bladebro opened a fresh tab (about:blank) and retried.".into()
+                                            );
                                             let p = page.as_mut().unwrap();
                                             match call_tool(&mut signals, handle_tools_call(id_retry.clone(), &params, p)).await {
                                                 None => {

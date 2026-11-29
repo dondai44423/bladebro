@@ -62,19 +62,19 @@ async fn fetch_html_parsed_once(
     // crosses the CDP bridge. Gate snippets (first 2 KB) are returned only on
     // non-200 or empty-parse responses for accurate block classification.
     let expr = format!(
-        "(async()=>{{try{{\
-{parser_lib}\
-const c=new AbortController();\
+        "(async()=>{{const c=new AbortController();\
 const tm=setTimeout(()=>c.abort(),{PAGE_FETCH_TIMEOUT_MS});\
+try{{\
+{parser_lib}\
 const r=await fetch({path_js},{{credentials:'include',headers:{{'Accept':'text/html,application/xhtml+xml,*/*;q=0.8'}},signal:c.signal}});\
-clearTimeout(tm);\
 const ra=(r.headers&&typeof r.headers.get==='function')?(r.headers.get('retry-after')||''):'';\
 const html=await r.text();\
 if(r.status!==200)return {{s:r.status,ra,head:html.slice(0,2500),len:html.length}};\
 const doc=new DOMParser().parseFromString(html,'text/html');\
 const data={parse_call};\
-return {{s:200,ra,data,head:html.length<25000?html.slice(0,2500):'',len:html.length}};\
-}}catch(e){{return {{s:0,ra:'',head:String(e).slice(0,500),len:0}};}}}})()"
+const empty=!(data&&((data.comments&&data.comments.length)||(data.items&&data.items.length)||(data.partials&&data.partials.length)||(data.folds&&data.folds.length)));\
+return {{s:200,ra,data,head:empty?html.slice(0,4000):'',len:html.length}};\
+}}catch(e){{return {{s:0,ra:'',head:String(e).slice(0,500),len:0}};}}finally{{clearTimeout(tm);}}}})()"
     );
     let res = cdp
         .eval_isolated_with_timeout(

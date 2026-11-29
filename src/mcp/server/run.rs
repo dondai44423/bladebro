@@ -4,6 +4,8 @@
 //! executor resolves addressing exactly like `act`, waits for settle after
 //! navigations, and annotates errors with the step path and page state.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use crate::action::Action;
@@ -28,6 +30,7 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
 
     let mut observations = Vec::new();
     let mut results = Vec::new();
+    let mut vars: HashMap<String, String> = HashMap::new();
     let mut ok_count = 0usize;
     let total = steps.len();
     // Track page moves: a navigation mid-run can consume a later step's
@@ -44,7 +47,15 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
             .and_then(|o| o.as_bool())
             .unwrap_or(false);
         let before = observations.len();
-        match execute_step(page, step, &step_num.to_string(), &mut observations).await {
+        match execute_step(
+            page,
+            step,
+            &step_num.to_string(),
+            &mut observations,
+            &mut vars,
+        )
+        .await
+        {
             Ok(()) => {
                 if json_out {
                     results.push(serde_json::json!({"step":step_num,"status":"ok","output":observations[before..].join("\n")}));
@@ -56,8 +67,9 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
                 }
                 prev_url = curr_url;
             }
-            // Closed propagates unwrapped so serve() self-heals.
+            // Closed and dead-tab errors propagate unwrapped so serve() self-heals.
             Err(BladeError::Closed) => return Err(BladeError::Closed),
+            Err(e) if super::is_dead_tab_error(&e) => return Err(e),
             Err(e) => {
                 if optional {
                     if json_out {
@@ -181,16 +193,40 @@ pub(super) fn resolve_condition_fields(
     }
     if !matches!(
         cond,
-        "element" | "selector" | "title" | "url" | "text" | "settle" | "network" | "network-idle"
+        "element"
+            | "element-gone"
+            | "selector"
+            | "selector-gone"
+            | "title"
+            | "url"
+            | "url-change"
+            | "text"
+            | "text-gone"
+            | "settle"
+            | "network"
+            | "network-idle"
     ) {
-        return Err(BladeError::Usage(format!("unknown wait condition '{cond}' - use element, selector, text, title, url, js, settle or network")));
+        return Err(BladeError::Usage(format!(
+            "unknown wait condition '{cond}' - use element, element-gone, selector, selector-gone, text, text-gone, title, url, url-change, js, settle or network"
+        )));
     }
     if !js.is_empty() {
         return Err(crate::error::BladeError::Usage(format!(
             "wait: a 'js' field is set but condition=\"{cond}\" does not evaluate JavaScript - use condition=\"js\", or drop the js field"
         )));
     }
-    if matches!(cond, "element" | "selector" | "title" | "url" | "text") && text.is_empty() {
+    if matches!(
+        cond,
+        "element"
+            | "element-gone"
+            | "selector"
+            | "selector-gone"
+            | "title"
+            | "url"
+            | "text"
+            | "text-gone"
+    ) && text.is_empty()
+    {
         return Err(crate::error::BladeError::Usage(format!(
             "wait condition=\"{cond}\" needs a non-empty match value in 'text'"
         )));
@@ -207,12 +243,18 @@ pub(super) fn condition_from_args(args: &Value, default: &str) -> Result<(String
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        if !matches!(cond, "" | "selector") || !text.is_empty() || !js.is_empty() {
+        if !matches!(cond, "" | "selector" | "selector-gone") || !text.is_empty() || !js.is_empty()
+        {
             return Err(BladeError::Usage(
                 "selector wait cannot be combined with another condition/text/js".into(),
             ));
         }
-        return Ok(("selector".into(), selector.into()));
+        let resolved = if cond == "selector-gone" {
+            "selector-gone"
+        } else {
+            "selector"
+        };
+        return Ok((resolved.into(), selector.into()));
     }
     resolve_condition_fields(cond, text, js, default)
 }
@@ -252,15 +294,76 @@ pub(super) fn resolve_wait_timeout(step: &Value, default_secs: u64) -> Result<st
     Ok(std::time::Duration::from_secs(secs))
 }
 
+/// Substitute `{{var}}` placeholders in a step's own string fields (leaving
+/// nested branch/loop arrays untouched so they interpolate lazily right before
+/// they run, seeing variables saved by earlier steps in the same branch).
+fn substitute_vars(value: &Value, vars: &HashMap<String, String>) -> Value {
+    if vars.is_empty() {
+        return value.clone();
+    }
+    fn replace_str(s: &str, vars: &HashMap<String, String>) -> String {
+        if !s.contains("{{") {
+            return s.to_string();
+        }
+        let mut out = s.to_string();
+        for (k, v) in vars {
+            let pat = format!("{{{{{k}}}}}");
+            if out.contains(&pat) {
+                out = out.replace(&pat, v);
+            }
+        }
+        out
+    }
+    fn walk(v: &Value, vars: &HashMap<String, String>, top: bool) -> Value {
+        match v {
+            Value::String(s) => Value::String(replace_str(s, vars)),
+            Value::Array(arr) => Value::Array(arr.iter().map(|x| walk(x, vars, false)).collect()),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, val) in map {
+                    if top && matches!(k.as_str(), "save_as" | "steps" | "then" | "else") {
+                        out.insert(k.clone(), val.clone());
+                    } else {
+                        out.insert(k.clone(), walk(val, vars, false));
+                    }
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+    walk(value, vars, true)
+}
+
+/// Extract a clean value to store under `save_as`: unwraps `result: "..."`
+/// from text-mode `eval`, otherwise stores the trimmed output.
+fn extract_saved_value(action: &str, output: &str) -> String {
+    let trimmed = output.trim();
+    if matches!(action, "js" | "eval") {
+        let first = trimmed.lines().next().unwrap_or(trimmed);
+        let body = first
+            .strip_prefix("result:")
+            .map(str::trim)
+            .unwrap_or(first);
+        if let Ok(Value::String(s)) = serde_json::from_str::<Value>(body) {
+            return s;
+        }
+        return body.to_string();
+    }
+    trimmed.to_string()
+}
+
 // Optional failures are scoped to their own step, including branch/loop bodies.
 async fn execute_nested_step(
     page: &mut Page,
     step: &Value,
     path: &str,
     observations: &mut Vec<String>,
+    vars: &mut HashMap<String, String>,
 ) -> Result<()> {
-    match Box::pin(execute_step(page, step, path, observations)).await {
+    match Box::pin(execute_step(page, step, path, observations, vars)).await {
         Err(BladeError::Closed) => Err(BladeError::Closed),
+        Err(e) if super::is_dead_tab_error(&e) => Err(e),
         Err(e) if step.get("optional").and_then(Value::as_bool) == Some(true) => {
             observations.push(format!("step {path} (optional): failed — {e} (continued)"));
             Ok(())
@@ -276,15 +379,22 @@ async fn execute_nested_step(
 /// the first sub-step inside step 0's branch).
 async fn execute_step(
     page: &mut Page,
-    step: &Value,
+    raw_step: &Value,
     path: &str,
     observations: &mut Vec<String>,
+    vars: &mut HashMap<String, String>,
 ) -> Result<()> {
+    let substituted = substitute_vars(raw_step, vars);
+    let step = &substituted;
     super::validate::fields(step, "run step")?;
     let action_str = step.get("action").and_then(|a| a.as_str()).unwrap_or("");
+    let save_as = step
+        .get("save_as")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
 
     // Ordinary actions delegate their pre-navigation to act. Conditions and
-    // waits have their own executor, so must honor url before evaluating too.
+    // waits have their own executor, so must honor url (and block) before evaluating too.
     if matches!(action_str, "if" | "while" | "wait") {
         if let Some(url) = step
             .get("url")
@@ -293,6 +403,14 @@ async fn execute_step(
         {
             if crate::realbrowser::input_paused() {
                 return Err(crate::realbrowser::paused_error());
+            }
+            if let Some(block) = step
+                .get("block")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty())
+            {
+                let mask = page.set_block_classes(block).await?;
+                page.remember_block_choice(url, block, mask != 0);
             }
             page.navigate(url).await?;
         }
@@ -369,7 +487,14 @@ async fn execute_step(
                 let _ = page.recapture().await?;
                 for (j, sub_step) in branch.iter().enumerate() {
                     let sub_path = format!("{path}.{j}");
-                    Box::pin(execute_nested_step(page, sub_step, &sub_path, observations)).await?;
+                    Box::pin(execute_nested_step(
+                        page,
+                        sub_step,
+                        &sub_path,
+                        observations,
+                        vars,
+                    ))
+                    .await?;
                 }
             }
         }
@@ -410,7 +535,14 @@ async fn execute_step(
                 let _ = page.recapture().await?;
                 for (j, sub_step) in body.iter().enumerate() {
                     let sub_path = format!("{path}.{i}.{j}");
-                    Box::pin(execute_nested_step(page, sub_step, &sub_path, observations)).await?;
+                    Box::pin(execute_nested_step(
+                        page,
+                        sub_step,
+                        &sub_path,
+                        observations,
+                        vars,
+                    ))
+                    .await?;
                 }
                 if i + 1 == max {
                     observations.push(format!(
@@ -436,12 +568,16 @@ async fn execute_step(
             eval_args["js"] = serde_json::json!(js_code);
             match Box::pin(handle_act(&eval_args, page)).await {
                 Ok(result) => {
+                    if let Some(var) = save_as {
+                        vars.insert(var.to_string(), extract_saved_value(action_str, &result));
+                    }
                     // handle_eval already offloads large data. A second cap
                     // destroys usable JSON and forces a repeat tool call.
                     observations.push(format!("step {path}: js → {result}"));
                 }
-                // Closed propagates unwrapped so serve() self-heals.
+                // Closed and dead-tab errors propagate unwrapped so serve() self-heals.
                 Err(BladeError::Closed) => return Err(BladeError::Closed),
+                Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                 Err(e) => {
                     let _ = page.recapture().await;
                     let view = page.view(2000);
@@ -472,6 +608,9 @@ async fn execute_step(
             // url= and block= navigate first via handle_see_tool (no duplicate
             // settle wait after page.navigate).
             let out = handle_see_tool(&see_args, page).await?;
+            if let Some(var) = save_as {
+                vars.insert(var.to_string(), extract_saved_value(action_str, &out));
+            }
             let chars = out.chars().count();
             observations.push(format!("step {path}: {action_str} ({chars} chars):\n{out}"));
         }
@@ -490,6 +629,9 @@ async fn execute_step(
             }
             match handle_state(&state_args, page).await {
                 Ok(result) => {
+                    if let Some(var) = save_as {
+                        vars.insert(var.to_string(), extract_saved_value(action_str, &result));
+                    }
                     if result.len() > 12000 {
                         let artifact = crate::artifacts::write_artifact(&result, "txt")?;
                         observations
@@ -499,6 +641,7 @@ async fn execute_step(
                     }
                 }
                 Err(BladeError::Closed) => return Err(BladeError::Closed),
+                Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                 Err(e) => {
                     let _ = page.recapture().await;
                     let view = page.view(3000);
@@ -536,6 +679,7 @@ async fn execute_step(
                         ));
                     }
                     Err(BladeError::Closed) => return Err(BladeError::Closed),
+                    Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                     Err(e) => {
                         let _ = page.recapture().await;
                         let view = page.view(3000);
@@ -547,18 +691,25 @@ async fn execute_step(
             } else {
                 // wait + else: a gate with a fallback branch — the branch runs
                 // only when the condition times out, and the outcome line says
-                // which path was taken.
+                // which path was taken. Honor the caller's full timeout (only
+                // pass in_flight for network/network-idle; confirmed-absence
+                // fast-exit belongs to `if`/`while`, not `wait`).
                 if condition == "settle" {
                     return Err(crate::error::BladeError::Other(
                         "wait else: 'else' needs a real condition (element/text/title/url/js) — 'settle' always succeeds; use an 'if' step for plain branching".into(),
                     ));
                 }
+                let probe = if matches!(condition.as_str(), "network" | "network-idle") {
+                    Some(page.in_flight_ref())
+                } else {
+                    None
+                };
                 let met = match crate::action::eval_condition(
                     page.cdp_ref(),
                     &condition,
                     &match_text,
                     timeout,
-                    Some(page.in_flight_ref()),
+                    probe,
                 )
                 .await?
                 {
@@ -589,8 +740,14 @@ async fn execute_step(
                     let _ = page.recapture().await?;
                     for (j, sub_step) in else_steps.iter().enumerate() {
                         let sub_path = format!("{path}.{j}");
-                        Box::pin(execute_nested_step(page, sub_step, &sub_path, observations))
-                            .await?;
+                        Box::pin(execute_nested_step(
+                            page,
+                            sub_step,
+                            &sub_path,
+                            observations,
+                            vars,
+                        ))
+                        .await?;
                     }
                 }
             }
@@ -604,8 +761,14 @@ async fn execute_step(
                 {
                     return Err(BladeError::Other(result));
                 }
-                Ok(result) => observations.push(format!("step {path}: {result}")),
+                Ok(result) => {
+                    if let Some(var) = save_as {
+                        vars.insert(var.to_string(), extract_saved_value(action_str, &result));
+                    }
+                    observations.push(format!("step {path}: {result}"));
+                }
                 Err(BladeError::Closed) => return Err(BladeError::Closed),
+                Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                 Err(e) => return Err(BladeError::Other(format!("step {path} failed: {e}"))),
             }
         }
@@ -698,5 +861,45 @@ mod condition_contract_tests {
         ] {
             assert!(t(bad.clone()).is_err(), "timeout {bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn save_as_interpolation_and_extraction_round_trip() {
+        use std::collections::HashMap;
+        let mut vars = HashMap::new();
+        vars.insert(
+            "token".to_string(),
+            super::extract_saved_value("eval", "result: \"abc-123\""),
+        );
+        vars.insert(
+            "count".to_string(),
+            super::extract_saved_value("eval", "result: 42"),
+        );
+        assert_eq!(vars["token"], "abc-123");
+        assert_eq!(vars["count"], "42");
+        let step = json!({
+            "action": "type",
+            "ref": "e1",
+            "url": "https://example.com/{{token}}",
+            "text": "tok={{token}}&n={{count}}&missing={{unknown}}",
+            "then": [{"action": "navigate", "url": "https://example.com/{{token}}"}]
+        });
+        let resolved = super::substitute_vars(&step, &vars);
+        assert_eq!(resolved["text"], "tok=abc-123&n=42&missing={{unknown}}");
+        assert_eq!(resolved["url"], "https://example.com/abc-123");
+        // Nested branch steps keep placeholders until that branch executes so
+        // earlier steps inside the branch can bind/override vars.
+        assert_eq!(resolved["then"][0]["url"], "https://example.com/{{token}}");
+    }
+
+    #[test]
+    fn new_wait_conditions_resolve_cleanly() {
+        for cond in ["text-gone", "selector-gone", "element-gone"] {
+            let (c, e) = resolve_condition_fields(cond, "Loading...", "", "settle").unwrap();
+            assert_eq!((c.as_str(), e.as_str()), (cond, "Loading..."));
+            assert!(resolve_condition_fields(cond, "", "", "settle").is_err());
+        }
+        let (c, e) = resolve_condition_fields("url-change", "", "", "settle").unwrap();
+        assert_eq!((c.as_str(), e.as_str()), ("url-change", ""));
     }
 }

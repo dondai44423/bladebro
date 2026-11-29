@@ -42,15 +42,15 @@ COMMANDS
   nav <url> [--block <classes>]   navigate (refs + content preview; usually enough to act)
   see [mode] [url] [flags]        read without acting: model|content|outline,
                                   extract <auto|links|forms|json>, --find, --scope, --logs
-  act <action> [args]             interact: click, type, fill, select, clear, press, scroll,
-                                  hover, navigate, upload, download, wait, dialog, eval, collect,
-                                  read, batch, pdf, back, forward, reload, save, load,
-                                  open-tab, close-tab, switch-tab
+  act <action> [args]             interact: click, drag, check, uncheck, type, fill, select,
+                                  clear, press, scroll, hover, navigate, upload, download, wait,
+                                  dialog, eval, collect, read, batch, pdf, back, forward, reload,
+                                  save, load, open-tab, close-tab, switch-tab
   state <op> [args]               cookies, set-cookie, del-cookie, ls, ss, set-ls, set-ss,
                                   rm-ls, rm-ss, clear-ls, clear-ss, tabs, open-tab,
                                   close-tab, switch-tab, save, load, compress, block
-  run '<json-steps>'              batch with if/while branching + inline see reads
-  vision [--marks]                screenshot (saved to a file; path printed)
+  run '<json-steps>'              batch with if/while branching, save_as/{{var}}, inline see reads
+  vision [flags]                  screenshot (png|jpeg|webp, --marks, --full-page, --ref/--selector)
   daemon | stop                   manage the persistent Chrome session
   mcp                             MCP server on stdio — add to your agent's client config
   rb on|off [sub]                 real-browser lane: drive YOUR browser (see 'help rb')
@@ -247,11 +247,18 @@ fn command_help_json(cmd: &str) -> Option<Value> {
                 "--nth": "1-based pick among matches",
                 "--key": "press key or chord (Control+a)",
                 "--url": "navigate first (any action), or the URL for navigate/download/collect",
+                "--button": "click: left (default) | right | middle",
+                "--double": "click: double-click (or --click-count 2|3)",
+                "--modifiers": "click: comma-separated Shift,Control,Alt,Meta",
+                "--append": "type: append without clearing existing value",
+                "--to-ref/--to-selector/--to-text/--to-x/--to-y": "drag: destination target or coordinates",
+                "--direction": "scroll: up | down | left | right (with optional target --ref/--selector)",
+                "--paths": "upload: multiple comma-separated absolute file paths",
                 "--option": "select option",
-                "--condition": "wait condition",
+                "--condition": "wait condition (settle|element|text|title|url|js|network|network-idle|text-gone|selector-gone|element-gone|url-change)",
                 "--timeout": "seconds",
                 "--dx/--dy": "scroll distance",
-                "--js": "eval expression (@file or - for scripts)",
+                "--js": "eval expression (@file or - for scripts; supports top-level await)",
                 "--submit": "fill: submit button ref or text",
                 "--next": "paginate: CSS selector or text=Next (also label=/ref=)",
                 "--extract": "paginate: read kind per page — auto (default) | links | forms | json (needs --template)",
@@ -311,19 +318,26 @@ fn command_help_json(cmd: &str) -> Option<Value> {
         "run" => json!({
             "usage": "bladebro run '<json-steps>' | @file | -",
             "tool": "run",
-            "steps": "array; each {action:...} uses the same fields as act; plus {action:'if'|'while'|'see'}",
+            "steps": "array; each {action:...} uses the same fields as act; plus {action:'if'|'while'|'see'}; save_as captures step output for {{var}} interpolation in later steps",
             "examples": [
                 "bladebro run '[{\"action\":\"navigate\",\"url\":\"example.com\"},{\"action\":\"see\",\"mode\":\"content\"}]'",
                 "bladebro run @steps.json",
                 "cat steps.json | bladebro run -"
             ],
-            "notes": ["stops on first error with the step number + page state", "while+see reads across pages in ONE call", "--format json: status, results per top-level step, stopped_at/error/page/note on failure; nested observations remain output text; step formats are explicit; large results offload"]
+            "notes": ["stops on first error with the step number + page state", "while+see reads across pages in ONE call", "save_as:'x' binds a step's result (eval/read/see/etc.) and {{x}} interpolates it into later string fields", "--format json: status, results per top-level step, stopped_at/error/page/note on failure; nested observations remain output text; step formats are explicit; large results offload"]
         }),
         "vision" => json!({
-            "usage": "bladebro vision [--marks]",
+            "usage": "bladebro vision [--marks] [--format png|jpeg|webp] [--quality 1-100] [--full-page] [--ref eN | --selector css]",
             "tool": "vision",
-            "flags": { "--marks": "numbered ref badges (Set-of-Marks)" },
-            "examples": ["bladebro vision", "bladebro vision --marks --json | jq -r .image_path"],
+            "flags": {
+                "--marks": "numbered ref badges (Set-of-Marks)",
+                "--format": "image encoding: png (default) | jpeg | webp",
+                "--quality": "compression quality 1-100 for jpeg/webp (default 80)",
+                "--full-page": "capture the full scrollable document height",
+                "--ref": "crop screenshot to a single element ref",
+                "--selector": "crop screenshot to a single CSS selector"
+            },
+            "examples": ["bladebro vision", "bladebro vision --marks --format webp --quality 75", "bladebro vision --ref e12 --json | jq -r .image_path"],
             "notes": ["screenshot is saved to a file; path printed (json: image_path)", "last resort — see/act are cheaper and return actionable refs"]
         }),
         "daemon" => json!({

@@ -530,6 +530,7 @@ pub(super) fn normalize_date(raw: &str) -> Option<String> {
     }
     let b = s.as_bytes();
     if b.len() >= 16
+        && b[..16].is_ascii()
         && b[4] == b'-'
         && b[7] == b'-'
         && (b[10] == b'T' || b[10] == b' ')

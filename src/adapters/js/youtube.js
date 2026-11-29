@@ -113,20 +113,30 @@ if (hostMatches('youtube.com')) {
       }
       const subsEl = document.querySelector('#owner-sub-count');
       if (subsEl && vtxt(subsEl)) video.subscribers = vtxt(subsEl);
-      // Avoid ytd-watch-info-text's rolling-digit spans; prefer itemprop meta or bold info tokens.
-      const viewsMeta = document.querySelector('meta[itemprop="interactionCount"]')?.content;
+      // YouTube is an SPA: <head><meta itemprop=...> stays stale after in-app
+      // video transitions unless meta[itemprop="videoId"] matches the live `v=`.
+      const metaVid = document.querySelector('meta[itemprop="videoId"]')?.content || '';
+      const metaFresh = !vid || !metaVid || metaVid === vid;
+      const infoSpans = [...document.querySelectorAll('#info-container span, ytd-watch-info-text span.bold, #description-inner span')]
+        .map(s => vtxt(s))
+        .filter(Boolean);
+      const viewsDom = infoSpans.find(s => /\d[\d.,]*[KkMmBb]?\s+views?/i.test(s));
+      const viewsMeta = metaFresh ? document.querySelector('meta[itemprop="interactionCount"]')?.content : null;
       if (viewsMeta && /^\d+$/.test(viewsMeta)) {
         video.views = parseInt(viewsMeta, 10);
-      } else {
-        const infoSpans = [...document.querySelectorAll('#info-container span, ytd-watch-info-text span.bold, #description-inner span')]
-          .map(s => vtxt(s))
-          .filter(s => /\d[\d.,]*[KkMmBb]?\s+views?/i.test(s));
-        if (infoSpans.length) video.views = infoSpans[0];
+      } else if (viewsDom) {
+        video.views = viewsDom;
       }
-      const dateMeta = document.querySelector('meta[itemprop="datePublished"]')?.content;
-      if (dateMeta) video.published = dateMeta.slice(0, 10);
-      const durMeta = document.querySelector('meta[itemprop="duration"]')?.content;
-      const dur = ytIsoDuration(durMeta);
+      const dateMeta = metaFresh ? document.querySelector('meta[itemprop="datePublished"]')?.content : null;
+      if (dateMeta) {
+        video.published = dateMeta.slice(0, 10);
+      } else {
+        const dateDom = infoSpans.find(s => /(?:ago|premiered|streamed|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},?\s+\d{4})/i.test(s));
+        if (dateDom) video.published = dateDom;
+      }
+      const durDom = vtxt(document.querySelector('.ytp-time-duration'));
+      const durMeta = metaFresh ? document.querySelector('meta[itemprop="duration"]')?.content : null;
+      const dur = (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(durDom) ? durDom : null) || ytIsoDuration(durMeta);
       if (dur) video.duration = dur;
       const likeBtn = document.querySelector('like-button-view-model button, #segmented-like-button button');
       if (likeBtn) {

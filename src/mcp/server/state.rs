@@ -104,9 +104,15 @@ async fn handle_state_inner(args: &Value, page: &mut Page) -> Result<String> {
             if crate::realbrowser::input_paused() {
                 return Err(crate::realbrowser::paused_error());
             }
-            page.cdp_ref()
+            let close_res = page
+                .cdp_ref()
                 .send("Target.closeTarget", Some(json!({ "targetId": target_id })))
                 .await?;
+            if close_res.get("success").and_then(Value::as_bool) == Some(false) {
+                return Err(crate::error::BladeError::Other(format!(
+                    "close-tab failed: target {target_id} could not be closed (check state tabs for valid target IDs)"
+                )));
+            }
             // If the agent closed the tab the session was attached
             // to, the session is now dead — auto-switch to a
             // remaining tab so the next command doesn't error.
@@ -134,6 +140,8 @@ async fn handle_state_inner(args: &Value, page: &mut Page) -> Result<String> {
         "block" => {
             let classes = args.get("classes").and_then(|c| c.as_str()).unwrap_or("");
             if !classes.is_empty() {
+                crate::page::intercept::InterceptState::parse_classes_strict(classes)
+                    .map_err(crate::error::BladeError::Usage)?;
                 let mask = page.set_block_classes(classes).await?;
                 let here = page.model().url().to_string();
                 page.remember_block_choice(&here, classes, mask != 0);

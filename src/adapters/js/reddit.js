@@ -24,7 +24,9 @@ if (IS_REDDIT) {
     const rbase = (location.pathname.match(/^(.*?\/comments\/[a-z0-9]+)/i) || [])[1];
     if (rbase) {
       let rsort = new URLSearchParams(location.search).get('sort') || 'confidence';
-      const rsel = document.querySelector('shreddit-sort-dropdown [aria-selected=true],shreddit-sort-dropdown [aria-checked=true],[aria-selected=true],[aria-checked=true]');
+      const rsel =
+        document.querySelector('shreddit-sort-dropdown [aria-selected="true"],shreddit-sort-dropdown [aria-checked="true"]') ||
+        document.querySelector('data[value] [aria-selected="true"],data[value] [aria-checked="true"]');
       if (rsel) {
         let rp = rsel;
         for (let ri = 0; ri < 6 && rp && rp !== document.body; ri++) {

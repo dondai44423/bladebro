@@ -439,6 +439,7 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
 
     // M12: scope — return the text content of one element's subtree.
     if !scope.is_empty() {
+        page.ensure_ref(scope).await?;
         let text = crate::action::read_text(page.cdp_ref(), page.model(), scope).await?;
         let el = page.model().element(scope);
         let (role, name) = el
@@ -628,7 +629,20 @@ pub async fn handle_logs(page: &mut Page, kind: &str) -> Result<String> {
                 out.push('\n');
             }
             if entries.len() > 30 {
-                out.push_str(&format!("…and {} more\n", entries.len() - 30));
+                let rows: Vec<Value> = entries
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "method": e.method,
+                            "url": e.url,
+                            "status": e.status,
+                            "error": e.error,
+                        })
+                    })
+                    .collect();
+                let json_str = serde_json::to_string(&rows)?;
+                let path = crate::artifacts::write_artifact(&json_str, "json")?;
+                out.push_str(&format!("…and {} more → {path}\n", entries.len() - 30));
             }
             Ok(out)
         }

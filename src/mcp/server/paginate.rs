@@ -35,6 +35,7 @@ pub(super) async fn handle_paginate(args: &Value, page: &mut Page) -> Result<Str
         let text = match result {
             Ok(text) => text,
             Err(BladeError::Closed) => return Err(BladeError::Closed),
+            Err(e) if super::is_dead_tab_error(&e) => return Err(e),
             Err(e) if pages.is_empty() => return Err(e),
             Err(e) => {
                 stop = format!("extract failed after advance: {e}; prior effects remain applied");
@@ -45,20 +46,44 @@ pub(super) async fn handle_paginate(args: &Value, page: &mut Page) -> Result<Str
         if let Some(path) = payload.get("artifact").and_then(Value::as_str) {
             payload = crate::artifacts::read_artifact_value(path)?;
         }
-        let identity = format!("{}:{payload}", page.model().url());
+        let live_url = page
+            .cdp_ref()
+            .eval_isolated_with_timeout(
+                "location.href",
+                true,
+                false,
+                std::time::Duration::from_secs(2),
+            )
+            .await
+            .ok()
+            .and_then(|r| {
+                r.pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| page.model().url().to_string());
+        let identity = format!("{live_url}:{payload}");
         if !seen.insert(identity) {
             stop = "repeated page; stopped to prevent a cycle".into();
             break;
         }
-        pages.push(json!({"url":page.model().url(),"data":payload}));
+        pages.push(json!({"url":live_url,"data":payload}));
         if i + 1 == max {
             break;
         }
         let mut click = json!({"action":"click","slim":true});
         click[field] = json!(target);
+        if let Some(nth) = args.get("nth") {
+            click["nth"] = nth.clone();
+        }
+        if let Some(role) = args.get("role") {
+            click["role"] = role.clone();
+        }
         match Box::pin(super::act::handle_act(&click, page)).await {
             Ok(_) => {}
             Err(BladeError::Closed) => return Err(BladeError::Closed),
+            Err(e) if super::is_dead_tab_error(&e) => return Err(e),
             Err(e) => {
                 let (done, reason) = classify_next_error(pages.len(), &e.to_string());
                 complete = done;

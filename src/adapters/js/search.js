@@ -5,7 +5,7 @@ if (IS_GOOGLE_SEARCH) {
   const h3s = root ? [...root.querySelectorAll('h3')] : [];
   const seenUrls = new Set();
   const items = [];
-  let unwrapped = 0, unresolved = 0;
+  let unwrapped = 0, unresolved = 0, sponsored = 0;
   for (const h3 of h3s) {
     if (items.length >= __LIMIT__) break;
     if (!isShown(h3)) continue;
@@ -43,7 +43,7 @@ if (IS_GOOGLE_SEARCH) {
       const citeTxt = cite ? vtxt(cite) : '';
       let snip = bt.replace(title, '').replace(citeTxt, '').replace(/\s+/g, ' ').trim();
       if (snip.length > 20) o.snippet = snip.slice(0, 320);
-      if (isSponsored(block)) o.sponsored = true;
+      if (isSponsored(block)) { o.sponsored = true; sponsored++; }
     }
     items.push(o);
   }
@@ -51,6 +51,7 @@ if (IS_GOOGLE_SEARCH) {
     const q = new URLSearchParams(location.search).get('q') || '';
     const out = { container: 'google-search', count: items.length, items };
     if (q) out.query = q;
+    if (sponsored > 0) out.sponsored = sponsored;
     if (unwrapped > 0) out.redirects_unwrapped = unwrapped;
     if (unresolved > 0) {
       out.redirects_unresolved = unresolved;
@@ -67,7 +68,7 @@ if (hostMatches('duckduckgo.com')) {
   if (cards.length >= 1) {
     const seenUrls = new Set();
     const items = [];
-    let unwrapped = 0;
+    let unwrapped = 0, sponsored = 0;
     for (const card of cards) {
       if (items.length >= __LIMIT__) break;
       const a = card.querySelector('a[data-testid="result-title-a"], a.result__a, h2 a[href]');
@@ -86,13 +87,14 @@ if (hostMatches('duckduckgo.com')) {
       } catch (e) {}
       const snip = card.querySelector('[data-result="snippet"], .result__snippet');
       if (snip && vtxt(snip)) o.snippet = vtxt(snip).slice(0, 320);
-      if (isSponsored(card)) o.sponsored = true;
+      if (isSponsored(card)) { o.sponsored = true; sponsored++; }
       items.push(o);
     }
     if (items.length > 0) {
       const q = new URLSearchParams(location.search).get('q') || document.querySelector('input[name="q"]')?.value || '';
       const out = { container: 'ddg-search', count: items.length, items };
       if (q) out.query = q;
+      if (sponsored > 0) out.sponsored = sponsored;
       if (unwrapped > 0) out.redirects_unwrapped = unwrapped;
       return JSON.stringify(out);
     }

@@ -9,7 +9,7 @@ use crate::page::Page;
 use super::eval::handle_eval;
 use super::extract::handle_collect;
 use super::files::{handle_download, handle_pdf};
-use super::resolve::{resolve_selector_target, resolve_text_target};
+use super::resolve::{resolve_selector_target, resolve_selector_target_ex, resolve_text_target};
 use super::run::resolve_wait_timeout;
 use super::see::{handle_see, handle_see_tool};
 use super::state::handle_state;
@@ -402,6 +402,14 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
         if crate::realbrowser::input_paused() {
             return Err(crate::realbrowser::paused_error());
         }
+        if let Some(block) = args
+            .get("block")
+            .and_then(|b| b.as_str())
+            .filter(|b| !b.is_empty())
+        {
+            let mask = page.set_block_classes(block).await?;
+            page.remember_block_choice(url, block, mask != 0);
+        }
         page.navigate(url).await?;
     }
 
@@ -422,26 +430,69 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
 
     let action = match action_str {
         "click" => {
+            let button: &'static str = match args
+                .get("button")
+                .and_then(|b| b.as_str())
+                .unwrap_or("left")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "right" => "right",
+                "middle" => "middle",
+                _ => "left",
+            };
+            let click_count: u8 = if let Some(n) = args.get("click_count").and_then(|v| v.as_u64())
+            {
+                n.clamp(1, 3) as u8
+            } else if args
+                .get("double")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                2
+            } else {
+                1
+            };
+            let modifiers: u8 = args
+                .get("modifiers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    let mut mask = 0u8;
+                    for m in arr {
+                        match m.as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+                            "alt" | "option" => mask |= 1,
+                            "control" | "ctrl" => mask |= 2,
+                            "meta" | "cmd" | "command" => mask |= 4,
+                            "shift" => mask |= 8,
+                            _ => {}
+                        }
+                    }
+                    mask
+                })
+                .unwrap_or(0);
+            let extended = button != "left" || click_count != 1 || modifiers != 0;
             let cx = args.get("x").and_then(|v| v.as_f64());
             let cy = args.get("y").and_then(|v| v.as_f64());
             if let (Some(x), Some(y)) = (cx, cy) {
-                Action::ClickCoord { x, y }
+                if extended {
+                    Action::ClickCoordEx {
+                        x,
+                        y,
+                        button,
+                        click_count,
+                        modifiers,
+                    }
+                } else {
+                    Action::ClickCoord { x, y }
+                }
             } else {
                 let resolved = if !ref_id.is_empty() {
                     ref_id.to_string()
                 } else if !text.is_empty() {
-                    let rf = if !role_str.is_empty() {
-                        Some(role_str)
-                    } else {
-                        None
-                    };
+                    let rf = (!role_str.is_empty()).then_some(role_str);
                     resolve_text_target(page, text, rf, nth).await?
                 } else if !label.is_empty() {
-                    let rf = if !role_str.is_empty() {
-                        Some(role_str)
-                    } else {
-                        None
-                    };
+                    let rf = (!role_str.is_empty()).then_some(role_str);
                     resolve_text_target(page, label, rf, nth).await?
                 } else if !selector.is_empty() {
                     resolve_selector_target(page, selector, nth).await?
@@ -450,18 +501,112 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                         "click requires 'ref', 'text', 'label', 'selector', or 'x'+'y'".into(),
                     ));
                 };
-                Action::Click { ref_id: resolved }
+                if extended {
+                    Action::ClickEx {
+                        ref_id: resolved,
+                        button,
+                        click_count,
+                        modifiers,
+                    }
+                } else {
+                    Action::Click { ref_id: resolved }
+                }
+            }
+        }
+        "drag" => {
+            let mut from_xy = match (
+                args.get("x").and_then(|v| v.as_f64()),
+                args.get("y").and_then(|v| v.as_f64()),
+            ) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            };
+            let from_ref = if from_xy.is_some() {
+                None
+            } else if !ref_id.is_empty() {
+                Some(ref_id.to_string())
+            } else if !text.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                Some(resolve_text_target(page, text, rf, nth).await?)
+            } else if !label.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                Some(resolve_text_target(page, label, rf, nth).await?)
+            } else if !selector.is_empty() {
+                // Drag sources are often non-button elements (cards, `draggable`
+                // divs, handles): resolve ANY visible matching DOM element.
+                from_xy = Some(resolve_any_selector_center(page, selector, nth).await?);
+                None
+            } else {
+                return Err(BladeError::Other(
+                    "drag requires source 'ref', 'text', 'label', 'selector', or 'x'+'y'".into(),
+                ));
+            };
+            let mut to_xy = match (
+                args.get("to_x").and_then(|v| v.as_f64()),
+                args.get("to_y").and_then(|v| v.as_f64()),
+            ) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            };
+            let to_ref_s = args.get("to_ref").and_then(|v| v.as_str()).unwrap_or("");
+            let to_text_s = args.get("to_text").and_then(|v| v.as_str()).unwrap_or("");
+            let to_label_s = args.get("to_label").and_then(|v| v.as_str()).unwrap_or("");
+            let to_sel_s = args
+                .get("to_selector")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let to_ref = if to_xy.is_some() {
+                None
+            } else if !to_ref_s.is_empty() {
+                Some(to_ref_s.to_string())
+            } else if !to_text_s.is_empty() {
+                Some(resolve_text_target(page, to_text_s, None, None).await?)
+            } else if !to_label_s.is_empty() {
+                Some(resolve_text_target(page, to_label_s, None, None).await?)
+            } else if !to_sel_s.is_empty() {
+                // Dropzones are usually container divs, not buttons: resolve ANY
+                // visible matching DOM element.
+                to_xy = Some(resolve_any_selector_center(page, to_sel_s, None).await?);
+                None
+            } else {
+                return Err(BladeError::Other(
+                    "drag requires destination 'to_ref', 'to_text', 'to_label', 'to_selector', or 'to_x'+'to_y'"
+                        .into(),
+                ));
+            };
+            Action::Drag {
+                from_ref,
+                to_ref,
+                from_xy,
+                to_xy,
+            }
+        }
+        "check" | "uncheck" => {
+            let resolved = if !ref_id.is_empty() {
+                ref_id.to_string()
+            } else if !selector.is_empty() {
+                resolve_selector_target(page, selector, nth).await?
+            } else if !label.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                resolve_text_target(page, label, rf, nth).await?
+            } else if !text.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                resolve_text_target(page, text, rf, nth).await?
+            } else {
+                return Err(BladeError::Other(format!(
+                    "{action_str} requires 'ref', 'label', 'selector', or 'text'"
+                )));
+            };
+            Action::Check {
+                ref_id: resolved,
+                checked: action_str == "check",
             }
         }
         "type" => {
             let resolved = if !ref_id.is_empty() {
                 ref_id.to_string()
             } else if !label.is_empty() {
-                let rf = if !role_str.is_empty() {
-                    Some(role_str)
-                } else {
-                    None
-                };
+                let rf = (!role_str.is_empty()).then_some(role_str);
                 resolve_text_target(page, label, rf, nth).await?
             } else if !selector.is_empty() {
                 resolve_selector_target(page, selector, nth).await?
@@ -470,9 +615,20 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                     "type requires 'ref', 'label', or 'selector' + 'text'".into(),
                 ));
             };
-            Action::Type {
-                ref_id: resolved,
-                text: text.into(),
+            if args
+                .get("append")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                Action::TypeAppend {
+                    ref_id: resolved,
+                    text: text.into(),
+                }
+            } else {
+                Action::Type {
+                    ref_id: resolved,
+                    text: text.into(),
+                }
             }
         }
         "clear" => {
@@ -532,7 +688,8 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             } else if !selector.is_empty() {
                 Some(resolve_selector_target(page, selector, nth).await?)
             } else if !label.is_empty() {
-                Some(resolve_text_target(page, label, None, nth).await?)
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                Some(resolve_text_target(page, label, rf, nth).await?)
             } else {
                 None
             };
@@ -546,7 +703,49 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             }
             Action::Press { key: key.into() }
         }
-        "scroll" => Action::Scroll { dx, dy },
+        "scroll" => {
+            let dir = args
+                .get("direction")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (sdx, sdy) = if dx != 0 || dy != 0 {
+                (dx, dy)
+            } else {
+                match dir.as_str() {
+                    "up" => (0, -500),
+                    "down" => (0, 500),
+                    "left" => (-400, 0),
+                    "right" => (400, 0),
+                    "top" => (0, -100_000),
+                    "bottom" => (0, 100_000),
+                    "into-view" => (0, 0),
+                    _ => (dx, dy),
+                }
+            };
+            let target = if !ref_id.is_empty() {
+                Some(ref_id.to_string())
+            } else if !selector.is_empty() {
+                Some(resolve_selector_target(page, selector, nth).await?)
+            } else if !label.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                Some(resolve_text_target(page, label, rf, nth).await?)
+            } else if !text.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                Some(resolve_text_target(page, text, rf, nth).await?)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                Action::ScrollTarget {
+                    ref_id: target,
+                    dx: sdx,
+                    dy: sdy,
+                }
+            } else {
+                Action::Scroll { dx: sdx, dy: sdy }
+            }
+        }
         "reload" => Action::Reload,
         "forward" => Action::Forward,
         "eval" => {
@@ -625,15 +824,29 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             let resolved = if !ref_id.is_empty() {
                 ref_id.to_string()
             } else if !selector.is_empty() {
-                resolve_selector_target(page, selector, nth).await?
+                resolve_selector_target_ex(page, selector, nth, true).await?
+            } else if !label.is_empty() {
+                let rf = (!role_str.is_empty()).then_some(role_str);
+                resolve_text_target(page, label, rf, nth).await?
             } else {
                 return Err(BladeError::Other(
-                    "upload requires 'ref' or 'selector'".into(),
+                    "upload requires 'ref', 'selector', or 'label'".into(),
                 ));
             };
-            Action::Upload {
-                ref_id: resolved,
-                path: text.into(),
+            if let Some(paths_arr) = args.get("paths").and_then(|v| v.as_array()) {
+                let paths: Vec<String> = paths_arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                Action::UploadMany {
+                    ref_id: resolved,
+                    paths,
+                }
+            } else {
+                Action::Upload {
+                    ref_id: resolved,
+                    path: text.into(),
+                }
             }
         }
         "read" => {
@@ -776,6 +989,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                             ));
                         }
                         Err(BladeError::Closed) => return Err(BladeError::Closed),
+                        Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                         Err(e) => {
                             // optional:true continues past a failed read step
                             // like it does for every other step.
@@ -815,11 +1029,14 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                         } else {
                             step_action
                         };
-                        let explicit_read = matches!(step_action, "eval" | "read")
-                            || matches!(
-                                state_op,
-                                "ls" | "ss" | "cookies" | "tabs" | "block" | "compress"
-                            );
+                        let explicit_read =
+                            matches!(step_action, "eval" | "read" | "paginate" | "collect")
+                                || (step_action == "download"
+                                    && step.get("body").and_then(Value::as_bool) == Some(true))
+                                || matches!(
+                                    state_op,
+                                    "ls" | "ss" | "cookies" | "tabs" | "block" | "compress"
+                                );
                         if explicit_read {
                             reads
                                 .push(format!("=== {step_action} (step {}) ===\n{verdict}", i + 1));
@@ -861,6 +1078,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                         prev_url = curr_url;
                     }
                     Err(BladeError::Closed) => return Err(BladeError::Closed),
+                    Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                     Err(e) => {
                         if step
                             .get("optional")
@@ -883,15 +1101,17 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                 }
             }
             // Cumulative final delta — one render, all the changes.
-            let final_delta = page.recapture().await?;
-            let view = if args.get("slim").and_then(Value::as_bool).unwrap_or(false)
-                && halted.is_none()
+            // Skip the extra DOM capture when slim=true succeeded (the view
+            // is discarded anyway) or when an error already embedded state.
+            let omit_view = (args.get("slim").and_then(Value::as_bool).unwrap_or(false)
+                && halted.is_none())
                 || verdicts
                     .iter()
-                    .any(|v| v.contains("--- current page state ---"))
-            {
+                    .any(|v| v.contains("--- current page state ---"));
+            let view = if omit_view {
                 String::new()
             } else {
+                let final_delta = page.recapture().await?;
                 page.delta_view(&final_delta, 8000)
             };
             let summary = if let Some(halt) = halted {
@@ -975,7 +1195,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
 
     // For scroll, the delta is useless (scrolling doesn't add/remove elements).
     // Return the full view so the agent sees what's on the page after scrolling.
-    let is_scroll = matches!(action, Action::Scroll { .. });
+    let is_scroll = matches!(action, Action::Scroll { .. } | Action::ScrollTarget { .. });
 
     let result = page.act(action).await;
 
@@ -994,6 +1214,8 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                         let merged_verdict = format!("{type_verdict} then {press_verdict}");
                         Ok((press_delta, merged_verdict))
                     }
+                    Err(BladeError::Closed) => Err(BladeError::Closed),
+                    Err(e) if super::is_dead_tab_error(&e) => Err(e),
                     // Press failed — return the type result with a note.
                     Err(e) => Ok((
                         type_delta,
@@ -1089,6 +1311,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
         // detects it and self-heals (relaunch + retry). Wrapping it in
         // Other would kill transparent crash recovery.
         Err(BladeError::Closed) => Err(BladeError::Closed),
+        Err(e) if super::is_dead_tab_error(&e) => Err(e),
         Err(e) => {
             page.reset_act_turn();
             let _ = page.recapture().await;
@@ -1098,6 +1321,67 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             )))
         }
     }
+}
+
+/// Resolve ANY visible DOM element matching `selector` (light DOM + open shadow
+/// roots + same-origin iframes), scroll it into view, and return its viewport
+/// center `(cx, cy)`. Used by `act drag` so non-button elements (cards,
+/// `draggable="true"` divs, dropzone containers) work seamlessly.
+async fn resolve_any_selector_center(
+    page: &Page,
+    selector: &str,
+    nth: Option<usize>,
+) -> Result<(f64, f64)> {
+    let sel_js = serde_json::to_string(selector)?;
+    let idx = nth.unwrap_or(1).saturating_sub(1);
+    let expr = format!(
+        r#"(()=>{{
+            const sel={sel_js};
+            try{{document.querySelector(sel);}}catch(e){{return {{err:'invalid CSS selector "'+sel+'": '+String(e&&e.message||e)}};}}
+            const hits=[];
+            function scan(root,ox,oy){{
+                const ms=root.querySelectorAll(sel);
+                for(let i=0;i<ms.length;i++){{
+                    const el=ms[i];
+                    const r=el.getBoundingClientRect();
+                    if(r.width>0&&r.height>0)hits.push({{el,ox,oy}});
+                }}
+                const all=root.querySelectorAll('*');
+                for(let i=0;i<all.length;i++){{
+                    const e=all[i];
+                    if(e.shadowRoot)scan(e.shadowRoot,ox,oy);
+                    if(e.tagName==='IFRAME'){{try{{const fd=e.contentDocument;if(fd){{const ir=e.getBoundingClientRect();scan(fd,ox+ir.x,oy+ir.y);}}}}catch(_e){{}}}}
+                }}
+            }}
+            scan(document,0,0);
+            if(!hits.length)return {{err:'no visible element matches selector "'+sel+'"'}};
+            if({idx}>=hits.length)return {{err:'nth={} out of range (only '+hits.length+' visible match(es) for "'+sel+'")'}};
+            const pick=hits[{idx}];
+            try{{pick.el.scrollIntoView({{block:'center',inline:'nearest',behavior:'instant'}});}}catch(_e){{try{{pick.el.scrollIntoView({{block:'center'}});}}catch(_e2){{}}}}
+            const r=pick.el.getBoundingClientRect();
+            return {{cx:r.x+pick.ox+r.width/2,cy:r.y+pick.oy+r.height/2}};
+        }})()"#,
+        idx + 1
+    );
+    let res = page
+        .cdp_ref()
+        .eval_isolated_with_timeout(&expr, true, false, std::time::Duration::from_secs(5))
+        .await?;
+    let val = res
+        .pointer("/result/value")
+        .ok_or_else(|| BladeError::Other(format!("selector {selector:?} returned no value")))?;
+    if let Some(err) = val.get("err").and_then(|v| v.as_str()) {
+        return Err(BladeError::Other(err.to_string()));
+    }
+    let cx = val
+        .get("cx")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| BladeError::Other(format!("selector {selector:?} has no bounding box")))?;
+    let cy = val
+        .get("cy")
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| BladeError::Other(format!("selector {selector:?} has no bounding box")))?;
+    Ok((cx, cy))
 }
 
 #[cfg(test)]

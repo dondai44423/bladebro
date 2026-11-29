@@ -16,9 +16,13 @@ const INLINE_LIMIT: usize = 900_000;
 /// text + image content blocks, the CLI prints `image_path`.
 pub struct VisionShot {
     pub text: String,
-    /// Base64 PNG to inline.
+    /// Base64 image data to inline.
     pub image: Option<String>,
-    /// PNG the handler already wrote to an artifact file (oversized
+    /// MIME type of the image (`image/png`, `image/jpeg`, `image/webp`).
+    pub mime_type: &'static str,
+    /// File extension for saving (`png`, `jpg`, `webp`).
+    pub ext: &'static str,
+    /// Image the handler already wrote to an artifact file (oversized
     /// captures). Returned as a field, not only inside `text`: the CLI used
     /// to see no image and print no `image_path` for exactly these.
     pub image_path: Option<String>,
@@ -30,6 +34,8 @@ impl VisionShot {
         VisionShot {
             text,
             image: None,
+            mime_type: "image/png",
+            ext: "png",
             image_path: None,
             is_error: true,
         }
@@ -37,7 +43,7 @@ impl VisionShot {
 }
 
 /// Capture a screenshot of the current page and return it as an MCP image
-/// content block (base64 PNG).
+/// content block (base64 PNG/JPEG/WebP).
 ///
 /// This is the `vision` tool (decision D5) — a rare fallback for canvas
 /// content, exotic layouts, or when the structural model fails.
@@ -58,7 +64,7 @@ fn vision_response(id: Option<Value>, shot: VisionShot) -> Value {
         content.push(json!({
             "type": "image",
             "data": data,
-            "mimeType": "image/png"
+            "mimeType": shot.mime_type
         }));
     }
     let mut result = json!({ "content": content });
@@ -72,14 +78,35 @@ fn vision_response(id: Option<Value>, shot: VisionShot) -> Value {
     })
 }
 
-/// Screenshot (+ optional Set-of-Marks overlay) as a [`VisionShot`]. Shared
-/// by the MCP handler and the CLI.
+/// Screenshot (+ optional Set-of-Marks overlay, full-page, format/quality, or
+/// element crop) as a [`VisionShot`]. Shared by the MCP handler and the CLI.
 pub async fn capture_vision(
     args: &Value,
     page: &mut Page,
 ) -> std::result::Result<VisionShot, BladeError> {
     super::validate::vision(args)?;
     let marks = args.get("marks").and_then(|m| m.as_bool()).unwrap_or(false);
+    let full_page = args
+        .get("full_page")
+        .and_then(|m| m.as_bool())
+        .unwrap_or(false);
+    let (cdp_format, mime_type, ext): (&'static str, &'static str, &'static str) = match args
+        .get("format")
+        .and_then(|f| f.as_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpeg" | "jpg" => ("jpeg", "image/jpeg", "jpg"),
+        "webp" => ("webp", "image/webp", "webp"),
+        _ => ("png", "image/png", "png"),
+    };
+    let quality = args
+        .get("quality")
+        .and_then(|q| q.as_u64())
+        .map(|q| q.clamp(1, 100));
+    let crop_ref = args.get("ref").and_then(|r| r.as_str()).unwrap_or("");
+    let crop_sel = args.get("selector").and_then(|s| s.as_str()).unwrap_or("");
     let mut note = String::new();
     let overlay_id = serde_json::to_string(&format!(
         "blade-marks-{}-{}",
@@ -97,7 +124,73 @@ pub async fn capture_vision(
     // harmlessly when the target is mid-detach).
     let _ = page.activate_if_needed().await;
 
+    // Optional element crop: resolve ref or CSS selector, scroll into view,
+    // and compute CDP clip rect in document coordinates.
+    let clip: Option<Value> = if !crop_ref.is_empty() || !crop_sel.is_empty() {
+        let rect_expr = if !crop_ref.is_empty() {
+            page.ensure_ref(crop_ref).await?;
+            let (sig, frame) = {
+                let el = page
+                    .model()
+                    .element(crop_ref)
+                    .ok_or_else(|| BladeError::StaleRef(crop_ref.to_string()))?;
+                (el.raw.sig.clone(), el.raw.frame.clone())
+            };
+            let sig_js = serde_json::to_string(&sig)?;
+            let frame_js = serde_json::to_string(&frame)?;
+            format!(
+                "((sig,frame)=>{{ {preamble} \
+                 let doc=document;for(const idx of frame){{const ifr=[...doc.querySelectorAll('iframe')][idx];if(!ifr)return null;try{{doc=ifr.contentDocument;if(!doc)return null;}}catch(e){{return null;}}}} \
+                 const all=deepAll(doc,sel);const fps=frame.join(',');const counts={{}};let el=null; \
+                 for(const n of all){{const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;if(fps+'|'+r+'|'+nm+'|'+counts[key]===sig){{el=n;break;}}}} \
+                 if(!el)return null;el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); \
+                 const b=el.getBoundingClientRect(); \
+                 if(b.width<=0||b.height<=0)return null; \
+                 return {{x:Math.max(0,b.x+window.scrollX),y:Math.max(0,b.y+window.scrollY),width:b.width,height:b.height,scale:1}};}})({sig_js},{frame_js})",
+                preamble = *crate::page::perception::JS_PREAMBLE,
+            )
+        } else {
+            let sel_js = serde_json::to_string(crop_sel)?;
+            format!(
+                "((s)=>{{const el=document.querySelector(s);if(!el)return null; \
+                 el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); \
+                 const b=el.getBoundingClientRect(); \
+                 if(b.width<=0||b.height<=0)return null; \
+                 return {{x:Math.max(0,b.x+window.scrollX),y:Math.max(0,b.y+window.scrollY),width:b.width,height:b.height,scale:1}};}})({sel_js})"
+            )
+        };
+        let res = page
+            .cdp_ref()
+            .eval_isolated_with_timeout(&rect_expr, true, false, std::time::Duration::from_secs(5))
+            .await?;
+        let val = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
+        if !val.is_object() {
+            return Ok(VisionShot::error(format!(
+                "vision crop target not found or zero-sized ({})",
+                if !crop_ref.is_empty() {
+                    crop_ref
+                } else {
+                    crop_sel
+                }
+            )));
+        }
+        note.push_str(&format!(
+            " (cropped to {})",
+            if !crop_ref.is_empty() {
+                crop_ref
+            } else {
+                crop_sel
+            }
+        ));
+        Some(val)
+    } else {
+        None
+    };
+
     if marks {
+        // Refresh the structural model right before painting badges so refs
+        // match the live DOM even if the page changed since the last capture.
+        let _ = page.recapture().await;
         // V14: Set-of-Marks. Paint numbered ref badges on
         // visible elements — the refs match the structural
         // model exactly, so a vision-capable agent can say
@@ -151,10 +244,10 @@ pub async fn capture_vision(
                 .and_then(|e| e.get("description"))
                 .and_then(|d| d.as_str())
                 .unwrap_or("overlay failed");
-            note = format!(
+            note.push_str(&format!(
                 " (marks overlay error: {})",
                 crate::platform::truncate_utf8(msg, 120)
-            );
+            ));
         } else {
             overlay_installed = true;
             let marked = res
@@ -162,19 +255,29 @@ pub async fn capture_vision(
                 .and_then(|r| r.get("value"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            note = format!(" ({marked} elements marked; badge refs match the structural model)");
+            note.push_str(&format!(
+                " ({marked} elements marked; badge refs match the structural model)"
+            ));
         }
     }
 
+    let mut params = json!({ "format": cdp_format });
+    if let Some(q) = quality {
+        if cdp_format != "png" {
+            params["quality"] = json!(q);
+        }
+    }
+    if full_page {
+        params["captureBeyondViewport"] = json!(true);
+        note.push_str(" (full page)");
+    }
+    if let Some(c) = clip {
+        params["clip"] = c;
+        params["captureBeyondViewport"] = json!(true);
+    }
+
     let cdp = page.cdp_ref();
-    let result = cdp
-        .send(
-            "Page.captureScreenshot",
-            Some(serde_json::json!({
-                "format": "png",
-            })),
-        )
-        .await;
+    let result = cdp.send("Page.captureScreenshot", Some(params)).await;
 
     // Remove the overlay BEFORE processing the result —
     // the page must never keep our marks.
@@ -188,33 +291,46 @@ pub async fn capture_vision(
     match result {
         Ok(res) => {
             let data = res.get("data").and_then(|d| d.as_str()).unwrap_or("");
-            Ok(shot_from_capture(data, &note))
+            Ok(shot_from_capture_fmt(data, &note, mime_type, ext))
         }
-        // Propagate Closed so serve() can self-heal.
+        // Propagate Closed and dead-tab errors so serve() can self-heal.
         Err(BladeError::Closed) => Err(BladeError::Closed),
+        Err(e) if super::is_dead_tab_error(&e) => Err(e),
         Err(e) => Ok(VisionShot::error(format!("\u{2717} error: {e}"))),
     }
 }
 
 /// Inline a captured PNG, or offload it when oversized.
+#[cfg(test)]
 fn shot_from_capture(data: &str, note: &str) -> VisionShot {
+    shot_from_capture_fmt(data, note, "image/png", "png")
+}
+
+fn shot_from_capture_fmt(
+    data: &str,
+    note: &str,
+    mime_type: &'static str,
+    ext: &'static str,
+) -> VisionShot {
     if data.is_empty() {
         return VisionShot::error("Screenshot returned no data.".into());
     }
     // H2: multi-MB screenshots (tall pages, 4K full-page) inline
     // through the single stdout writer backpressure the whole
     // server (stdin unread, signals unhandled, idle timer frozen)
-    // on a slow client. Offload big ones to a PNG artifact and
+    // on a slow client. Offload big ones to an image artifact and
     // return the path; vision-capable agents read the file.
     if data.len() > INLINE_LIMIT {
         if let Some(bytes) = crate::cli::base64_decode(data) {
-            if let Ok(path) = crate::artifacts::write_artifact_bytes(&bytes, "png") {
+            if let Ok(path) = crate::artifacts::write_artifact_bytes(&bytes, ext) {
                 return VisionShot {
                     text: format!(
                         "screenshot{note} ({} KB — too large to inline, saved to {path})",
                         bytes.len() / 1024
                     ),
                     image: None,
+                    mime_type,
+                    ext,
                     image_path: Some(path),
                     is_error: false,
                 };
@@ -224,6 +340,8 @@ fn shot_from_capture(data: &str, note: &str) -> VisionShot {
     VisionShot {
         text: format!("screenshot{note}"),
         image: Some(data.to_string()),
+        mime_type,
+        ext,
         image_path: None,
         is_error: false,
     }

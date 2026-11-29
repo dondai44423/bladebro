@@ -120,16 +120,15 @@ pub async fn fetch_api(
     let url_js = serde_json::to_string(url)?;
     let hdr_js = serde_json::to_string(headers)?;
     let expr = format!(
-        "(async()=>{{try{{\
+        "(async()=>{{const c=new AbortController();const t=setTimeout(()=>c.abort(),{PAGE_FETCH_TIMEOUT_MS});try{{\
 const hdrs=Object.fromEntries({hdr_js});\
 const m=document.cookie.match(/(?:^|;\\s*)ct0=([^;]+)/);\
 if(m&&!hdrs['x-csrf-token'])hdrs['x-csrf-token']=m[1];\
 if(!hdrs['authorization'])hdrs['authorization']='{WEB_BEARER}';\
 if(!hdrs['x-twitter-auth-type'])hdrs['x-twitter-auth-type']='OAuth2Session';\
 if(!hdrs['x-twitter-active-user'])hdrs['x-twitter-active-user']='yes';\
-const c=new AbortController();const t=setTimeout(()=>c.abort(),{PAGE_FETCH_TIMEOUT_MS});\
-const r=await fetch({url_js},{{credentials:'include',headers:hdrs,signal:c.signal}});clearTimeout(t);\
-const x=await r.text();return {{s:r.status,t:x}};}}catch(e){{return {{s:0,t:String(e)}}}}}})()"
+const r=await fetch({url_js},{{credentials:'include',headers:hdrs,signal:c.signal}});\
+const x=await r.text();return {{s:r.status,t:x}};}}catch(e){{return {{s:0,t:String(e)}}}}finally{{clearTimeout(t);}}}})()"
     );
     let res = cdp
         .send(

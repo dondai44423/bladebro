@@ -5,7 +5,9 @@
   function aria(a, sel) { const e = a.querySelector(sel); return (e && e.getAttribute('aria-label')) || ''; }
   function collect() {
     for (const a of document.querySelectorAll('article[data-testid="tweet"]')) {
-      const link = a.querySelector('a[href*="/status/"]');
+      if (a.querySelector('[data-testid="placementTracking"]')) continue;
+      const timeEl = a.querySelector('time');
+      const link = (timeEl && timeEl.closest('a[href*="/status/"]')) || a.querySelector('a[href*="/status/"]');
       if (!link) continue;
       const m = (link.getAttribute('href') || '').match(/\/([^/]+)\/status\/(\d+)/);
       if (!m) continue;
@@ -13,7 +15,7 @@
       if (items.has(id)) continue;
       const un = txt(a.querySelector('[data-testid="User-Name"]'));
       const at = (un.match(/@[A-Za-z0-9_]+/) || [''])[0];
-      const t = a.querySelector('time');
+      const t = timeEl;
       const media = [...a.querySelectorAll('img[src*="pbs.twimg.com/media/"]')]
         .map(img => img.src)
         .filter(Boolean);

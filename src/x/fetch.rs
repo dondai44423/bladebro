@@ -12,7 +12,7 @@ fn focal_id_from_url(url: &str) -> Option<String> {
     let id = url
         .split("/status/")
         .nth(1)?
-        .split(['/', '?'])
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
     if id.is_empty() {
@@ -88,7 +88,7 @@ pub(super) async fn thread_walk(
             author: t.author,
             name: t.name,
             date: t.date,
-            text: t.text,
+            text: cut_chars(&t.text, ITEM_TEXT_CAP),
             quoted: t.quoted,
             replies: t.replies,
             reposts: t.reposts,
@@ -185,7 +185,7 @@ pub(super) async fn timeline_walk(
                 author: t.author,
                 name: t.name,
                 date: t.date,
-                text: t.text,
+                text: cut_chars(&t.text, ITEM_TEXT_CAP),
                 quoted: t.quoted,
                 replies: t.replies,
                 reposts: t.reposts,

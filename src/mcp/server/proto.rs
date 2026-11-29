@@ -176,12 +176,7 @@ async fn tool_error(
     // branch can run. The old code converted EVERY error to an
     // isError text response, which made that branch unreachable
     // dead code — a closed tab errored forever instead of healing.
-    let msg = e.to_string();
-    let tab_died = msg.contains("Target closed")
-        || msg.contains("No target with given id")
-        || msg.contains("Session closed")
-        || msg.contains("Target.detachedFromTarget");
-    if tab_died {
+    if super::is_dead_tab_error(&e) {
         return Err(e);
     }
     let mut text = format!("\u{2717} error: {e}");
@@ -268,6 +263,7 @@ pub(crate) fn append_notices(text: String, notices: &str, json_mode: bool) -> St
 pub(crate) fn json_response(args: &Value) -> bool {
     args.get("format").and_then(Value::as_str) == Some("json")
         || args.get("items").and_then(Value::as_bool) == Some(true)
+        || args.get("preview").and_then(Value::as_bool) == Some(true)
         || args.get("action").and_then(Value::as_str) == Some("paginate")
         || (args.get("action").and_then(Value::as_str) == Some("download")
             && args.get("body").and_then(Value::as_bool) == Some(true))

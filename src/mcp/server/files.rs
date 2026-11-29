@@ -221,13 +221,48 @@ fn pick_candidate<'a>(
 /// downloads dir (Flatpak) completes into a private tree the host never
 /// sees — so a missing file is an error, never a completion.
 fn describe_download(d: &DownloadInfo) -> std::result::Result<String, String> {
-    match std::fs::metadata(&d.path) {
-        Ok(m) if m.is_file() => Ok(format!(
-            "download complete: {} ({} bytes)\nfrom: {}",
-            d.path,
-            m.len(),
-            d.url
-        )),
+    let mut actual_path = std::path::PathBuf::from(&d.path);
+    if !std::fs::metadata(&actual_path).is_ok_and(|m| m.is_file()) {
+        // Chrome deduplicates conflicting filenames ("report (1).pdf") on disk;
+        // if filePath wasn't present in downloadProgress, locate the matching
+        // newest file in the same downloads directory.
+        if let Some(dir) = actual_path.parent() {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+                for entry in rd.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if download_name_matches(&fname, &d.filename) {
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.is_file() {
+                                if let Ok(mt) = meta.modified() {
+                                    if best.as_ref().is_none_or(|(b, _)| mt > *b) {
+                                        best = Some((mt, entry.path()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((_, p)) = best {
+                    actual_path = p;
+                }
+            }
+        }
+    }
+    match std::fs::metadata(&actual_path) {
+        Ok(m) if m.is_file() => {
+            if let Some(dir) = actual_path.parent() {
+                if dir == crate::platform::blade_dir().join("downloads") {
+                    crate::artifacts::rotate_downloads(dir);
+                }
+            }
+            Ok(format!(
+                "download complete: {} ({} bytes)\nfrom: {}",
+                actual_path.display(),
+                m.len(),
+                d.url
+            ))
+        }
         _ => Err(format!(
             "download not on disk: the browser reported {} complete ({} bytes), but {} does not exist — \
              the browser saved it where bladebro cannot read it (a sandboxed browser without access \
@@ -347,10 +382,14 @@ pub async fn handle_download(page: &mut Page, args: &Value) -> Result<String> {
         // PDFs in Chrome's viewer instead of downloading them.
         let js_url = serde_json::to_string(fetch_url)
             .map_err(|_| crate::error::BladeError::Other("invalid URL for download".into()))?;
+        let fetch_timeout_ms = timeout_secs.max(1).saturating_mul(1000);
         let js_expr = format!(
             r#"(async function() {{
                 try {{
-                    const resp = await fetch({js_url});
+                    const opts = typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+                        ? {{ signal: AbortSignal.timeout({fetch_timeout_ms}) }}
+                        : {{}};
+                    const resp = await fetch({js_url}, opts);
                     if (!resp.ok) throw new Error('HTTP ' + resp.status);
                     const blob = await resp.blob();
                     const a = document.createElement('a');
@@ -364,19 +403,20 @@ pub async fn handle_download(page: &mut Page, args: &Value) -> Result<String> {
                     setTimeout(() => {{ URL.revokeObjectURL(objUrl); document.body.removeChild(a); }}, 10000);
                     return 'fetch-ok';
                 }} catch(e) {{
-                    return 'fetch-failed:' + e.message;
+                    return 'fetch-failed:' + (e && e.message ? e.message : String(e));
                 }}
             }})()"#,
         );
         let res = page
             .cdp_ref()
-            .send(
+            .send_with_timeout(
                 "Runtime.evaluate",
                 Some(serde_json::json!({
                     "expression": js_expr,
                     "awaitPromise": true,
                     "returnByValue": true,
                 })),
+                std::time::Duration::from_secs(timeout_secs.max(5) + 5),
             )
             .await?;
         let outcome = res
@@ -384,8 +424,7 @@ pub async fn handle_download(page: &mut Page, args: &Value) -> Result<String> {
             .and_then(|r| r.get("value"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if outcome.starts_with("fetch-failed") {
-            let err = &outcome["fetch-failed:".len()..];
+        if let Some(err) = outcome.strip_prefix("fetch-failed:") {
             if err.contains("CORS")
                 || err.contains("Failed to fetch")
                 || err.contains("NetworkError")
@@ -655,9 +694,10 @@ pub(super) async fn handle_body_download(args: &Value) -> Result<String> {
             "body downloads return an artifact; omit path".into(),
         ));
     }
+    let timeout_secs = args.get("timeout").and_then(|t| t.as_u64()).unwrap_or(30);
     let proxy = crate::browser::proxy::env_blade_proxy()
         .map_err(|e| BladeError::Usage(format!("body download proxy: {e}")))?;
-    let client = body_client(proxy)?;
+    let client = body_client(proxy, timeout_secs)?;
     let mut response = client
         .get(parsed)
         .send()
@@ -765,8 +805,12 @@ fn normalize_download_url(raw: &str, base_url: Option<&str>) -> Result<(String, 
     }
 }
 
-fn body_client(proxy: Option<crate::browser::proxy::ProxySpec>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+fn body_client(
+    proxy: Option<crate::browser::proxy::ProxySpec>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs.max(1)));
     if let Some(proxy) = proxy {
         let lower = proxy.server.to_ascii_lowercase();
         if lower.starts_with("socks") || lower.starts_with("quic:") {
@@ -816,7 +860,7 @@ mod body_proxy_tests {
                 .unwrap();
         });
         let proxy = crate::browser::proxy::parse_blade_proxy(&format!("http://{address}")).unwrap();
-        let response = body_client(Some(proxy))
+        let response = body_client(Some(proxy), 30)
             .unwrap()
             .get("http://body-download.invalid/fixture")
             .send()
@@ -830,7 +874,7 @@ mod body_proxy_tests {
             "QUIC://127.0.0.1:9",
         ] {
             let proxy = crate::browser::proxy::parse_blade_proxy(raw_proxy).unwrap();
-            let error = body_client(Some(proxy)).unwrap_err().to_string();
+            let error = body_client(Some(proxy), 30).unwrap_err().to_string();
             assert!(!error.contains("secret"));
             assert!(error.contains("HTTP(S)"), "rejected {raw_proxy}: {error}");
         }
@@ -857,7 +901,7 @@ mod body_proxy_tests {
         unsafe {
             std::env::set_var("HTTP_PROXY", format!("http://{address}"));
         }
-        let client = body_client(None);
+        let client = body_client(None, 30);
         match prev {
             Some(v) => unsafe { std::env::set_var("HTTP_PROXY", v) },
             None => unsafe { std::env::remove_var("HTTP_PROXY") },

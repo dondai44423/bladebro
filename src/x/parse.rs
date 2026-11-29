@@ -372,7 +372,7 @@ fn tweet_from_item(ic: &Value) -> Option<T> {
         id,
         author,
         name,
-        text: cut_chars(text_raw, ITEM_TEXT_CAP),
+        text: cut_chars(text_raw, POST_TEXT_CAP),
         quoted,
         date,
         in_reply_to,
@@ -432,9 +432,10 @@ pub(super) fn format_x_date(s: &str) -> String {
             "Dec" => 12,
             _ => 0,
         };
-        if mon > 0 && p[3].len() >= 5 && p[4].starts_with('+') {
+        if mon > 0 && p[3].len() >= 5 && p[3].is_ascii() {
             if let Ok(day) = p[2].parse::<u32>() {
-                return format!("{}-{:02}-{:02} {} UTC", p[5], mon, day, &p[3][..5]);
+                let tz = if p[4] == "+0000" { " UTC" } else { "" };
+                return format!("{}-{:02}-{:02} {}{tz}", p[5], mon, day, &p[3][..5]);
             }
         }
     }

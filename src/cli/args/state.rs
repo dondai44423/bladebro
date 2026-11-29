@@ -134,15 +134,15 @@ pub(crate) fn parse_state_args(args: &[String]) -> Result<Value> {
         }
         "set-ls" | "set-ss" => {
             // Storage ops take the key in `name` — the MCP schema field the
-            // handler actually reads. The old code emitted `key`, so every
-            // set-ls/set-ss stored an EMPTY key (caught live: `ls` showed
-            // "=dark"). `--key`/`--name` flags both work.
+            // handler actually reads. `--key`/`--name` flags both work, and
+            // `state set-ls --key foo bar` consumes `bar` as the value.
+            let mut p = pos.into_iter();
             let key = j
                 .get("name")
                 .and_then(|x| x.as_str())
                 .map(String::from)
                 .or_else(|| j.get("key").and_then(|x| x.as_str()).map(String::from))
-                .or_else(|| pos.first().cloned())
+                .or_else(|| p.next())
                 .ok_or_else(|| {
                     BladeError::Usage(format!("{op} needs a key — `state {op} <key> <value>`"))
                 })?;
@@ -150,7 +150,7 @@ pub(crate) fn parse_state_args(args: &[String]) -> Result<Value> {
                 .get("value")
                 .and_then(|x| x.as_str())
                 .map(String::from)
-                .or_else(|| pos.get(1).cloned())
+                .or_else(|| p.next())
                 .ok_or_else(|| {
                     BladeError::Usage(format!("{op} needs a value — `state {op} <key> <value>`"))
                 })?;

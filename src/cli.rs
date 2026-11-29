@@ -127,9 +127,11 @@ fn peer_uid_matches_self(fd: std::os::fd::RawFd) -> bool {
 /// Result of a tool dispatch — shared between CLI and daemon.
 pub struct ToolResult {
     pub text: String,
-    /// Base64 PNG (vision) for the client to save.
+    /// Base64 image (vision) for the client to save.
     pub image: Option<String>,
-    /// PNG the vision handler already saved (oversized captures).
+    /// File extension for `image` ("png", "jpg", "webp").
+    pub image_ext: Option<String>,
+    /// Image the vision handler already saved (oversized captures).
     pub image_path: Option<String>,
     pub is_error: bool,
 }
@@ -150,6 +152,7 @@ pub async fn dispatch(
         return Ok(ToolResult {
             text: shot.text,
             image: shot.image,
+            image_ext: Some(shot.ext.to_string()),
             image_path: shot.image_path,
             is_error: shot.is_error,
         });
@@ -209,11 +212,13 @@ pub async fn dispatch(
             Ok(ToolResult {
                 text,
                 image: None,
+                image_ext: None,
                 image_path: None,
                 is_error: false,
             })
         }
         Err(BladeError::Closed) => Err(BladeError::Closed),
+        Err(e) if server::is_dead_tab_error(&e) => Err(e),
         Err(e) => {
             let mut text = format!("\u{2717} error: {e}");
             // Mirror MCP tool_error: attach current page state when not already
@@ -256,6 +261,7 @@ pub async fn dispatch(
             Ok(ToolResult {
                 text,
                 image: None,
+                image_ext: None,
                 image_path: None,
                 is_error: true,
             })
@@ -453,6 +459,10 @@ fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError>
         .unwrap_or("")
         .to_string();
     let image = v.get("image").and_then(|i| i.as_str()).map(String::from);
+    let image_ext = v
+        .get("image_ext")
+        .and_then(|i| i.as_str())
+        .map(String::from);
     let image_path = v
         .get("image_path")
         .and_then(|i| i.as_str())
@@ -461,6 +471,7 @@ fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError>
     Ok(ToolResult {
         text,
         image,
+        image_ext,
         image_path,
         is_error,
     })
@@ -562,6 +573,7 @@ async fn run_cli_inner(
                 &ToolResult {
                     text,
                     image: None,
+                    image_ext: None,
                     image_path: None,
                     is_error: false,
                 },
@@ -643,6 +655,17 @@ async fn run_tool(
     no_daemon: bool,
     external: Option<String>,
 ) -> Result<()> {
+    // Validate arguments locally BEFORE starting the daemon or launching
+    // Chrome so usage errors fail immediately with exit code 2.
+    match tool {
+        "act" => server::validate_act(args)?,
+        "see" => server::validate_see(args)?,
+        "state" => server::validate_state(args)?,
+        "run" => server::validate_run(args)?,
+        "vision" => server::validate_vision(args)?,
+        _ => {}
+    }
+
     // Explicit --host/--port: drive that already-running browser directly.
     // Skip the local daemon entirely (never launch or own Chrome here).
     if let Some(base) = external {
@@ -818,14 +841,17 @@ fn render_result(result: &ToolResult, json_mode: bool) -> (String, i32) {
     let mut text = std::borrow::Cow::Borrowed(result.text.as_str());
     let image_path = match (&result.image_path, &result.image) {
         (Some(p), _) => Some(p.clone()),
-        (None, Some(img)) => match save_png(img) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                is_error = true;
-                text = format!("{text}\n\u{2717} error: screenshot not saved: {e}").into();
-                None
+        (None, Some(img)) => {
+            let ext = result.image_ext.as_deref().unwrap_or("png");
+            match save_image(img, ext) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    is_error = true;
+                    text = format!("{text}\n\u{2717} error: screenshot not saved: {e}").into();
+                    None
+                }
             }
-        },
+        }
         (None, None) => None,
     };
     let code = if is_error { 1 } else { 0 };
@@ -848,11 +874,11 @@ fn render_result(result: &ToolResult, json_mode: bool) -> (String, i32) {
     (out, code)
 }
 
-/// Decode a base64 PNG and write it as an artifact; the path on success.
-fn save_png(b64: &str) -> Result<String> {
+/// Decode a base64 image and write it as an artifact; the path on success.
+fn save_image(b64: &str, ext: &str) -> Result<String> {
     let data = base64_decode(b64)
         .ok_or_else(|| BladeError::Other("the PNG data is not valid base64".into()))?;
-    crate::artifacts::write_artifact_bytes(&data, "png")
+    crate::artifacts::write_artifact_bytes(&data, ext)
 }
 
 /// Exit the process with `code` after flushing the std streams.
@@ -871,37 +897,18 @@ fn exit_with(code: i32) -> ! {
 /// Decode base64 to bytes. Public: shared with the MCP vision handler
 /// (large-screenshot offloading).
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    // Minimal base64 decoder — avoids adding a dependency.
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut lookup = [255u8; 256];
-    for (i, &c) in TABLE.iter().enumerate() {
-        lookup[c as usize] = i as u8;
+    use base64::Engine;
+    if s.bytes().any(|b| b == b'\n' || b == b'\r' || b == b' ') {
+        let stripped: Vec<u8> = s
+            .bytes()
+            .filter(|&b| b != b'\n' && b != b'\r' && b != b' ')
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(stripped)
+            .ok()
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(s).ok()
     }
-    lookup[b'=' as usize] = 0;
-
-    let bytes: Vec<u8> = s
-        .bytes()
-        .filter(|&b| b != b'\n' && b != b'\r' && b != b' ')
-        .collect();
-    if bytes.len() % 4 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let vals: Vec<u8> = chunk.iter().map(|&b| lookup[b as usize]).collect();
-        let n = ((vals[0] as u32) << 18)
-            | ((vals[1] as u32) << 12)
-            | ((vals[2] as u32) << 6)
-            | (vals[3] as u32);
-        out.push((n >> 16) as u8);
-        if chunk[2] != b'=' {
-            out.push((n >> 8) as u8);
-        }
-        if chunk[3] != b'=' {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
 }
 
 /// Warm the profile on first run (same as MCP server).
@@ -937,6 +944,7 @@ mod tests {
         ToolResult {
             text: "screenshot".into(),
             image: image.map(String::from),
+            image_ext: Some("png".into()),
             image_path: image_path.map(String::from),
             is_error: false,
         }

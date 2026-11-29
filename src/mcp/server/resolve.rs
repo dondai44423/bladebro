@@ -392,9 +392,26 @@ pub(super) async fn resolve_selector_target(
     selector: &str,
     nth: Option<usize>,
 ) -> Result<String> {
+    resolve_selector_target_ex(page, selector, nth, false).await
+}
+
+/// Like [`resolve_selector_target`], with `allow_hidden_file` for `act upload`:
+/// modern dropzones hide `<input type="file">` with `display:none`/`opacity:0`
+/// and bind a styled button/label to it, while CDP `DOM.setFileInputFiles`
+/// sets files directly on the hidden input without needing mouse coordinates.
+pub(super) async fn resolve_selector_target_ex(
+    page: &mut Page,
+    selector: &str,
+    nth: Option<usize>,
+    allow_hidden_file: bool,
+) -> Result<String> {
     let lookup = crate::action::find_by_selector(page.cdp_ref(), selector).await?;
     let matches = &lookup.matches;
-    let visible: Vec<&crate::action::TextMatch> = matches.iter().filter(|m| !m.hidden).collect();
+    let mut visible: Vec<&crate::action::TextMatch> =
+        matches.iter().filter(|m| !m.hidden).collect();
+    if visible.is_empty() && allow_hidden_file {
+        visible = matches.iter().filter(|m| m.role == "file").collect();
+    }
     if visible.is_empty() {
         if !matches.is_empty() {
             // G01: a single hidden checkbox/radio with ONE visible label

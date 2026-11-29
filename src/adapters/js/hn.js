@@ -71,18 +71,20 @@ if (IS_HN) {
       return o;
     }).filter(o => o.text || o.author);
     if (Object.keys(post).length > 0 || items.length > 0) {
+      const capped = comRows.length > __LIMIT__;
+      const hasMore = !!document.querySelector('a.morelink');
       const out = {
         container: 'hn-comments',
         detail: true,
         post,
         count: items.length,
         total_in_dom: comRows.length,
-        complete: comRows.length <= items.length && !document.querySelector('a.morelink'),
+        complete: !capped && !hasMore,
         items,
       };
       if (!out.complete) {
         out.partial = true;
-        out.note = comRows.length > items.length
+        out.note = capped
           ? 'capped at ' + items.length + ' of ' + comRows.length + ' comments in DOM (raise limit for more)'
           : 'more comments exist on the next page (follow More link)';
       }

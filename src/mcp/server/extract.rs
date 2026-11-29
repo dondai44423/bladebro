@@ -149,23 +149,24 @@ pub async fn handle_template_extract(
         .and_then(|r| r.get("value"))
         .cloned()
         .unwrap_or(json!({}));
-    let json_str = serde_json::to_string_pretty(&value)?;
-
-    // W2: JSON mode returns a parseable payload only — caveats live in
+    // W2: JSON mode returns a compact, parseable payload only — caveats live in
     // __blade_meta, and an oversized payload is an artifact envelope, not
     // a truncated page.
     if json_mode {
-        if json_str.len() > 6000 {
-            let path = crate::artifacts::write_artifact(&json_str, "json")?;
+        let compact = serde_json::to_string(&value)?;
+        if compact.len() > 6000 {
+            let path = crate::artifacts::write_artifact(&compact, "json")?;
             return Ok(json!({
                 "artifact": path,
-                "bytes": json_str.len(),
+                "bytes": compact.len(),
                 "next_offset": 0,
             })
             .to_string());
         }
-        return Ok(json_str);
+        return Ok(compact);
     }
+
+    let json_str = serde_json::to_string_pretty(&value)?;
 
     // Count total items across lists (the meta key is an object; skipped).
     let total: usize = value
@@ -456,16 +457,18 @@ fn auto_extract_notes(val: &serde_json::Value, limit: usize) -> String {
 /// first so nothing is lost. Returns the artifact path + what was dropped.
 fn trim_for_inline(val: &mut serde_json::Value) -> Option<(String, Vec<&'static str>)> {
     const CAP: usize = 12_000;
-    let size = serde_json::to_string(val).map(|s| s.len()).unwrap_or(0);
-    if size <= CAP {
+    let full = serde_json::to_string(val).ok()?;
+    if full.len() <= CAP {
         return None;
     }
-    let full = serde_json::to_string(val).ok()?;
-    let path = crate::artifacts::write_artifact(&full, "json").ok()?;
+    // Check whether any optional fields exist before writing an artifact, and
+    // only commit the trim if it actually brings the payload under CAP (so we
+    // never write two artifacts or claim "trimmed to fit" when it didn't fit).
+    let mut candidate = val.clone();
     let mut dropped: Vec<&'static str> = Vec::new();
     for field in ["description", "image_alt", "image"] {
         let mut changed = false;
-        if let Some(items) = val.get_mut("items").and_then(|i| i.as_array_mut()) {
+        if let Some(items) = candidate.get_mut("items").and_then(|i| i.as_array_mut()) {
             for it in items.iter_mut() {
                 if let Some(obj) = it.as_object_mut() {
                     if obj.remove(field).is_some() {
@@ -476,12 +479,18 @@ fn trim_for_inline(val: &mut serde_json::Value) -> Option<(String, Vec<&'static 
         }
         if changed {
             dropped.push(field);
-            if serde_json::to_string(val).map(|s| s.len()).unwrap_or(0) <= CAP {
-                break;
+            if serde_json::to_string(&candidate)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+                <= CAP
+            {
+                let path = crate::artifacts::write_artifact(&full, "json").ok()?;
+                *val = candidate;
+                return Some((path, dropped));
             }
         }
     }
-    Some((path, dropped))
+    None
 }
 
 /// A `min-max` range filter carried in the URL (Amazon's `rh=p_36:35000-45000`,
@@ -671,11 +680,18 @@ pub async fn handle_collect(page: &mut Page, args: &Value) -> Result<String> {
     let timeout_secs = args.get("timeout").and_then(|t| t.as_u64()).unwrap_or(30);
     let max = args.get("max").and_then(|m| m.as_u64()).unwrap_or(100) as usize;
     let url = args.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    let json_mode = args.get("format").and_then(|f| f.as_str()) == Some("json");
 
-    // Navigate first if url is provided. Without this, collect
-    // extracts from whatever page happens to be current (Bug: asked
-    // for Reddit, got eBay items).
+    // Navigate first if url is provided (honoring block= when given).
     if !url.is_empty() {
+        if let Some(block) = args
+            .get("block")
+            .and_then(|b| b.as_str())
+            .filter(|b| !b.is_empty())
+        {
+            let mask = page.set_block_classes(block).await?;
+            page.remember_block_choice(url, block, mask != 0);
+        }
         page.navigate(url).await?;
     }
 
@@ -717,26 +733,54 @@ pub async fn handle_collect(page: &mut Page, args: &Value) -> Result<String> {
             break;
         }
 
+        // Scroll window OR the largest nested scrollable container (handles
+        // SPA feeds locked inside an overflow-y:auto pane).
         let _ = page
             .cdp_ref()
-            .send(
-                "Runtime.evaluate",
-                Some(serde_json::json!({
-                    "expression": "window.scrollBy(0, Math.floor(window.innerHeight*0.9))",
-                    "returnByValue": true,
-                })),
+            .eval_isolated_with_timeout(
+                "(()=>{const dy=Math.floor(window.innerHeight*0.9);const before=window.scrollY;window.scrollBy(0,dy);if(Math.abs(window.scrollY-before)>=2)return true;let best=null,bestArea=0;for(const el of document.querySelectorAll('*')){if(el.scrollHeight<=el.clientHeight+20)continue;const ov=getComputedStyle(el).overflowY;if(ov!=='auto'&&ov!=='scroll'&&ov!=='overlay')continue;const r=el.getBoundingClientRect();const a=r.width*r.height;if(a>bestArea){bestArea=a;best=el;}}if(best){best.scrollBy(0,Math.floor(best.clientHeight*0.9)||dy);return true;}return false;})()",
+                true,
+                false,
+                std::time::Duration::from_secs(3),
             )
             .await;
 
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let settle_budget = remaining.min(std::time::Duration::from_millis(1500));
+        if !settle_budget.is_zero() {
+            let _ = crate::page::wait_for_settle_with_network(
+                page.cdp_ref(),
+                settle_budget,
+                Some(page.in_flight_ref()),
+            )
+            .await;
+        }
     }
 
-    let status = format!(
-        "collected {} items — {stop}{}",
-        all_items.len(),
-        route_note(page)
-    );
-    let json = serde_json::to_string_pretty(&all_items)?;
+    let rnote = route_note(page);
+    if json_mode {
+        let payload = json!({
+            "items": all_items,
+            "count": all_items.len(),
+            "stop": stop,
+        });
+        let raw = serde_json::to_string(&payload)?;
+        if raw.len() > 12000 {
+            let path = crate::artifacts::write_artifact(&raw, "json")?;
+            return Ok(json!({
+                "artifact": path,
+                "bytes": raw.len(),
+                "next_offset": 0,
+                "count": all_items.len(),
+                "stop": stop,
+            })
+            .to_string());
+        }
+        return Ok(raw);
+    }
+
+    let status = format!("collected {} items — {stop}{rnote}", all_items.len());
+    let json = serde_json::to_string(&all_items)?;
     if json.len() <= 12000 {
         return Ok(format!("{status}:\n{json}"));
     }

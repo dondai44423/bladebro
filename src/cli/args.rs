@@ -394,7 +394,9 @@ mod tests {
         let v = parse_act_args(&a(&["scroll", "0", "-500"])).unwrap();
         assert_eq!(v["dx"], 0);
         assert_eq!(v["dy"], -500);
-        assert!(parse_act_args(&a(&["scroll", "down"])).is_err());
+        let dir = parse_act_args(&a(&["scroll", "down"])).unwrap();
+        assert_eq!(dir["direction"], "down");
+        assert!(parse_act_args(&a(&["scroll", "sideways"])).is_err());
         assert!(parse_act_args(&a(&["scroll"])).is_err());
     }
 

@@ -145,6 +145,9 @@ pub async fn fetch_search(
     let sort = param("sort");
     let time = param("t");
 
+    let mut rate_limited = false;
+    let mut retry_after: Option<String> = None;
+    let mut security_blocked = false;
     let dom_expr = dom_parse_expr(PARSE_SEARCH_JS, "parseRedditSearch(document)");
     let mut first = eval_dom(cdp, &dom_expr).await?;
     let first_empty = first
@@ -163,10 +166,19 @@ pub async fn fetch_search(
             .is_none_or(|a| a.is_empty());
         if still_empty {
             let html_path = format!("{path}/?{query}");
-            if let Ok(fetched) =
-                fetch_html_parsed(cdp, &html_path, PARSE_SEARCH_JS, "parseRedditSearch(doc)").await
+            match fetch_html_parsed(cdp, &html_path, PARSE_SEARCH_JS, "parseRedditSearch(doc)")
+                .await
             {
-                first = fetched;
+                Ok(fetched) => first = fetched,
+                Err(BladeError::Closed) => return Err(BladeError::Closed),
+                Err(e) if is_rate_limit(&e) => {
+                    rate_limited = true;
+                    retry_after = retry_after_from_err(&e);
+                }
+                Err(e) if is_security_block(&e) => {
+                    security_blocked = true;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -178,9 +190,6 @@ pub async fn fetch_search(
         ingest_search_batch(&first, &mut items, &mut seen_urls, &mut skipped_ads, limit);
     let mut seen_pages: HashSet<String> = HashSet::new();
     let mut requests = 0u32;
-    let mut rate_limited = false;
-    let mut retry_after: Option<String> = None;
-    let mut security_blocked = false;
     let mut budget_hit = false;
 
     while items.len() < limit {

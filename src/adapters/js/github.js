@@ -30,13 +30,17 @@ if (IS_GITHUB) {
       const seenBodies = new Set();
       if (bodyEl) seenBodies.add(bodyEl);
       const commentBoxes = [...document.querySelectorAll('[data-testid^="comment-viewer-outer-box-"], .js-timeline-item .timeline-comment')];
+      let capped = false;
       for (const box of commentBoxes) {
-        if (items.length >= __LIMIT__) break;
         const mb = box.querySelector('[data-testid="markdown-body"], .markdown-body');
         if (!mb || seenBodies.has(mb)) continue;
         seenBodies.add(mb);
         const text = vtxt(mb);
         if (!text) continue;
+        if (items.length >= __LIMIT__) {
+          capped = true;
+          break;
+        }
         const c = {};
         const au = box.querySelector('[data-testid="comment-subject-author"], [data-testid="avatar-link"], a.author');
         if (au && vtxt(au)) c.author = vtxt(au);
@@ -51,7 +55,7 @@ if (IS_GITHUB) {
         detail: true,
         issue,
         count: items.length,
-        complete: !hasMore && commentBoxes.length <= items.length + 1,
+        complete: !hasMore && !capped,
         items,
       };
       if (!out.complete) {
@@ -126,7 +130,7 @@ if (IS_GITHUB) {
       seenTags.add(href);
       const o = { title: vtxt(a).slice(0, 200), url: href };
       const tm = href.match(/\/releases\/tag\/([^/?#]+)/);
-      if (tm) o.tag = decodeURIComponent(tm[1]);
+      if (tm) { try { o.tag = decodeURIComponent(tm[1]); } catch (e) { o.tag = tm[1]; } }
       const dt = card.querySelector('relative-time');
       if (dt) o.date = dt.getAttribute('datetime') || vtxt(dt);
       if (card.querySelector('.Label--success') || /\bLatest\b/.test(vtxt(card).slice(0, 120))) o.latest = true;

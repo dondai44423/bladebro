@@ -36,9 +36,62 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
             match flag {
                 "ref" | "label" | "text" | "role" | "key" | "url" | "option" | "js" | "path"
                 | "condition" | "press" | "submit" | "block" | "name" | "expect" | "steps"
-                | "fields" | "selector" | "message" | "format" => {
+                | "fields" | "selector" | "message" | "format" | "button" | "direction" => {
                     let v = take_value(args, &mut i, flag)?;
                     j[flag] = json!(v);
+                }
+                "to-ref" => {
+                    j["to_ref"] = json!(take_value(args, &mut i, flag)?);
+                }
+                "to-selector" => {
+                    j["to_selector"] = json!(take_value(args, &mut i, flag)?);
+                }
+                "to-text" => {
+                    j["to_text"] = json!(take_value(args, &mut i, flag)?);
+                }
+                "to-label" => {
+                    j["to_label"] = json!(take_value(args, &mut i, flag)?);
+                }
+                "modifiers" => {
+                    let v = take_value(args, &mut i, flag)?;
+                    let list: Vec<String> = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    j["modifiers"] = json!(list);
+                }
+                "paths" => {
+                    let v = take_value(args, &mut i, flag)?;
+                    if v.trim_start().starts_with('[') {
+                        let parsed: Value = serde_json::from_str(&v).map_err(|e| {
+                            BladeError::Usage(format!(
+                                "--paths must be JSON array or comma-separated paths: {e}"
+                            ))
+                        })?;
+                        j["paths"] = parsed;
+                    } else {
+                        let list: Vec<String> = v
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        j["paths"] = json!(list);
+                    }
+                }
+                "double" => j["double"] = json!(true),
+                "append" => j["append"] = json!(true),
+                "click-count" => {
+                    let v: u64 = take_num(args, &mut i, flag)?;
+                    j["click_count"] = json!(v);
+                }
+                "to-x" => {
+                    let v: f64 = take_num(args, &mut i, flag)?;
+                    j["to_x"] = json!(v);
+                }
+                "to-y" => {
+                    let v: f64 = take_num(args, &mut i, flag)?;
+                    j["to_y"] = json!(v);
                 }
                 "template" => {
                     let raw = resolve_payload(&take_value(args, &mut i, flag)?)?;
@@ -111,7 +164,7 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
     }
 
     match action {
-        "click" | "hover" => {
+        "click" | "hover" | "check" | "uncheck" => {
             if j.get("ref").is_none()
                 && j.get("label").is_none()
                 && j.get("selector").is_none()
@@ -127,6 +180,38 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
                     }
                 } else {
                     j["label"] = json!(pos.join(" "));
+                }
+            }
+        }
+        "drag" => {
+            let mut pi = 0usize;
+            if j.get("ref").is_none()
+                && j.get("label").is_none()
+                && j.get("text").is_none()
+                && j.get("selector").is_none()
+                && j.get("x").is_none()
+            {
+                if let Some(src) = pos.get(pi) {
+                    if is_ref(src) {
+                        j["ref"] = json!(src);
+                    } else {
+                        j["label"] = json!(src);
+                    }
+                    pi += 1;
+                }
+            }
+            if j.get("to_ref").is_none()
+                && j.get("to_label").is_none()
+                && j.get("to_text").is_none()
+                && j.get("to_selector").is_none()
+                && j.get("to_x").is_none()
+            {
+                if let Some(dst) = pos.get(pi) {
+                    if is_ref(dst) {
+                        j["to_ref"] = json!(dst);
+                    } else {
+                        j["to_label"] = json!(dst);
+                    }
                 }
             }
         }
@@ -241,10 +326,23 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
         }
         "scroll" => {
             if j.get("dx").is_none() && !pos.is_empty() {
-                let v: i64 = pos[0].parse().map_err(|_| {
-                    BladeError::Usage(format!("scroll dx must be a number, got '{}'", pos[0]))
-                })?;
-                j["dx"] = json!(v);
+                if let Ok(v) = pos[0].parse::<i64>() {
+                    j["dx"] = json!(v);
+                } else if j.get("direction").is_none()
+                    && matches!(
+                        pos[0].to_ascii_lowercase().as_str(),
+                        "up" | "down" | "left" | "right" | "top" | "bottom" | "into-view"
+                    )
+                {
+                    j["direction"] = json!(pos[0].to_ascii_lowercase());
+                } else if is_ref(&pos[0]) && j.get("ref").is_none() {
+                    j["ref"] = json!(pos[0].clone());
+                } else {
+                    return Err(BladeError::Usage(format!(
+                        "scroll dx must be a number (or direction up|down|left|right|top|bottom|into-view), got '{}'",
+                        pos[0]
+                    )));
+                }
             }
             if j.get("dy").is_none() && pos.len() > 1 {
                 let v: i64 = pos[1].parse().map_err(|_| {
@@ -252,9 +350,16 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
                 })?;
                 j["dy"] = json!(v);
             }
-            if j.get("dx").is_none() && j.get("dy").is_none() {
+            if j.get("dx").is_none()
+                && j.get("dy").is_none()
+                && j.get("direction").is_none()
+                && j.get("ref").is_none()
+                && j.get("selector").is_none()
+                && j.get("label").is_none()
+                && j.get("text").is_none()
+            {
                 return Err(BladeError::Usage(
-                    "scroll needs a distance — `act scroll 0 500` or --dy <px> (negative scrolls up)"
+                    "scroll needs a distance or direction — `act scroll 0 500`, `act scroll down`, or --ref e5"
                         .into(),
                 ));
             }
@@ -277,44 +382,46 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
         }
         "upload" => {
             let mut pi = 0usize;
-            if j.get("ref").is_none() && j.get("selector").is_none() {
+            if j.get("ref").is_none() && j.get("selector").is_none() && j.get("label").is_none() {
                 if let Some(t) = pos.first() {
                     if is_ref(t) {
                         j["ref"] = json!(t);
                         pi = 1;
-                    } else if j.get("label").is_none() {
+                    } else {
                         return Err(BladeError::Usage(format!(
-                            "upload target '{t}' is not a ref — pass a file-input ref (e.g. `act upload e5 /path/file.pdf`) or `--selector \"input[type=file]\"`"
+                            "upload target '{t}' is not a ref — pass a file-input ref (e.g. `act upload e5 /path/file.pdf`), `--selector \"input[type=file]\"`, or `--label \"Resume\"`"
                         )));
                     }
                 }
             }
-            // The MCP handler takes the file path in `text` (NOT `path`) —
-            // the old CLI sent `path`, so every CLI upload arrived empty.
-            let path = j
-                .get("path")
-                .and_then(|p| p.as_str())
-                .map(String::from)
-                .or_else(|| j.get("text").and_then(|t| t.as_str()).map(String::from))
-                .or_else(|| {
-                    if pos.len() > pi {
-                        Some(pos[pi..].join(" "))
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| {
-                    BladeError::Usage(
-                        "upload needs a file path — `act upload e5 /path/file.pdf`".into(),
-                    )
-                })?;
-            if let Some(obj) = j.as_object_mut() {
-                obj.remove("path");
+            if j.get("paths").is_none() {
+                // The MCP handler takes the file path in `text` (NOT `path`) —
+                // the old CLI sent `path`, so every CLI upload arrived empty.
+                let path = j
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .map(String::from)
+                    .or_else(|| j.get("text").and_then(|t| t.as_str()).map(String::from))
+                    .or_else(|| {
+                        if pos.len() > pi {
+                            Some(pos[pi..].join(" "))
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        BladeError::Usage(
+                            "upload needs a file path — `act upload e5 /path/file.pdf` (or --paths a,b)".into(),
+                        )
+                    })?;
+                if let Some(obj) = j.as_object_mut() {
+                    obj.remove("path");
+                }
+                j["text"] = json!(path);
             }
-            j["text"] = json!(path);
-            if j.get("ref").is_none() && j.get("selector").is_none() {
+            if j.get("ref").is_none() && j.get("selector").is_none() && j.get("label").is_none() {
                 return Err(BladeError::Usage(
-                    "upload needs a target — `act upload <ref|--selector> <path>`".into(),
+                    "upload needs a target — `act upload <ref|--selector|--label> <path>`".into(),
                 ));
             }
         }
@@ -322,9 +429,11 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
             if j.get("url").is_none() && !pos.is_empty() {
                 j["url"] = json!(pos[0].clone());
             }
-            if j.get("url").is_none() {
+            // No-URL download waits on the download triggered by the preceding click
+            // (matching MCP `act download`); body=true requires a URL.
+            if j.get("url").is_none() && j.get("body").and_then(Value::as_bool) == Some(true) {
                 return Err(BladeError::Usage(
-                    "download needs a URL — `act download https://x/file.pdf [--path <dir>]`"
+                    "download --body needs a URL — `act download --body https://x/file.json`"
                         .into(),
                 ));
             }
@@ -338,7 +447,7 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
             }
             if j.get("condition").is_none() {
                 return Err(BladeError::Usage(
-                    "wait needs a condition — element, selector, title, url, text, settle, network, or js \
+                    "wait needs a condition — element, element-gone, selector, selector-gone, title, url, url-change, text, text-gone, settle, network, or js \
                      (e.g. `act wait settle`, `act wait selector \".ready\"`, `act wait js \"window.ready\"`)"
                         .into(),
                 ));
@@ -347,17 +456,21 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
             if !matches!(
                 cond.as_str(),
                 "element"
+                    | "element-gone"
                     | "selector"
+                    | "selector-gone"
                     | "title"
                     | "url"
+                    | "url-change"
                     | "text"
+                    | "text-gone"
                     | "settle"
                     | "js"
                     | "network"
                     | "network-idle"
             ) {
                 return Err(BladeError::Usage(format!(
-                    "unknown wait condition '{cond}' — element, selector, title, url, text, settle, network, js"
+                    "unknown wait condition '{cond}' — element, element-gone, selector, selector-gone, title, url, url-change, text, text-gone, settle, network, js"
                 )));
             }
             if j.get("text").is_none() && pos.len() > 1 {
@@ -374,8 +487,10 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
                         "wait js needs an expression — `act wait js \"window.ready\"` (or --js \"…\")".into(),
                     ));
                 }
-            } else if !matches!(cond.as_str(), "settle" | "network" | "network-idle")
-                && j.get("text").is_none()
+            } else if !matches!(
+                cond.as_str(),
+                "settle" | "network" | "network-idle" | "url-change"
+            ) && j.get("text").is_none()
                 && j.get("selector").is_none()
             {
                 return Err(BladeError::Usage(format!(
@@ -401,11 +516,7 @@ pub(crate) fn parse_act_args(args: &[String]) -> Result<Value> {
             if j.get("url").is_none() && !pos.is_empty() {
                 j["url"] = json!(pos[0].clone());
             }
-            if j.get("url").is_none() {
-                return Err(BladeError::Usage(
-                    "collect needs a URL — `act collect <url> [--max N]`".into(),
-                ));
-            }
+            // URL is optional: omitting it collects from the current page (matching MCP).
         }
         "extract" => {
             // W1: mirrors `see extract <type>` — the type is the first

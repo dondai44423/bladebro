@@ -21,7 +21,7 @@ function isShown(el){if(!el)return false;if(el.offsetParent!==null&&el.offsetPar
 function absURL(href){if(!href)return '';const h=String(href).trim();if(!h||h.startsWith('#')||/^javascript:/i.test(h))return '';try{return new URL(h,location.href).href;}catch(e){return '';}}
 function links(el){const r=[...el.querySelectorAll('a[href]')];if(el.matches&&el.matches('a[href]'))r.unshift(el);return r;}
 function extLink(el){return links(el).find(a=>a.hostname&&a.hostname!==HOST);}
-function norm(s){return s.toLowerCase().replace(/[^a-z0-9 ]/g,'').replace(/\s+/g,' ').trim();}
+function norm(s){return s.toLowerCase().replace(/[^\p{L}\p{N} ]/gu,'').replace(/\s+/g,' ').trim();}
 function isActionLink(a){
 const t=txt(a).toLowerCase();
 if(t.split(/\s+/).length<=3&&ACT_PAT.test(t))return true;
