@@ -9,21 +9,43 @@ if(typeof RTCPeerConnection!=='undefined'){
   // Whole lines, terminator included: blanking only the text left empty SDP
   // lines, and Chrome's parser rejects those (setLocalDescription /
   // setRemoteDescription: "Failed to parse SessionDescription").
+  // Preserve obfuscated `.local` mDNS host candidates; strip srflx, raw-IP
+  // host lines, and sanitize real IPs in raddr / c=IN IP4 lines.
   function _filterSDP(sdp){
     if(!sdp)return sdp;
-    return sdp.replace(/a=candidate:[^\r\n]*typ (?:host|srflx)[^\r\n]*(?:\r\n|\n|$)/g,'');
+    return sdp
+      .replace(/a=candidate:[^\r\n]*(?:\r\n|\n|$)/g,function(line){
+        if(_leakyCand(line))return '';
+        return line.replace(/\braddr\s+(?!0\.0\.0\.0\b|::\b)\S+/g,'raddr 0.0.0.0');
+      })
+      .replace(/(c=IN IP4 )(?!0\.0\.0\.0\b|127\.0\.0\.1\b)\d+\.\d+\.\d+\.\d+/g,'$10.0.0.0');
   }
+  var _pThen=Promise.prototype.then;
+  var _rtcChk=_ogs(_origRTC,'signalingState');
   var _oco=_origRTC.createOffer,_oca=_origRTC.createAnswer;
-  _defFn(_origRTC,'createOffer',_oco,function(th,a,og){
-    return og.apply(th,a).then(function(offer){
-      if(offer&&offer.sdp){offer.sdp=_filterSDP(offer.sdp);}
-      return offer;
-    });
-  });
-  _defFn(_origRTC,'createAnswer',_oca,function(th,a,og){
-    return og.apply(th,a).then(function(answer){
-      if(answer&&answer.sdp){answer.sdp=_filterSDP(answer.sdp);}
-      return answer;
+  function _wrapSdpPromise(th,a,og){
+    var p=Reflect.apply(og,th,a);
+    // Preserve native microtask rejection order on invalid receivers or
+    // legacy callback invocations (non-Promise return).
+    if(!p||typeof p.then!=='function')return p;
+    if(_rtcChk){try{Reflect.apply(_rtcChk,th,[]);}catch(e){return p;}}
+    return Reflect.apply(_pThen,p,[function(desc){
+      if(desc&&desc.sdp){desc.sdp=_filterSDP(desc.sdp);}
+      return desc;
+    }]);
+  }
+  _defFn(_origRTC,'createOffer',_oco,_wrapSdpPromise);
+  _defFn(_origRTC,'createAnswer',_oca,_wrapSdpPromise);
+  // Filter localDescription / currentLocalDescription / pendingLocalDescription
+  // getters too: gathered ICE candidates land here after setLocalDescription.
+  ['localDescription','currentLocalDescription','pendingLocalDescription'].forEach(function(prop){
+    var g=_ogs(_origRTC,prop);
+    if(g)_defGet(_origRTC,prop,g,function(th,a,og){
+      var d=Reflect.apply(og,th,a);
+      if(!d||!d.sdp)return d;
+      var filtered=_filterSDP(d.sdp);
+      if(filtered===d.sdp)return d;
+      try{return new RTCSessionDescription({type:d.type,sdp:filtered});}catch(e){return{type:d.type,sdp:filtered};}
     });
   });
   // addIceCandidate stays native: REMOTE candidates name the peer, not this
@@ -41,12 +63,18 @@ if(typeof RTCPeerConnection!=='undefined'){
   // native de-duplication (handler ran twice) and removeEventListener(fn)
   // removed nothing.
   var _icw=new WeakMap();
-  function _icRecv(th,a){return a[0]==='icecandidate'&&typeof a[1]==='function'&&typeof RTCPeerConnection!=='undefined'&&th instanceof RTCPeerConnection;}
+  function _isListener(l){return typeof l==='function'||(l&&typeof l==='object');}
+  function _icRecv(th,a){return a.length>=2&&String(a[0])==='icecandidate'&&_isListener(a[1])&&typeof RTCPeerConnection!=='undefined'&&th instanceof RTCPeerConnection;}
   var _ael=EventTarget.prototype.addEventListener,_rel=EventTarget.prototype.removeEventListener;
   _defFn(EventTarget.prototype,'addEventListener',_ael,function(th,a,og){
     if(_icRecv(th,a)){
       var fn=a[1],wrap=_icw.get(fn);
-      if(!wrap){wrap=function(ev){if(ev&&ev.candidate&&_leakyCand(ev.candidate.candidate))return;return fn.apply(this,arguments);};_icw.set(fn,wrap);}
+      if(!wrap){
+        wrap=typeof fn==='function'
+          ? function(ev){if(ev&&ev.candidate&&_leakyCand(ev.candidate.candidate))return;return fn.apply(this,arguments);}
+          : {handleEvent:function(ev){if(ev&&ev.candidate&&_leakyCand(ev.candidate.candidate))return;if(typeof fn.handleEvent==='function')return fn.handleEvent(ev);}};
+        _icw.set(fn,wrap);
+      }
       a=Array.prototype.slice.call(a);a[1]=wrap;
     }
     return og.apply(th,a);
@@ -57,17 +85,23 @@ if(typeof RTCPeerConnection!=='undefined'){
   });
   // onicecandidate handler property (own accessor on the prototype, the
   // native location). The WeakMap keeps `pc.onicecandidate === fn` true for
-  // whatever the page set.
+  // whatever the page set. Delegate to native FIRST so invalid receivers throw
+  // Illegal invocation without polluting _ocmap.
   try{
     var _ocd=Object.getOwnPropertyDescriptor(_origRTC,'onicecandidate');
     if(_ocd&&_ocd.get&&_ocd.set){
       var _ocmap=new WeakMap();
-      var _ocget=function(th,a,og){var f=_ocmap.get(th);return f!==undefined?f:og.call(th);};
+      var _ocget=function(th,a,og){var r=og.call(th);var f=_ocmap.get(th);return f!==undefined?f:r;};
       var _ocset=function(th,a,og){
         var fn=a[0];
-        if(typeof fn!=='function'){_ocmap.delete(th);return og.call(th,fn);}
+        if(typeof fn!=='function'){
+          var res=og.call(th,fn);
+          _ocmap.delete(th);
+          return res;
+        }
+        var res2=og.call(th,function(ev){if(ev&&ev.candidate&&_leakyCand(ev.candidate.candidate))return;return fn.call(this,ev);});
         _ocmap.set(th,fn);
-        return og.call(th,function(ev){if(ev&&ev.candidate&&_leakyCand(ev.candidate.candidate))return;return fn.call(this,ev);});
+        return res2;
       };
       Object.defineProperty(_origRTC,'onicecandidate',{configurable:true,enumerable:!!_ocd.enumerable,get:_mk(_ocd.get,_ocget),set:_mk(_ocd.set,_ocset)});
     }

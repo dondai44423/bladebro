@@ -288,7 +288,11 @@ return JSON.stringify(out);
                 }
             }
         }
-        let _ = std::fs::write(&stamp_path, s);
+        // Only advance the stored baseline when the audit passes — a failing
+        // or drifted run must never overwrite the last known-good stamp.
+        if failures.is_empty() {
+            let _ = crate::platform::secure_write_file(&stamp_path, s.as_bytes());
+        }
     }
 
     let elapsed = ui::format_elapsed(started.elapsed());
@@ -375,7 +379,13 @@ fn vector_failures(finished: std::result::Result<(), String>, content: &str) -> 
         }
     }
     for seg in content.split("FAIL ").skip(1) {
-        let detail: String = seg.chars().take(140).collect();
+        let first_line = seg.lines().next().unwrap_or("");
+        let cut = [" PASS ", " INFO ", " FAIL "]
+            .iter()
+            .filter_map(|m| first_line.find(m))
+            .min()
+            .unwrap_or(first_line.len());
+        let detail: String = first_line[..cut].chars().take(140).collect();
         let detail = detail.trim();
         if !detail.is_empty() {
             failures.push(format!("vector FAIL: {detail}"));

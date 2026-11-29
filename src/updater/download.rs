@@ -113,6 +113,14 @@ async fn fetch_expected_sha256(asset_url: &str, tag: &str) -> Result<Option<Stri
             }
         };
         let status = resp.status();
+        // Retry transient 5xx / 429 responses on the sidecar fetch before
+        // failing closed.
+        if (status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            && attempt < ATTEMPTS
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(300 * attempt as u64)).await;
+            continue;
+        }
         // Sidecars are ~100 bytes. Enforce the bound while reading, including
         // chunked bodies without Content-Length, before parse/allocation.
         if resp

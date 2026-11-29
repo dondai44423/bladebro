@@ -111,7 +111,7 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
     match op {
         // ---- cookies ----
         StateOp::GetCookies { urls, domain } => {
-            cdp.enable("Network").await?;
+            cdp.enable_network().await?;
             let res = if domain.is_some() && urls.is_empty() {
                 // `Network.getCookies {}` answers with the current page's
                 // cookies only, so a domain filter reads the browser-wide
@@ -121,7 +121,9 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
                 let params = if urls.is_empty() {
                     json!({})
                 } else {
-                    json!({ "urls": urls })
+                    let norm_urls: Vec<String> =
+                        urls.iter().map(|u| crate::page::with_scheme(u)).collect();
+                    json!({ "urls": norm_urls })
                 };
                 cdp.send("Network.getCookies", Some(params)).await?
             };
@@ -165,16 +167,17 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
             http_only,
             same_site,
         } => {
-            cdp.enable("Network").await?;
+            cdp.enable_network().await?;
             let mut params = json!({
                 "name": name,
                 "value": value,
             });
-            // CDP Network.setCookie requires either `url` or `domain`.
-            // Prefer `url` when given — Chrome derives the domain from it.
-            if let Some(u) = url {
+            let norm_url = url.as_deref().map(crate::page::with_scheme);
+            // CDP Network.setCookie requires either `url` or `domain` and allows both.
+            if let Some(ref u) = norm_url {
                 params["url"] = json!(u);
-            } else if let Some(d) = domain {
+            }
+            if let Some(d) = domain {
                 params["domain"] = json!(d);
             }
             if let Some(p) = path {
@@ -197,12 +200,14 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
                 return Err(BladeError::Other(format!("Chrome rejected cookie {name:?}; check its URL, domain and security attributes")));
             }
             let stored = cdp.cookie_store().await?;
-            let expected_domain = if let Some(u) = url {
+            let expected_domain = if let Some(d) = domain {
+                Some(d.clone())
+            } else if let Some(ref u) = norm_url {
                 url::Url::parse(u)
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_owned))
             } else {
-                domain.clone()
+                None
             };
             let verified = stored
                 .get("cookies")
@@ -234,20 +239,22 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
         }
 
         StateOp::DeleteCookies { name, domain, url } => {
-            cdp.enable("Network").await?;
+            cdp.enable_network().await?;
             let mut params = json!({ "name": name });
-            // CDP Network.deleteCookies requires either url or domain.
-            // Prefer url when given (Chrome derives domain), fall back to domain.
+            let norm_url = url.as_deref().map(crate::page::with_scheme);
             let mut host = String::new();
-            if let Some(u) = url {
+            if let Some(ref u) = norm_url {
                 params["url"] = json!(u);
                 host = url::Url::parse(u)
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_owned))
                     .unwrap_or_default();
-            } else if let Some(d) = domain {
+            }
+            if let Some(d) = domain {
                 params["domain"] = json!(d);
-                host = d.trim_start_matches('.').to_string();
+                if host.is_empty() {
+                    host = d.trim_start_matches('.').to_string();
+                }
             }
             // Chrome deletes only cookies whose domain equals `domain` (or
             // the url host) exactly, so `--domain example.com` leaves a
@@ -464,7 +471,7 @@ struct CapturedSession {
 
 /// Read the current page's cookies + localStorage into a session document.
 async fn capture_session(cdp: &CdpSession) -> Result<CapturedSession> {
-    cdp.enable("Network").await?;
+    cdp.enable_network().await?;
     let origin_res = cdp
         .send(
             "Runtime.evaluate",
@@ -566,7 +573,7 @@ async fn restore_session(cdp: &CdpSession, name: &str, session: &SavedSession) -
             session.origin
         )));
     }
-    cdp.enable("Network").await?;
+    cdp.enable_network().await?;
     for cookie in &cookies {
         let result = cdp.send("Network.setCookie", Some(cookie.clone())).await?;
         if result.get("success").and_then(Value::as_bool) == Some(false) {

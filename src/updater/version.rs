@@ -231,29 +231,58 @@ pub async fn fetch_latest() -> Result<Release> {
 
 // ── version comparison ───────────────────────────────────────────
 
-/// Parse a version string into comparable numeric components.
-fn parse_version(v: &str) -> (Vec<u64>, bool) {
+/// Parse a version string into comparable numeric components + optional
+/// pre-release tag (ignoring any `+build` metadata per SemVer 2.0.0).
+fn parse_version(v: &str) -> (Vec<u64>, Option<&str>) {
     let core = v.strip_prefix('v').unwrap_or(v);
-    let (nums_str, is_prerelease) = match core.split_once('-') {
-        Some((n, _)) => (n, true),
-        None => (core, false),
+    let core = core.split_once('+').map(|(c, _)| c).unwrap_or(core);
+    let (nums_str, pre) = match core.split_once('-') {
+        Some((n, p)) if !p.is_empty() => (n, Some(p)),
+        Some((n, _)) => (n, Some("")),
+        None => (core, None),
     };
     let nums: Vec<u64> = nums_str
         .split('.')
         .filter_map(|s| s.parse::<u64>().ok())
         .collect();
-    (nums, is_prerelease)
+    (nums, pre)
 }
 
-/// Three-way version comparison. Pre-release sorts below its release.
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// Three-way version comparison. Pre-release sorts below its release, and two
+/// pre-releases of the same core version compare per SemVer 2.0.0 identifiers.
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let (an, a_pre) = parse_version(a);
     let (bn, b_pre) = parse_version(b);
     match an.cmp(&bn) {
         std::cmp::Ordering::Equal => match (a_pre, b_pre) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => std::cmp::Ordering::Equal,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(ap), Some(bp)) => compare_prerelease(ap, bp),
+            (None, None) => std::cmp::Ordering::Equal,
         },
         ord => ord,
     }
@@ -538,6 +567,10 @@ mod tests {
         assert_eq!(compare_versions("v2.0.0", "1.9.9"), Greater);
         assert_eq!(compare_versions("2.0.0-dev", "2.0.0"), Less);
         assert_eq!(compare_versions("2.0.0", "2.0.0-dev"), Greater);
+        assert_eq!(compare_versions("4.9.0-rc.2", "4.9.0-rc.1"), Greater);
+        assert_eq!(compare_versions("4.9.0-rc.10", "4.9.0-rc.2"), Greater);
+        assert_eq!(compare_versions("4.9.0-alpha", "4.9.0-beta"), Less);
+        assert_eq!(compare_versions("4.9.0-rc.1", "4.9.0"), Less);
     }
 
     #[test]

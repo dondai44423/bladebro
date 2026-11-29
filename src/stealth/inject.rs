@@ -625,14 +625,19 @@ pub fn worker_gl_spoof(locale: Option<&str>) -> Option<String> {
 fn worker_locale_patch(locale: Option<&str>) -> String {
     if let Some(l) = locale {
         let base = l.split('-').next().unwrap_or(l);
+        let langs = if base != l {
+            format!("Object.freeze(['{l}','{base}'])")
+        } else {
+            format!("Object.freeze(['{l}'])")
+        };
         format!(
             r#"if(typeof WorkerNavigator!=='undefined'){{
-  var _wl='{l}';var _wls=['{l}','{base}'];
+  var _wl='{l}';var _wls={langs};
   _defGet(WorkerNavigator.prototype,'language',_ogs(WorkerNavigator.prototype,'language'),function(th,a,og){{og.apply(th,a);return _wl;}});
   _defGet(WorkerNavigator.prototype,'languages',_ogs(WorkerNavigator.prototype,'languages'),function(th,a,og){{og.apply(th,a);return _wls;}});
 }}"#,
             l = l,
-            base = base
+            langs = langs
         )
     } else {
         String::new()

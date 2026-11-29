@@ -23,6 +23,8 @@ pub(super) fn find_xvfb() -> Option<String> {
 }
 
 /// Find the Chrome/Chromium binary on this system.
+/// Caches automatic discovery in-process while the discovered binary remains
+/// executable (respects live `CHROME_PATH` overrides on every call).
 pub(crate) fn find_chrome() -> Result<String> {
     if let Ok(path) = std::env::var("CHROME_PATH") {
         if is_executable(std::path::Path::new(&path)) {
@@ -31,6 +33,25 @@ pub(crate) fn find_chrome() -> Result<String> {
         return Err(BladeError::Other("CHROME_PATH is not an executable file; set it to the Chrome/Chromium binary or unset it for automatic discovery".into()));
     }
 
+    static DISCOVERED: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    let cache = DISCOVERED.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some(ref p) = *g {
+            if is_executable(std::path::Path::new(p)) {
+                return Ok(p.clone());
+            }
+        }
+    }
+
+    let found = discover_chrome_uncached()?;
+    if let Ok(mut g) = cache.lock() {
+        *g = Some(found.clone());
+    }
+    Ok(found)
+}
+
+fn discover_chrome_uncached() -> Result<String> {
     let names = if cfg!(target_os = "macos") {
         &[
             "google-chrome",
@@ -136,10 +157,11 @@ fn common_paths() -> Vec<&'static str> {
             "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
             "/opt/google/chrome/chrome",
             "/run/current-system/sw/bin/chromium",
             "/run/current-system/sw/bin/google-chrome",
+            // Snap-confined Chromium last (cannot read hidden state dirs).
+            "/snap/bin/chromium",
         ]);
     }
     if cfg!(target_os = "macos") {
@@ -363,9 +385,14 @@ pub(crate) fn endpoint_owned_by_own_browser(port: u16) -> bool {
         if process_uid(pid) != Some(uid) {
             continue;
         }
+        // Check cmdline first when not debugging: avoids reading /proc/<pid>/fd
+        // for hundreds of non-browser processes on the host.
+        if !dbg && !looks_like_chromium(pid) {
+            continue;
+        }
         if pid_holds_socket(pid, ino) {
             holders += 1;
-            let chromeish = looks_like_chromium(pid);
+            let chromeish = if dbg { looks_like_chromium(pid) } else { true };
             if dbg {
                 let cmd = std::fs::read(format!("/proc/{pid}/cmdline"))
                     .map(|c| String::from_utf8_lossy(&c).replace('\0', " "))
@@ -413,13 +440,14 @@ pub(crate) fn processes_on_user_data_dir(dir: &std::path::Path) -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 fn pid_holds_socket(pid: u32, inode: u64) -> bool {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let want = format!("socket:[{inode}]");
     let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
     };
     fds.flatten().any(|e| {
-        std::fs::metadata(e.path())
-            .map(|m| m.file_type().is_socket() && m.ino() == inode)
+        std::fs::read_link(e.path())
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s == want))
             .unwrap_or(false)
     })
 }

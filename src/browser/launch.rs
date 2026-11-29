@@ -178,9 +178,23 @@ impl Browser {
         }
         let chrome_path = find_chrome()?;
         let extra = super::compat::agent_extra_flags()?;
+        // Overlap session-profile copy and Xvfb+WM startup concurrently on
+        // Linux so cold launch pays max(profile, display) instead of their sum.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (profile, xvfb) = {
+            let prof_task =
+                tokio::task::spawn_blocking(crate::session_profile::SessionProfile::create);
+            let xvfb_task = tokio::task::spawn_blocking(|| VirtualDisplay::start().ok());
+            let (prof_res, xvfb_res) = tokio::join!(prof_task, xvfb_task);
+            let profile =
+                prof_res.map_err(|e| BladeError::Other(format!("profile setup join: {e}")))??;
+            let xvfb = xvfb_res.ok().flatten();
+            (profile, xvfb)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let profile = crate::session_profile::SessionProfile::create()?;
         if timing {
-            eprintln!("[launch-timing] profile: {:?}", t0.elapsed());
+            eprintln!("[launch-timing] profile+display: {:?}", t0.elapsed());
         }
         let user_data_dir = profile.dir().to_path_buf();
         let disk_cache_dir = if !is_flatpak_browser(&chrome_path) {
@@ -191,18 +205,12 @@ impl Browser {
         font_audit();
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let xvfb = VirtualDisplay::start().ok();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         if xvfb.is_none() {
             // Stealth downgrade: headless=new carries real detection
             // surface. Never fail silently — the operator should know.
             eprintln!(
                 "[bladebro] WARNING: Xvfb unavailable — falling back to headless mode (reduced stealth). Install xvfb for headful-on-virtual-display."
             );
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if timing {
-            eprintln!("[launch-timing] display: {:?}", t0.elapsed());
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let headful = xvfb.is_some();

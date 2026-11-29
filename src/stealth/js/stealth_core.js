@@ -19,8 +19,8 @@ for(var i=0;i<p.length;i++){if(p[i].indexOf('cdc_')===0){try{delete document[p[i
 // natural diff (title/tab bar, here ~143px) is realistic.
 try{
 var _w0=window.outerWidth,_i0=window.innerWidth;
-if(_w0-_i0<=0){
-var _mow=function(th,a,og){og.apply(th,a);return window.innerWidth+16;};
+if(window===window.top&&_w0-_i0<=0){
+var _mow=function(th,a,og){var r=og.apply(th,a);var iw=th&&typeof th.innerWidth==='number'?th.innerWidth:window.innerWidth;return (r-iw<=0)?iw+16:r;};
 var _ow=Object.getOwnPropertyDescriptor(window,'outerWidth');
 if(_ow&&_ow.configurable&&_ow.get){_defGet(window,'outerWidth',_ow.get,_mow);}
 else{var _wp=(typeof Window!=='undefined'&&Window.prototype)?Window.prototype:Object.getPrototypeOf(window);_defGet(_wp,'outerWidth',_ogs(_wp,'outerWidth'),_mow);}
@@ -62,10 +62,11 @@ else{var _wp=(typeof Window!=='undefined'&&Window.prototype)?Window.prototype:Ob
 // exposed by this engine, so adding it was a deviation, not coverage
 // (removed v3.9.12; re-check with tools/diff_oracle when the engine moves).
 try{
+var _t0=(typeof performance!=='undefined'&&typeof performance.timeOrigin==='number'&&performance.timeOrigin>0)?performance.timeOrigin:Date.now();
 if(!window.chrome){window.chrome={};}
 if(!window.chrome.app){window.chrome.app={isInstalled:false,InstallState:{DISABLED:'disabled',INSTALLED:'installed',NOT_INSTALLED:'not_installed'},RunningState:{CANNOT_RUN:'cannot_run',READY_TO_RUN:'ready_to_run',RUNNING:'running'}};}
-if(!window.chrome.csi){window.chrome.csi=_fix(_mkN(function(){return{startE:Date.now(),onloadT:Date.now()+100,pageT:1000,tran:15};}),'csi',0);}
-if(!window.chrome.loadTimes){window.chrome.loadTimes=_fix(_mkN(function(){return{commitLoadTime:Date.now()/1000,connectionInfo:'h2',finishDocumentLoadTime:Date.now()/1000+0.1,finishLoadTime:Date.now()/1000+0.2,firstPaintAfterLoadTime:0,firstPaintTime:Date.now()/1000+0.05,navigationType:'Other',npnNegotiatedProtocol:'h2',requestTime:Date.now()/1000-0.5,startLoadTime:Date.now()/1000-0.5,wasAlternateProtocolAvailable:false,wasFetchedViaSpdy:true,wasNpnNegotiated:true};}),'loadTimes',0);}
+if(!window.chrome.csi){window.chrome.csi=_fix(_mkN(function(){var s=Math.round(_t0);return{startE:s,onloadT:s+120,pageT:Math.max(1,Date.now()-s),tran:15};}),'csi',0);}
+if(!window.chrome.loadTimes){window.chrome.loadTimes=_fix(_mkN(function(){var base=_t0/1000;return{commitLoadTime:base+0.08,connectionInfo:'h2',finishDocumentLoadTime:base+0.14,finishLoadTime:base+0.22,firstPaintAfterLoadTime:0,firstPaintTime:base+0.11,navigationType:'Other',npnNegotiatedProtocol:'h2',requestTime:base,startLoadTime:base,wasAlternateProtocolAvailable:false,wasFetchedViaSpdy:true,wasNpnNegotiated:true};}),'loadTimes',0);}
 }catch(e){}
 
 // Speech synthesis voices: NO PATCH (removed v3.9.12). The fixed 3-voice
@@ -86,7 +87,7 @@ if(!navigator.getBattery){
     var b=new EventTarget();
     try{Object.defineProperty(b,Symbol.toStringTag,{value:'BatteryManager',configurable:true});}catch(e){}
     var st={charging:true,chargingTime:0,dischargingTime:Infinity,level:1};
-    for(var k in st){(function(kk){try{Object.defineProperty(b,kk,{get:function(){return st[kk];},configurable:true});}catch(e){}})(k);}
+    for(var k in st){(function(kk){_defGetN(b,kk,function(){return st[kk];});})(k);}
     ['onchargingchange','onchargingtimechange','ondischargingtimechange','onlevelchange'].forEach(function(n){try{Object.defineProperty(b,n,{value:null,writable:true,configurable:true});}catch(e){}});
     return Promise.resolve(b);
   },0);
@@ -127,10 +128,12 @@ if(document.visibilityState!=='visible'){
 // presence of performance.timing is what a real Chrome of the same
 // version shows — polyfilling it was the anomaly.
 
-// Notification.permission: should be 'default' (not 'denied').
+// Notification.permission: should be 'default' (not 'denied') on real origins.
+// Opaque origins ('null', e.g. data:/sandboxed frames) legitimately stay 'denied',
+// matching permissions_patch.js.
 try{
-if(typeof Notification!=='undefined'&&Notification.permission==='denied'){
-  _defGet(Notification,'permission',_ogs(Notification,'permission'),function(th,a,og){og.apply(th,a);return 'default';});
+if(typeof Notification!=='undefined'&&location.origin!=='null'&&Notification.permission==='denied'){
+  _defGet(Notification,'permission',_ogs(Notification,'permission'),function(th,a,og){var r=og.apply(th,a);return (r==='denied'&&location.origin!=='null')?'default':r;});
 }
 }catch(e){}
 
@@ -152,11 +155,13 @@ if(navigator.pdfViewerEnabled===false){
 try{
 if(navigator.connection){
   var _cp=Object.getPrototypeOf(navigator.connection);
+  var _cck=_cp?(_ogs(_cp,'onchange')||_ogs(_cp,'type')):null;
+  var _chkC=function(th){if(_cck)_cck.call(th);else if(th!==navigator.connection)throw new TypeError('Illegal invocation');};
   if(_cp){
-    if(!('effectiveType' in _cp))_defGetN(_cp,'effectiveType',function(){return '4g';});
-    if(!('rtt' in _cp))_defGetN(_cp,'rtt',function(){return 50;});
-    if(!('downlink' in _cp))_defGetN(_cp,'downlink',function(){return 10;});
-    if(!('saveData' in _cp))_defGetN(_cp,'saveData',function(){return false;});
+    if(!('effectiveType' in _cp))_defGetN(_cp,'effectiveType',function(th){_chkC(th);return '4g';});
+    if(!('rtt' in _cp))_defGetN(_cp,'rtt',function(th){_chkC(th);return 50;});
+    if(!('downlink' in _cp))_defGetN(_cp,'downlink',function(th){_chkC(th);return 10;});
+    if(!('saveData' in _cp))_defGetN(_cp,'saveData',function(th){_chkC(th);return false;});
   }
 }
 }catch(e){}
@@ -165,8 +170,9 @@ if(navigator.connection){
 // Use getter (not data property) — real Chrome exposes it as an accessor.
 try{
 if(!navigator.scheduling&&!('scheduling' in navigator)){
+  var _nuag=_ogs(Navigator.prototype,'userAgent');
   var _sch={isInputPending:_fix(_mkN(function(){return false;}),'isInputPending',0),isInputPendingOrAvailable:_fix(_mkN(function(){return false;}),'isInputPendingOrAvailable',0)};
-  _defGetN(Navigator.prototype,'scheduling',function(){return _sch;});
+  _defGetN(Navigator.prototype,'scheduling',function(th){if(_nuag)_nuag.call(th);return _sch;});
 }
 }catch(e){}
 
@@ -327,7 +333,8 @@ function _uxp(l,a){try{var m='';for(var i=0;i<a.length&&m.length<400;i++){var v=
   try{Object.defineProperty(_host,m,{value:_fix(_mk(_o,function(th,a,og){if(m==='debug'&&th===_uck){if(a[0]===1)_uxa.length=0;return _uxa;}_uxp(m,a);return og.apply(console,a);}),m,_o.length),writable:true,configurable:true,enumerable:true});}catch(e){}
 });
 window.addEventListener('error',function(e){_uxp('exception',[String(e.message||'')+' @'+String(e.filename||'')+':'+String(e.lineno||'')]);});
-window.addEventListener('unhandledrejection',function(e){_uxp('unhandledrejection',[String(e.reason)]);});
+window.addEventListener('unhandledrejection',function(e){_uxp('unhandledrejection',[e.reason]);});
+}catch(e){}
 
 // Issue #9: macOS shows a system dialog "Chrome Helper needs to download
 // the font 'Osaka'/'STHeiti'" when on-demand CJK fonts are referenced in
@@ -350,6 +357,5 @@ _fs.textContent="@font-face{font-family:'Osaka';src:local('Helvetica'),local('Ar
 if(document.documentElement){(document.head||document.documentElement).appendChild(_fs);}
 else{document.addEventListener('DOMContentLoaded',function(){try{(document.head||document.documentElement).appendChild(_fs);}catch(e){}});}
 }
-}catch(e){}
 }catch(e){}
 

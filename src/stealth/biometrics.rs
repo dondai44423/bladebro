@@ -32,12 +32,19 @@ impl Default for Rng {
 
 impl Rng {
     pub fn new() -> Self {
-        let seed = std::time::SystemTime::now()
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let c = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0xdead_beef_cafe_babe)
-            | 1; // ensure non-zero
-        Self { state: seed }
+            .unwrap_or(0xdead_beef_cafe_babe);
+        // SplitMix64 finalizer so consecutive calls in the same nanosecond
+        // diverge completely.
+        let mut z = now.wrapping_add(c.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        Self { state: z | 1 }
     }
 
     pub fn next_u64(&mut self) -> u64 {
@@ -84,9 +91,12 @@ pub fn gaussian(rng: &mut Rng, mean: f64, std: f64) -> f64 {
 /// Log-normal: `exp(N(ln(mean), sigma))`. Produces positive values with a
 /// long right tail — matches real human reaction times (most fast, some slow).
 pub fn log_normal(rng: &mut Rng, mean_ms: f64, sigma: f64) -> Duration {
-    let ln_mean = mean_ms.ln();
+    let ln_mean = mean_ms.max(1.0).ln();
     let val = (ln_mean + sigma * standard_normal(rng)).exp();
-    Duration::from_millis(val.max(10.0) as u64)
+    // Clamp the extreme right tail (e.g. 4.5σ outlier) so a single draw never
+    // stalls a keystroke or click for multiple seconds.
+    let cap = (mean_ms * 4.5).max(50.0);
+    Duration::from_millis(val.clamp(10.0, cap) as u64)
 }
 
 // ---- Mouse trajectory ----
@@ -151,9 +161,11 @@ pub fn mouse_path(start: (f64, f64), target: (f64, f64), rng: &mut Rng) -> Vec<P
 
     let mut path = Vec::with_capacity(steps + 4);
 
-    // Bezier curve to the (offset) click point.
+    // Bezier curve to the (offset) click point with minimum-jerk velocity
+    // easing (bell-shaped acceleration/deceleration profile).
     for i in 1..=steps {
-        let t = i as f64 / steps as f64;
+        let u = i as f64 / steps as f64;
+        let t = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
         let mt = 1.0 - t;
         let x = mt * mt * mt * start.0
             + 3.0 * mt * mt * t * cp1.0
@@ -172,34 +184,33 @@ pub fn mouse_path(start: (f64, f64), target: (f64, f64), rng: &mut Rng) -> Vec<P
         });
     }
 
-    // Overshoot: go past the target, then correct back. Range from behavioral profile.
-    let overshoot_dist = rng.range(
-        crate::knowledge::BEHAVIOR.overshoot_min,
-        crate::knowledge::BEHAVIOR.overshoot_max,
-    ) as f64;
-    let overshoot_dir_x = dx / dist.max(1.0);
-    let overshoot_dir_y = dy / dist.max(1.0);
-    let over_x = click_x + overshoot_dir_x * overshoot_dist;
-    let over_y = click_y + overshoot_dir_y * overshoot_dist;
+    // Overshoot past the target, then correct back (skip for micro-moves <15px
+    // where an 18px overshoot would jump further than the whole move).
+    // Hesitation pause is merged onto the final correction point's delay so we
+    // never emit a duplicate zero-delta (movementX=0, movementY=0) mouseMoved.
+    if dist >= 15.0 {
+        let overshoot_dist = rng.range(
+            crate::knowledge::BEHAVIOR.overshoot_min,
+            crate::knowledge::BEHAVIOR.overshoot_max,
+        ) as f64;
+        let overshoot_dir_x = dx / dist.max(1.0);
+        let overshoot_dir_y = dy / dist.max(1.0);
+        let over_x = click_x + overshoot_dir_x * overshoot_dist;
+        let over_y = click_y + overshoot_dir_y * overshoot_dist;
 
-    path.push(PathPoint {
-        x: over_x,
-        y: over_y,
-        delay: log_normal(rng, 18.0, 0.35),
-    });
-    // Correct back to the actual click point.
-    path.push(PathPoint {
-        x: click_x,
-        y: click_y,
-        delay: log_normal(rng, 26.0, 0.35),
-    });
-
-    // Small pause before clicking — humans hesitate briefly.
-    path.push(PathPoint {
-        x: click_x,
-        y: click_y,
-        delay: log_normal(rng, 40.0, 0.3),
-    });
+        path.push(PathPoint {
+            x: over_x,
+            y: over_y,
+            delay: log_normal(rng, 18.0, 0.35),
+        });
+        path.push(PathPoint {
+            x: click_x,
+            y: click_y,
+            delay: log_normal(rng, 32.0, 0.3),
+        });
+    } else if let Some(last) = path.last_mut() {
+        last.delay += log_normal(rng, 22.0, 0.3);
+    }
 
     path
 }

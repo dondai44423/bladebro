@@ -345,9 +345,11 @@ pub fn validate_write_path(path: &std::path::Path) -> Result<(), String> {
             let resolved = std::fs::canonicalize(prefix)
                 .ok()
                 .map(|p| plain_spelling(&p));
-            let hit = path_str.starts_with(prefix)
-                || lexical.starts_with(prefix)
-                || resolved.as_deref().is_some_and(|r| path_str.starts_with(r));
+            let hit = path_under_prefix(&path_str, prefix)
+                || path_under_prefix(&lexical, prefix)
+                || resolved
+                    .as_deref()
+                    .is_some_and(|r| path_under_prefix(&path_str, r));
             if hit {
                 return Err(format!(
                     "blocked: writing to system directory ({prefix}) is not allowed"
@@ -497,6 +499,15 @@ pub fn validate_upload_path(path: &std::path::Path) -> Result<(), String> {
 /// it resolves to. On NixOS most of /etc is symlinks into /nix/store, so the
 /// resolved spelling alone let `/etc/hostname` through. The platform's own
 /// spelling of each directory counts too (macOS /etc is /private/etc).
+/// Segment-boundary prefix match so `/etc` blocks `/etc` and `/etc/passwd`,
+/// never `/etcetera/report.pdf`.
+#[cfg(unix)]
+fn path_under_prefix(p: &str, prefix: &str) -> bool {
+    p == prefix
+        || p.strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[cfg(unix)]
 fn upload_system_prefix(spelled: &str, resolved: &str) -> Option<&'static str> {
     const BLOCKED: &[&str] = &[
@@ -520,11 +531,11 @@ fn upload_system_prefix(spelled: &str, resolved: &str) -> Option<&'static str> {
         let real_prefix = std::fs::canonicalize(prefix)
             .ok()
             .map(|p| plain_spelling(&p));
-        resolved.starts_with(prefix)
-            || spelled.starts_with(prefix)
+        path_under_prefix(resolved, prefix)
+            || path_under_prefix(spelled, prefix)
             || real_prefix
                 .as_deref()
-                .is_some_and(|r| resolved.starts_with(r))
+                .is_some_and(|r| path_under_prefix(resolved, r))
     })
 }
 
@@ -1019,13 +1030,16 @@ pub(crate) fn finish_child_shutdown(child: &mut Child, close_requested: bool) {
         }
         // Wait for the launcher AND the browser it forked. try_wait reaps
         // the leader so its zombie cannot keep the group looking alive.
-        for _ in 0..30 {
+        // Fast-poll (20ms) first so clean exits return promptly (~20-60ms),
+        // then 100ms up to ~3s total.
+        for attempt in 0..38 {
             let child_done = child.try_wait().is_ok_and(|s| s.is_some());
             let group_done = pgid.is_none_or(|g| !process_group_alive(g));
             if child_done && group_done {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            let wait_ms = if attempt < 10 { 20 } else { 100 };
+            std::thread::sleep(Duration::from_millis(wait_ms));
         }
         if let Some(pgid) = pgid {
             unsafe {
@@ -2419,5 +2433,15 @@ mod persistence_reliability_tests {
         assert!(secure_write_file(&dir, b"cannot replace directory").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"new-complete");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_under_prefix_matches_segment_boundaries_only() {
+        assert!(path_under_prefix("/etc", "/etc"));
+        assert!(path_under_prefix("/etc/passwd", "/etc"));
+        assert!(!path_under_prefix("/etcetera/report.pdf", "/etc"));
+        assert!(!path_under_prefix("/var/logger/app.log", "/var/log"));
+        assert!(path_under_prefix("/var/log/syslog", "/var/log"));
     }
 }

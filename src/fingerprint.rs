@@ -21,14 +21,21 @@ fn path() -> std::path::PathBuf {
 pub fn load_or_create_seed() -> u32 {
     let p = path();
 
-    // Try loading existing fingerprint.
-    if let Ok(content) = std::fs::read_to_string(&p) {
-        if let Ok(v) = serde_json::from_str::<Value>(&content) {
-            if let Some(seed) = v.get("seed").and_then(|s| s.as_u64()) {
-                check_config_consistency(&v);
-                // Update stored config with current env values (for next launch's check).
-                update_config(&p, &v, seed as u32);
-                return seed as u32;
+    // Try loading existing fingerprint (refuse symlinks).
+    if let Ok(bytes) = platform::read_file_nofollow(&p) {
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => {
+                if let Some(raw_seed) = v.get("seed").and_then(|s| s.as_u64()) {
+                    let seed = (raw_seed as u32) | 1;
+                    check_config_consistency(&v);
+                    // Only write back when the stored config actually changed
+                    // (eliminates redundant disk fsyncs on every tab attach / locale swap).
+                    update_config(&p, &v, seed);
+                    return seed;
+                }
+            }
+            Err(e) => {
+                eprintln!("[stealth] WARNING: corrupt .fingerprint.json ({e}); regenerating seed");
             }
         }
     }
@@ -84,6 +91,9 @@ fn update_config(path: &std::path::Path, old: &Value, seed: u32) {
         }
     } else if let Some(l) = old.get("locale") {
         updated["locale"] = l.clone();
+    }
+    if &updated == old {
+        return;
     }
     // SECURITY: 0600 like the initial write — this file can carry the
     // BLADE_PROXY URL, which may embed proxy credentials.
@@ -164,8 +174,13 @@ mod tests {
     }
 
     #[test]
-    fn generate_seed_is_u32() {
-        let seed = generate_seed();
-        assert!(seed != 0 || true); // seed can be 0 (1 in 4 billion)
+    fn generate_seed_is_nonzero() {
+        for _ in 0..32 {
+            assert_ne!(
+                generate_seed(),
+                0,
+                "seed must never be 0 (xorshift32 invariant)"
+            );
+        }
     }
 }

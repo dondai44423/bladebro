@@ -179,7 +179,21 @@ pub async fn restore(cdp: &CdpSession) -> Result<()> {
         ));
     }
     let list: Vec<SavedCookie> = match crate::platform::read_file_nofollow(&sidecar) {
-        Ok(b) => serde_json::from_slice(&b)?,
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                // Corrupt sidecar must not brick every future launch (doctor.rs
+                // promises it will be rebuilt on the next clean snapshot).
+                eprintln!(
+                    "[bladebro] WARNING: corrupt logins sidecar ({e}); quarantining and continuing"
+                );
+                let corrupt = sidecar.with_extension("json.corrupt");
+                if std::fs::rename(&sidecar, &corrupt).is_err() {
+                    let _ = std::fs::remove_file(&sidecar);
+                }
+                return Ok(());
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
@@ -205,14 +219,26 @@ pub async fn restore(cdp: &CdpSession) -> Result<()> {
 /// cookies are missing from the store afterwards; only a failed readback
 /// is an error.
 async fn restore_cookies(cdp: &CdpSession, list: &[SavedCookie]) -> Result<usize> {
-    // Enable the Network domain (matches the `state` tool); setCookies is
-    // rejected on some Chrome builds unless the domain is live.
-    cdp.enable("Network").await?;
+    // Enable the Network domain with zero response-body RAM buffers;
+    // setCookies is rejected on some Chrome builds unless the domain is live.
+    cdp.enable_network().await?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(BladeError::other)?
+        .as_secs_f64();
+    let live: Vec<&SavedCookie> = list
+        .iter()
+        // Expired persistent cookies should remain deleted and not be sent to Chrome.
+        .filter(|saved| !saved.expires.is_some_and(|e| e >= 0.0 && e <= now))
+        .collect();
+    if live.is_empty() {
+        return Ok(0);
+    }
     // Chrome caps cookies set in one call; chunk at 150. Whether each cookie
     // landed is judged by the readback below rather than the call result:
     // builds differ in what setCookies reports, and some drop cookies whose
     // origin has no loaded page yet.
-    for chunk in list.chunks(150) {
+    for chunk in live.chunks(150) {
         // An entry that cannot be encoded is not sent; the readback counts it.
         let cookies: Vec<Value> = chunk
             .iter()
@@ -251,23 +277,30 @@ async fn restore_cookies(cdp: &CdpSession, list: &[SavedCookie]) -> Result<usize
         .get("cookies")
         .and_then(Value::as_array)
         .ok_or_else(|| BladeError::Other("missing cookie store after login restore".into()))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(BladeError::other)?
-        .as_secs_f64();
-    let missing = list
+    let restored_index: std::collections::HashSet<(&str, &str, &str, &str, bool, bool)> = restored
         .iter()
-        // Expired persistent cookies should remain deleted.
-        .filter(|saved| !saved.expires.is_some_and(|e| e >= 0.0 && e <= now))
+        .filter_map(|c| {
+            Some((
+                c["name"].as_str()?,
+                c["value"].as_str()?,
+                c["domain"].as_str()?,
+                c["path"].as_str()?,
+                c["httpOnly"].as_bool().unwrap_or(false),
+                c["secure"].as_bool().unwrap_or(false),
+            ))
+        })
+        .collect();
+    let missing = live
+        .iter()
         .filter(|saved| {
-            !restored.iter().any(|cookie| {
-                cookie["name"] == saved.name
-                    && cookie["value"] == saved.value
-                    && cookie["domain"] == saved.domain
-                    && cookie["path"] == saved.path
-                    && cookie["httpOnly"] == saved.http_only
-                    && cookie["secure"] == saved.secure
-            })
+            !restored_index.contains(&(
+                saved.name.as_str(),
+                saved.value.as_str(),
+                saved.domain.as_str(),
+                saved.path.as_str(),
+                saved.http_only,
+                saved.secure,
+            ))
         })
         .count();
     Ok(missing)

@@ -13,24 +13,42 @@ use serde_json::json;
 /// ~150-200ms sooner.
 const GL_PROBE_WARM_EXPR: &str = "(async()=>{for(let i=0;i<70;i++){try{var c=document.createElement('canvas');var g=c.getContext('webgl');if(g){var e=g.getExtension('WEBGL_debug_renderer_info');return e?String(g.getParameter(e.UNMASKED_RENDERER_WEBGL)):String(g.getParameter(g.RENDERER));}}catch(err){}await new Promise(r=>setTimeout(r,40));}return '';})()";
 
+/// Outcome of one warm GL healthcheck attempt: distinguishes a clean empty
+/// answer (the page ran the 2.8s in-page poll and got no WebGL — retrying 8
+/// more times would burn ~25s) from a transient transport/target error.
+enum WarmOutcome {
+    Live(String),
+    ConfirmedEmpty,
+    Transient,
+}
+
 /// Healthcheck the WS transport: evaluate the GL probe in the first page
-/// target with bounded retries. Returns the renderer string, or None when
-/// no context ever appears.
+/// target with bounded retries on transient connection errors only.
 pub(super) async fn probe_gl_ws(base: &str) -> Option<String> {
-    for _ in 0..3 {
-        if let Some(renderer) = probe_gl_ws_once(base).await {
-            return Some(renderer);
+    for attempt in 0..2 {
+        match probe_gl_ws_once(base).await {
+            WarmOutcome::Live(r) => return Some(r),
+            WarmOutcome::ConfirmedEmpty => return None,
+            WarmOutcome::Transient => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     None
 }
 
-async fn probe_gl_ws_once(base: &str) -> Option<String> {
-    let target = crate::cdp::first_page_target(base).await.ok()?;
-    let client = crate::cdp::CdpClient::connect(target.ws_url().ok()?)
-        .await
-        .ok()?;
+async fn probe_gl_ws_once(base: &str) -> WarmOutcome {
+    let Ok(target) = crate::cdp::first_page_target(base).await else {
+        return WarmOutcome::Transient;
+    };
+    let Ok(ws) = target.ws_url() else {
+        return WarmOutcome::Transient;
+    };
+    let Ok(client) = crate::cdp::CdpClient::connect(ws).await else {
+        return WarmOutcome::Transient;
+    };
     let session = crate::cdp::CdpSession::root(client);
     // The probe needs a normal document (the startup tab may be a WebUI where
     // canvas access is restricted) — but when it is already blank, skip the
@@ -40,7 +58,7 @@ async fn probe_gl_ws_once(base: &str) -> Option<String> {
             .send("Page.navigate", Some(json!({ "url": "about:blank" })))
             .await;
     }
-    for _ in 0..3 {
+    for _ in 0..2 {
         if let Ok(v) = session
             .send_with_timeout(
                 "Runtime.evaluate",
@@ -50,14 +68,16 @@ async fn probe_gl_ws_once(base: &str) -> Option<String> {
             .await
         {
             if let Some(s) = v.get("result").and_then(|r| r.get("value")).and_then(|v| v.as_str()) {
-                if !s.is_empty() {
-                    return Some(s.to_string());
-                }
+                return if s.is_empty() {
+                    WarmOutcome::ConfirmedEmpty
+                } else {
+                    WarmOutcome::Live(s.to_string())
+                };
             }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    None
+    WarmOutcome::Transient
 }
 
 /// One-shot GL probe (G04): ONE bounded evaluate, no in-page poll. Returns a
@@ -151,26 +171,28 @@ fn extract_reply(v: &serde_json::Value) -> OnceReply {
 /// every attempt and keeps the strongest worker evidence seen; anything
 /// else is `Unknown`.
 pub async fn probe_gl_live(session: &crate::cdp::CdpSession) -> GlLive {
-    let mut saw_no_context = false;
+    let mut no_context_count = 0u8;
     let mut worker = WorkerEvidence::Unavailable;
+    let rank = |w: &WorkerEvidence| match w {
+        WorkerEvidence::Live(_) => 2u8,
+        WorkerEvidence::Null => 1,
+        WorkerEvidence::Unavailable => 0,
+    };
     for attempt in 0..3 {
         match session
-            .send_with_timeout(
-                "Runtime.evaluate",
-                Some(json!({ "expression": GL_PROBE_ONCE_EXPR, "returnByValue": true, "awaitPromise": true })),
-                Duration::from_secs(4),
-            )
+            .eval_isolated_with_timeout(GL_PROBE_ONCE_EXPR, true, true, Duration::from_secs(4))
             .await
         {
             Ok(v) => match extract_reply(&v) {
                 OnceReply::Live(r) => return GlLive::Live(r),
                 OnceReply::NoContext(w) => {
-                    saw_no_context = true;
-                    if !matches!(w, WorkerEvidence::Unavailable) {
+                    no_context_count += 1;
+                    if rank(&w) > rank(&worker) {
                         worker = w;
                     }
                 }
-                OnceReply::Skip | OnceReply::Malformed => {}
+                OnceReply::Skip => return GlLive::Unknown,
+                OnceReply::Malformed => {}
             },
             Err(crate::error::BladeError::Closed) => break,
             Err(_) => {}
@@ -179,7 +201,7 @@ pub async fn probe_gl_live(session: &crate::cdp::CdpSession) -> GlLive {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
-    if saw_no_context {
+    if no_context_count == 3 {
         GlLive::NoContext { worker }
     } else {
         GlLive::Unknown
@@ -190,43 +212,61 @@ pub async fn probe_gl_live(session: &crate::cdp::CdpSession) -> GlLive {
 /// (`Target.getTargets` → `attachToTarget` flatten → evaluate → detach).
 #[cfg(unix)]
 pub(super) async fn probe_gl_pipe(client: &crate::cdp::CdpClient) -> Option<String> {
-    for _ in 0..3 {
-        if let Some(renderer) = probe_gl_pipe_once(client).await {
-            return Some(renderer);
+    for attempt in 0..2 {
+        match probe_gl_pipe_once(client).await {
+            WarmOutcome::Live(r) => return Some(r),
+            WarmOutcome::ConfirmedEmpty => return None,
+            WarmOutcome::Transient => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     None
 }
 
 #[cfg(unix)]
-async fn probe_gl_pipe_once(client: &crate::cdp::CdpClient) -> Option<String> {
-    let targets = client.send("Target.getTargets", None).await.ok()?;
+async fn probe_gl_pipe_once(client: &crate::cdp::CdpClient) -> WarmOutcome {
+    let Ok(targets) = client.send("Target.getTargets", None).await else {
+        return WarmOutcome::Transient;
+    };
     let empty = Vec::new();
     let infos = targets
         .get("targetInfos")
         .and_then(|t| t.as_array())
         .unwrap_or(&empty);
-    let target_id = infos
+    let Some(target_id) = infos
         .iter()
         .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
         .and_then(|t| t.get("targetId"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())?;
-    let res = client
+        .map(|s| s.to_string())
+    else {
+        return WarmOutcome::Transient;
+    };
+    let Ok(res) = client
         .send(
             "Target.attachToTarget",
             Some(json!({ "targetId": target_id, "flatten": true })),
         )
         .await
-        .ok()?;
-    let session_id = res.get("sessionId").and_then(|v| v.as_str())?.to_string();
+    else {
+        return WarmOutcome::Transient;
+    };
+    let Some(session_id) = res
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+    else {
+        return WarmOutcome::Transient;
+    };
     let session = crate::cdp::CdpSession::child(client.clone(), session_id.clone());
     let _ = session
         .send("Page.navigate", Some(json!({ "url": "about:blank" })))
         .await;
-    let mut found = None;
-    for _ in 0..3 {
+    let mut outcome = WarmOutcome::Transient;
+    for _ in 0..2 {
         if let Ok(v) = session
             .send_with_timeout(
                 "Runtime.evaluate",
@@ -236,10 +276,12 @@ async fn probe_gl_pipe_once(client: &crate::cdp::CdpClient) -> Option<String> {
             .await
         {
             if let Some(s) = v.get("result").and_then(|r| r.get("value")).and_then(|v| v.as_str()) {
-                if !s.is_empty() {
-                    found = Some(s.to_string());
-                    break;
-                }
+                outcome = if s.is_empty() {
+                    WarmOutcome::ConfirmedEmpty
+                } else {
+                    WarmOutcome::Live(s.to_string())
+                };
+                break;
             }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -250,7 +292,7 @@ async fn probe_gl_pipe_once(client: &crate::cdp::CdpClient) -> Option<String> {
             Some(json!({ "sessionId": session_id })),
         )
         .await;
-    found
+    outcome
 }
 
 #[cfg(test)]

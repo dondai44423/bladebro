@@ -571,7 +571,16 @@ fn check_login_sidecar() -> Check {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&path) {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Check {
+                    group: Group::Vault,
+                    name: "Login persistence",
+                    status: Status::Warn,
+                    detail: format!("{} is a symlink (expected regular file)", path.display()),
+                    fix: Some(format!("Remove symlink: rm {}", path.display())),
+                };
+            }
             if meta.permissions().mode() & 0o077 != 0 {
                 return Check {
                     group: Group::Vault,
@@ -628,15 +637,7 @@ fn profile_hygiene_at(dir: &std::path::Path) -> Check {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if crate::session_profile::session_owner_dead(&path) {
-                let mut size: u64 = 0;
-                if let Ok(it) = fs_items(&path) {
-                    for f in it {
-                        size += f.len();
-                        if size > 200_000_000 {
-                            break;
-                        }
-                    }
-                }
+                let size = dir_size_capped(&path, 200_000_000);
                 total_orphan_bytes += size;
                 orphans.push(format!("{name} ({:.0}MB)", size as f64 / 1_048_576.0));
             }
@@ -665,18 +666,40 @@ fn profile_hygiene_at(dir: &std::path::Path) -> Check {
     }
 }
 
-fn fs_items(dir: &std::path::Path) -> std::io::Result<Vec<std::fs::Metadata>> {
-    let mut out = Vec::new();
-    if let Ok(e) = std::fs::read_dir(dir) {
-        for f in e.flatten() {
-            if let Ok(m) = f.metadata() {
-                if m.is_file() {
-                    out.push(m);
+/// Bounded recursive directory byte-size walk (never follows symlinks, caps
+/// depth and byte budget so large/corrupt dirs cannot stall `doctor`).
+fn dir_size_capped(root: &std::path::Path, cap: u64) -> u64 {
+    const MAX_DEPTH: usize = 16;
+    let mut total = 0u64;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if total >= cap || depth > MAX_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if ft.is_file() {
+                total = total.saturating_add(
+                    std::fs::symlink_metadata(entry.path())
+                        .map(|m| m.len())
+                        .unwrap_or(0),
+                );
+                if total >= cap {
+                    return total;
                 }
             }
         }
     }
-    Ok(out)
+    total
 }
 
 fn check_stale_locks() -> Check {

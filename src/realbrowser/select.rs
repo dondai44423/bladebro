@@ -19,16 +19,34 @@ fn resolve_abs_profile(path: &Path) -> Result<ProfileInfo> {
         )));
     }
     if path.join("Preferences").is_file() {
-        let root = path.parent().unwrap_or(path).to_path_buf();
-        let key = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Default".into());
+        let dir_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let looks_like_profile_subdir = dir_name == "Default" || dir_name.starts_with("Profile ");
+        let parent_is_chrome_root = path.parent().is_some_and(|parent| {
+            parent.join("Local State").is_file()
+                || looks_like_profile_subdir
+                || parent.join("Default").join("Preferences").is_file()
+        });
+        if parent_is_chrome_root {
+            let root = path.parent().unwrap_or(path).to_path_buf();
+            let key = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Default".into());
+            return Ok(ProfileInfo {
+                name: key.clone(),
+                key,
+                path: path.to_path_buf(),
+                root,
+                last_used: 0,
+            });
+        }
+        // Flat-root profile (e.g. Opera or a standalone directory): the dir
+        // itself is the user-data-dir root — never walk up into `~/.config`.
         return Ok(ProfileInfo {
-            name: key.clone(),
-            key,
+            name: "Default".into(),
+            key: ".".into(),
             path: path.to_path_buf(),
-            root,
+            root: path.to_path_buf(),
             last_used: 0,
         });
     }

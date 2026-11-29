@@ -427,12 +427,16 @@ fn dir_stats(dir: &Path) -> (u64, u64) {
     while let Some(d) = stack.pop() {
         if let Ok(entries) = std::fs::read_dir(&d) {
             for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    stack.push(e.path());
+                } else if ft.is_file() {
                     files += 1;
-                    bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    bytes += std::fs::symlink_metadata(e.path())
+                        .map(|m| m.len())
+                        .unwrap_or(0);
                 }
             }
         }

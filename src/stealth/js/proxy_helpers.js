@@ -25,7 +25,6 @@
 // remain engine-level residual, reachable only after a page already flagged
 // Function.toString — see status.md 4.6.0.)
 var _PP=typeof Proxy!=='undefined'?Proxy:null;
-var _nop={m(){}}.m.bind(null);
 function _cyc(pp,p){
   if(p===null)return null;
   var t=typeof p;if(t!=='object'&&t!=='function')return null;
@@ -36,7 +35,7 @@ function _cyc(pp,p){
   return null;
 }
 function _mk(orig,fn){var h={apply:function(t,th,a){return fn(th,a,t);}};var pp=new _PP(orig,h);h.setPrototypeOf=function(t,p){var e=_cyc(pp,p);if(e)throw e;return Reflect.setPrototypeOf(t,p);};return pp;}
-function _mkN(fn){var h={apply:function(t,th,a){return fn(th,a,t);}};var pp=new _PP(_nop,h);h.setPrototypeOf=function(t,p){var e=_cyc(pp,p);if(e)throw e;return Reflect.setPrototypeOf(t,p);};return pp;}
+function _mkN(fn){var tgt={m(){}}.m.bind(null);var h={apply:function(t,th,a){return fn(th,a,t);}};var pp=new _PP(tgt,h);h.setPrototypeOf=function(t,p){var e=_cyc(pp,p);if(e)throw e;return Reflect.setPrototypeOf(t,p);};return pp;}
 function _fix(p,name,len){try{Object.defineProperty(p,'name',{value:name,configurable:true});Object.defineProperty(p,'length',{value:len,configurable:true});}catch(e){}return p;}
 function _ogs(obj,name){try{return Object.getOwnPropertyDescriptor(obj,name).get;}catch(e){return undefined;}}
 // WebIDL attributes/methods are enumerable:true on prototypes; interface

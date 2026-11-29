@@ -139,7 +139,9 @@ impl CdpSession {
                 }
                 Err(e) if attempt < 2 && Self::is_stale_context_err(&e) => {
                     self.reset_isolated();
-                    tokio::time::sleep(Duration::from_millis(150 + attempt * 200)).await;
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
                     continue;
                 }
                 Err(_) => {
@@ -232,9 +234,17 @@ impl CdpSession {
         &self.client
     }
 
-    /// Has the transport been closed?
+    /// Has the transport been closed or this child session detached?
     pub fn is_closed(&self) -> bool {
-        self.client.is_closed()
+        if self.client.is_closed() {
+            return true;
+        }
+        if let Some(ref sid) = self.session_id {
+            if self.client.is_session_detached(sid) {
+                return true;
+            }
+        }
+        false
     }
 
     /// This session's id, if it is a child session.
@@ -294,17 +304,32 @@ impl CdpSession {
         self.send(&format!("{domain}.enable"), None).await
     }
 
+    /// Enable the `Network` domain with zero response-body/post-data RAM buffers.
+    pub async fn enable_network(&self) -> Result<Value> {
+        self.send(
+            "Network.enable",
+            Some(json!({
+                "maxTotalBufferSize": 0,
+                "maxResourceBufferSize": 0,
+                "maxPostDataSize": 0,
+            })),
+        )
+        .await
+    }
+
     /// Disable a CDP domain on this session.
     pub async fn disable(&self, domain: &str) -> Result<Value> {
         self.send(&format!("{domain}.disable"), None).await
     }
 
     /// Subscribe to this session's event stream. On a child session, events
-    /// belonging to other sessions are filtered out transparently.
+    /// belonging to other sessions are filtered out transparently; on a root
+    /// session, child OOPIF/worker session events are filtered out too.
     pub fn subscribe(&self) -> SessionSubscription {
         SessionSubscription {
             rx: self.client.subscribe(),
             session_id: self.session_id.clone(),
+            client: Some(self.client.clone()),
             closed: false,
         }
     }
@@ -341,21 +366,42 @@ impl CdpSession {
 pub struct SessionSubscription {
     rx: broadcast::Receiver<CdpEvent>,
     session_id: Option<String>,
+    client: Option<CdpClient>,
     closed: bool,
 }
 
 impl SessionSubscription {
     /// Receive the next event belonging to this session. Root sessions
-    /// (no id) accept every event; child sessions end with `Closed` once
-    /// Chrome detaches their target (`Target.detachedFromTarget`).
+    /// (no id) accept only root-session events (`session_id == None`), so
+    /// auto-attached OOPIF and Worker child events never leak into the main
+    /// page; child sessions end with `Closed` once Chrome detaches their
+    /// target (`Target.detachedFromTarget`), even across `RecvError::Lagged`.
     pub async fn recv(&mut self) -> std::result::Result<CdpEvent, broadcast::error::RecvError> {
         if self.closed {
             return Err(broadcast::error::RecvError::Closed);
         }
+        if let (Some(mine), Some(client)) = (&self.session_id, &self.client) {
+            if client.is_session_detached(mine) {
+                self.closed = true;
+                return Err(broadcast::error::RecvError::Closed);
+            }
+        }
         loop {
-            let ev = self.rx.recv().await?;
+            let ev = match self.rx.recv().await {
+                Ok(ev) => ev,
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    if let (Some(mine), Some(client)) = (&self.session_id, &self.client) {
+                        if client.is_session_detached(mine) {
+                            self.closed = true;
+                            return Err(broadcast::error::RecvError::Closed);
+                        }
+                    }
+                    return Err(broadcast::error::RecvError::Lagged(n));
+                }
+                Err(e) => return Err(e),
+            };
             match (&self.session_id, &ev.session_id) {
-                (None, _) => return Ok(ev),
+                (None, None) => return Ok(ev),
                 (Some(mine), Some(theirs)) if mine == theirs => return Ok(ev),
                 (Some(mine), None)
                     if ev.method == "Target.detachedFromTarget"
@@ -390,17 +436,18 @@ mod tests {
         let mut sub = SessionSubscription {
             rx,
             session_id: Some("sess-a".into()),
+            client: None,
             closed: false,
         };
         tx.send(CdpEvent {
             method: "Target.detachedFromTarget".into(),
-            params: json!({"sessionId": "sess-a", "targetId": "t-a"}),
+            params: Arc::new(json!({"sessionId": "sess-a", "targetId": "t-a"})),
             session_id: None,
         })
         .unwrap();
         tx.send(CdpEvent {
             method: "Page.loadEventFired".into(),
-            params: json!({}),
+            params: Arc::new(json!({})),
             session_id: Some("sess-a".into()),
         })
         .unwrap();
@@ -416,35 +463,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn child_subscription_ignores_unrelated_detach_and_root_receives_all() {
+    async fn child_subscription_ignores_unrelated_detach_and_root_filters_child_events() {
         let (tx, rx_child) = broadcast::channel(16);
         let rx_root = tx.subscribe();
         let mut child = SessionSubscription {
             rx: rx_child,
             session_id: Some("sess-a".into()),
+            client: None,
             closed: false,
         };
         let mut root = SessionSubscription {
             rx: rx_root,
             session_id: None,
+            client: None,
             closed: false,
         };
 
         tx.send(CdpEvent {
             method: "Target.detachedFromTarget".into(),
-            params: json!({"sessionId": "sess-other", "targetId": "t-other"}),
+            params: Arc::new(json!({"sessionId": "sess-other", "targetId": "t-other"})),
             session_id: None,
         })
         .unwrap();
         tx.send(CdpEvent {
             method: "Page.loadEventFired".into(),
-            params: json!({"ts": 1}),
+            params: Arc::new(json!({"ts": 1})),
             session_id: Some("sess-a".into()),
+        })
+        .unwrap();
+        tx.send(CdpEvent {
+            method: "Page.domContentEventFired".into(),
+            params: Arc::new(json!({"ts": 2})),
+            session_id: None,
         })
         .unwrap();
 
         let root_ev = root.recv().await.unwrap();
         assert_eq!(root_ev.method, "Target.detachedFromTarget");
+        let root_ev2 = root.recv().await.unwrap();
+        assert_eq!(
+            root_ev2.method, "Page.domContentEventFired",
+            "WS root session must not leak child OOPIF/worker events"
+        );
 
         let child_ev = child.recv().await.unwrap();
         assert_eq!(child_ev.method, "Page.loadEventFired");

@@ -374,6 +374,8 @@ impl SessionProfile {
         // Plain create_dir_all gave umask perms (755 on default setups).
         create_private_profile_dir(dir)?;
         note_created_here(dir);
+        std::fs::write(dir.join(".blade-owner"), std::process::id().to_string())
+            .map_err(|e| BladeError::Other(format!("cannot mark profile ownership: {e}")))?;
 
         if seasoned {
             // Copy the seasoned template in (returning-visitor
@@ -383,8 +385,6 @@ impl SessionProfile {
                 copy_profile(&template, dir);
             }
         }
-        std::fs::write(dir.join(".blade-owner"), std::process::id().to_string())
-            .map_err(|e| BladeError::Other(format!("cannot mark profile ownership: {e}")))?;
         Ok(())
     }
 
@@ -406,12 +406,12 @@ impl SessionProfile {
         }
         create_private_profile_dir(&dir)?;
         note_created_here(&dir);
+        std::fs::write(dir.join(".blade-owner"), std::process::id().to_string())
+            .map_err(|e| BladeError::Other(format!("cannot mark profile ownership: {e}")))?;
         let template = root.join("template");
         if template.is_dir() {
             copy_profile(&template, &dir);
         }
-        std::fs::write(dir.join(".blade-owner"), std::process::id().to_string())
-            .map_err(|e| BladeError::Other(format!("cannot mark profile ownership: {e}")))?;
         Ok(Self {
             dir,
             owned: true,
@@ -700,28 +700,37 @@ impl SessionProfile {
         dir: &Path,
     ) {
         if !other_live_sessions_at(&root.join("profiles")) {
-            let Some(_lock) = Self::acquire_lock_at(root) else {
-                return;
-            };
-            let template = root.join(template_name);
-            // Checked under the lock the importer holds: a session cloned
-            // from an earlier import (`rb refresh`, a re-import for another
-            // profile root) would otherwise swap its stale copy back over
-            // the fresh template on exit — or via the reaper if it died.
-            // Templates without the marker (agent lane) match sessions
-            // without one, so their sync-back is unchanged.
-            if import_generation(dir) != import_generation(&template) {
-                eprintln!(
-                    "[bladebro] the clone was re-imported while session {} ran — its copy \
-                     is discarded instead of overwriting the new import",
-                    dir.display()
-                );
-            } else {
-                let tmp = root.join(tmp_name);
-                let _ = std::fs::remove_dir_all(&tmp);
-                copy_profile(dir, &tmp);
-                if tmp.is_dir() {
-                    Self::swap_into_template(&tmp, &template, &root.join(old_name));
+            let mut lock = None;
+            for attempt in 0..5 {
+                if let Some(l) = Self::acquire_lock_at(root) {
+                    lock = Some(l);
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            if let Some(_lock) = lock {
+                let template = root.join(template_name);
+                // Checked under the lock the importer holds: a session cloned
+                // from an earlier import (`rb refresh`, a re-import for another
+                // profile root) would otherwise swap its stale copy back over
+                // the fresh template on exit — or via the reaper if it died.
+                // Templates without the marker (agent lane) match sessions
+                // without one, so their sync-back is unchanged.
+                if import_generation(dir) != import_generation(&template) {
+                    eprintln!(
+                        "[bladebro] the clone was re-imported while session {} ran — its copy \
+                         is discarded instead of overwriting the new import",
+                        dir.display()
+                    );
+                } else {
+                    let tmp = root.join(tmp_name);
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    copy_profile(dir, &tmp);
+                    if tmp.is_dir() {
+                        Self::swap_into_template(&tmp, &template, &root.join(old_name));
+                    }
                 }
             }
         }
@@ -895,26 +904,7 @@ pub fn real_root_of_session(dir: &Path) -> Option<PathBuf> {
 /// Are there OTHER session dirs under `profiles` whose owner bladebro is
 /// alive?
 fn other_live_sessions_at(profiles: &Path) -> bool {
-    let my_pid = std::process::id();
-    let entries = match std::fs::read_dir(profiles) {
-        Ok(e) => e,
-        Err(_) => return false,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("sess-") {
-            continue;
-        }
-        let owner = std::fs::read_to_string(entry.path().join(".blade-owner"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        if let Some(pid) = owner {
-            if pid != my_pid && platform::process_alive(pid) {
-                return true;
-            }
-        }
-    }
-    false
+    !live_session_owners(profiles).is_empty()
 }
 
 #[cfg(test)]

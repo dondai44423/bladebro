@@ -15,7 +15,7 @@
 //! and drains every still-pending caller with [`BladeError::Closed`]. No caller
 //! ever hangs forever.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,6 +64,11 @@ type CdpOutcome = std::result::Result<Value, BladeError>;
 /// Map of pending command ids → their response oneshot sender.
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<CdpOutcome>>>>;
 
+/// Bounded ring of recently detached child session IDs so child sessions detect
+/// detach even if their broadcast receiver lagged past `Target.detachedFromTarget`.
+type DetachedSet = Arc<Mutex<VecDeque<String>>>;
+const MAX_DETACHED_TRACKED: usize = 512;
+
 /// A handle to one live CDP WebSocket connection.
 ///
 /// Cheap to clone: the underlying socket is owned by the two background tasks,
@@ -79,10 +84,11 @@ pub struct CdpClient {
     /// ran out their full deadlines and subscriber loops never ended.
     events_tx: broadcast::WeakSender<CdpEvent>,
     next_id: Arc<AtomicU64>,
-    /// Set when the reader task ends (browser died / socket closed).
-    /// drain_pending runs ONCE at reader exit — sends registered afterward
-    /// would wait forever without this flag.
+    /// Set when the reader or writer task terminates due to transport failure.
+    /// drain_pending runs at exit — sends registered afterward would wait
+    /// forever without this flag.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    detached: DetachedSet,
 }
 
 impl CdpClient {
@@ -117,16 +123,25 @@ impl CdpClient {
         let (writer_tx, writer_rx) = mpsc::channel::<Message>(256);
         let next_id = Arc::new(AtomicU64::new(0));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let detached: DetachedSet = Arc::new(Mutex::new(VecDeque::new()));
 
         // Writer: drain the outgoing mpsc into the WebSocket sink.
         {
             let mut sink = sink;
             let mut rx = writer_rx;
+            let pending_writer = pending.clone();
+            let closed_writer = closed.clone();
             tokio::spawn(async move {
+                let mut write_err = false;
                 while let Some(msg) = rx.recv().await {
                     if sink.send(msg).await.is_err() {
+                        write_err = true;
                         break;
                     }
+                }
+                if write_err {
+                    closed_writer.store(true, Ordering::Release);
+                    drain_pending(&pending_writer);
                 }
                 // Best-effort clean close.
                 let _ = sink.send(Message::Close(None)).await;
@@ -138,15 +153,18 @@ impl CdpClient {
         {
             let pending = pending.clone();
             let closed_reader = closed.clone();
+            let detached_reader = detached.clone();
             tokio::spawn(async move {
                 let mut stream = stream;
                 while let Some(frame) = stream.next().await {
                     let keep_going = match frame {
-                        Ok(Message::Text(t)) => route_cdp_text(t.as_str(), &pending, &events_tx),
+                        Ok(Message::Text(t)) => {
+                            route_cdp_text(t.as_str(), &pending, &events_tx, &detached_reader)
+                        }
                         Ok(Message::Binary(b)) => {
                             // CDP is text; tolerate binary as UTF-8.
                             let text = String::from_utf8_lossy(&b);
-                            route_cdp_text(&text, &pending, &events_tx)
+                            route_cdp_text(&text, &pending, &events_tx, &detached_reader)
                         }
                         Ok(Message::Ping(_)) => {
                             // tungstenite auto-pongs at the protocol layer.
@@ -176,6 +194,7 @@ impl CdpClient {
             events_tx: events_weak,
             next_id,
             closed,
+            detached,
         })
     }
 
@@ -200,12 +219,16 @@ impl CdpClient {
         let (writer_tx, writer_rx) = mpsc::channel::<Message>(256);
         let next_id = Arc::new(AtomicU64::new(0));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let detached: DetachedSet = Arc::new(Mutex::new(VecDeque::new()));
 
         // Writer: drain the outgoing mpsc into the pipe, NUL-terminated.
         {
             let mut writer = writer;
             let mut rx = writer_rx;
+            let pending_writer = pending.clone();
+            let closed_writer = closed.clone();
             tokio::spawn(async move {
+                let mut write_err = false;
                 while let Some(msg) = rx.recv().await {
                     let text = match msg {
                         Message::Text(t) => t,
@@ -215,9 +238,14 @@ impl CdpClient {
                     if writer.write_all(text.as_bytes()).await.is_err()
                         || writer.write_all(b"\0").await.is_err()
                     {
+                        write_err = true;
                         break;
                     }
                     let _ = writer.flush().await;
+                }
+                if write_err {
+                    closed_writer.store(true, Ordering::Release);
+                    drain_pending(&pending_writer);
                 }
             });
         }
@@ -226,11 +254,16 @@ impl CdpClient {
         {
             let pending = pending.clone();
             let closed_reader = closed.clone();
+            let detached_reader = detached.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(reader);
                 let mut buf: Vec<u8> = Vec::with_capacity(8192);
                 loop {
-                    buf.clear();
+                    if buf.capacity() > 256 * 1024 {
+                        buf = Vec::with_capacity(8192);
+                    } else {
+                        buf.clear();
+                    }
                     match crate::framing::read_until_limited(
                         &mut reader,
                         0,
@@ -248,7 +281,7 @@ impl CdpClient {
                                 continue;
                             }
                             let text = String::from_utf8_lossy(&buf);
-                            if !route_cdp_text(&text, &pending, &events_tx) {
+                            if !route_cdp_text(&text, &pending, &events_tx, &detached_reader) {
                                 break;
                             }
                         }
@@ -268,6 +301,7 @@ impl CdpClient {
             events_tx: events_weak,
             next_id,
             closed,
+            detached,
         })
     }
 
@@ -364,6 +398,14 @@ impl CdpClient {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// True if Chrome already emitted `Target.detachedFromTarget` for `sid`.
+    pub(crate) fn is_session_detached(&self, sid: &str) -> bool {
+        self.detached
+            .lock()
+            .map(|d| d.iter().any(|s| s == sid))
+            .unwrap_or(false)
+    }
+
     /// Wait for the next event whose method equals `method`, up to `deadline`.
     ///
     /// Other events are skipped. A lagged bus is recovered transparently; a
@@ -402,6 +444,22 @@ impl CdpClient {
     /// Enable a CDP domain (e.g. `"Page"`, `"Runtime"`, `"DOM"`, `"Network"`).
     pub async fn enable(&self, domain: &str) -> Result<Value> {
         self.send(&format!("{domain}.enable"), None).await
+    }
+
+    /// Enable the `Network` domain with zero response-body/post-data RAM buffers.
+    /// Bladebro never calls `Network.getResponseBody` and never reads `postData`,
+    /// so capping Blink's InspectorNetworkAgent buffer at 0 saves 50–150+ MiB/tab
+    /// with zero page-visible effect.
+    pub async fn enable_network(&self) -> Result<Value> {
+        self.send(
+            "Network.enable",
+            Some(serde_json::json!({
+                "maxTotalBufferSize": 0,
+                "maxResourceBufferSize": 0,
+                "maxPostDataSize": 0,
+            })),
+        )
+        .await
     }
 
     /// Disable a CDP domain.
@@ -486,6 +544,7 @@ fn route_cdp_text(
     text: &str,
     pending: &PendingMap,
     events_tx: &broadcast::Sender<CdpEvent>,
+    detached: &DetachedSet,
 ) -> bool {
     match serde_json::from_str::<CdpMessage>(text) {
         Ok(msg) => match msg.classify() {
@@ -509,6 +568,19 @@ fn route_cdp_text(
                 }
             }
             Some(CdpIncoming::Event(mut ev)) => {
+                if ev.method == "Target.detachedFromTarget" && ev.session_id.is_none() {
+                    if let Some(sid) = ev.params.get("sessionId").and_then(Value::as_str) {
+                        if let Ok(mut d) = detached.lock() {
+                            if d.len() >= MAX_DETACHED_TRACKED {
+                                d.pop_front();
+                            }
+                            d.push_back(sid.to_string());
+                        }
+                    }
+                }
+                if events_tx.receiver_count() == 0 {
+                    return true;
+                }
                 // Drop on full — never block the reader (Bug 20: a new tab
                 // can flood the channel with events nobody consumes, hanging
                 // all CDP commands including Target.getTargets).
@@ -518,7 +590,7 @@ fn route_cdp_text(
                 // small identity fields and drop the bulk payloads nobody
                 // consumes.
                 if text.len() > MAX_EVENT_BYTES {
-                    shrink_oversized_event(&mut ev.params);
+                    shrink_oversized_event(Arc::make_mut(&mut ev.params));
                 }
                 let _ = events_tx.send(ev);
             }
@@ -577,12 +649,13 @@ mod reliability_tests {
     async fn oversized_events_are_shrunk_on_the_bus() {
         let (events_tx, mut rx) = broadcast::channel(8);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let detached: DetachedSet = Arc::new(Mutex::new(VecDeque::new()));
         // A page-authored WS frame with a 100 KB payload.
         let big = "A".repeat(100 * 1024);
         let text = format!(
             "{{\"method\":\"Network.webSocketFrameReceived\",\"params\":{{\"requestId\":\"r1\",\"response\":{{\"payloadData\":\"{big}\"}}}}}}"
         );
-        assert!(route_cdp_text(&text, &pending, &events_tx));
+        assert!(route_cdp_text(&text, &pending, &events_tx, &detached));
         let ev = rx.recv().await.unwrap();
         assert_eq!(ev.method, "Network.webSocketFrameReceived");
         assert!(
@@ -592,7 +665,7 @@ mod reliability_tests {
         assert_eq!(ev.params["requestId"], "r1");
         // A small event passes through untouched.
         let small = "{\"method\":\"Page.javascriptDialogOpening\",\"params\":{\"type\":\"alert\",\"message\":\"hi\"}}";
-        assert!(route_cdp_text(small, &pending, &events_tx));
+        assert!(route_cdp_text(small, &pending, &events_tx, &detached));
         let ev = rx.recv().await.unwrap();
         assert_eq!(
             ev.params.get("message").and_then(|m| m.as_str()),
@@ -603,7 +676,7 @@ mod reliability_tests {
         let text = format!(
             "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":\"r2\",\"type\":\"XHR\",\"request\":{{\"method\":\"POST\",\"url\":\"{big_url}\"}}}}}}"
         );
-        assert!(route_cdp_text(&text, &pending, &events_tx));
+        assert!(route_cdp_text(&text, &pending, &events_tx, &detached));
         let ev = rx.recv().await.unwrap();
         assert_eq!(
             ev.params.get("requestId").and_then(|v| v.as_str()),
@@ -630,6 +703,7 @@ mod reliability_tests {
             events_tx: events_tx.downgrade(),
             next_id: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            detached: Arc::new(Mutex::new(VecDeque::new())),
         };
         let outcome = timeout(
             Duration::from_millis(200),
@@ -667,9 +741,10 @@ mod reliability_tests {
     async fn routed(event: serde_json::Value) -> CdpEvent {
         let (events_tx, mut rx) = broadcast::channel(8);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let detached: DetachedSet = Arc::new(Mutex::new(VecDeque::new()));
         let text = event.to_string();
         assert!(text.len() > MAX_EVENT_BYTES, "fixture must be oversized");
-        assert!(route_cdp_text(&text, &pending, &events_tx));
+        assert!(route_cdp_text(&text, &pending, &events_tx, &detached));
         rx.recv().await.unwrap()
     }
 

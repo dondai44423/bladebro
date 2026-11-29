@@ -103,6 +103,9 @@ pub fn parse_blade_proxy(raw: &str) -> Result<ProxySpec, String> {
                 if h.is_empty() {
                     return Err("empty IPv6 host".to_string());
                 }
+                if h.parse::<std::net::Ipv6Addr>().is_err() {
+                    return Err("invalid IPv6 host literal".to_string());
+                }
                 match after {
                     "" => (format!("[{h}]"), None),
                     a if a.starts_with(':') => (format!("[{h}]"), Some(a[1..].to_string())),

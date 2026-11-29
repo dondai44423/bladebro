@@ -209,7 +209,7 @@ pub(crate) fn window_manager() -> Option<String> {
 /// Degrades silently when the tools are missing.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn spawn_session_chrome(display_num: u16, xauth: &std::path::Path) -> Option<Child> {
-    let wm = window_manager().and_then(|path| {
+    let mut wm = window_manager().and_then(|path| {
         let mut cmd = Command::new(path);
         cmd.args(["--compositor=off", "--replace"])
             .env("DISPLAY", format!(":{display_num}"))
@@ -226,19 +226,23 @@ fn spawn_session_chrome(display_num: u16, xauth: &std::path::Path) -> Option<Chi
     // xfwm4 may still re-publish the full-screen area later (measured: it does
     // — see the fn docs), so this is a best-effort declaration, never a
     // contract the JS layer hides.
-    if wm.is_some() {
+    if let Some(ref mut child) = wm {
         // Wait for the WM to own the root (`_NET_SUPPORTING_WM_CHECK`, polled
-        // tightly up to 3s), then declare `_NET_WORKAREA` once. Previously the
-        // loop re-ran `set_work_area` on every tick whenever the WM reset the
-        // atom on a panel-less display, burning 3s and ~180 `xprop` forks on
-        // every cold start.
+        // tightly up to 3s), breaking immediately if the WM exited early.
+        let mut wm_alive = true;
         for _ in 0..60 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                wm_alive = false;
+                break;
+            }
             if wm_ready(display_num, xauth) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = set_work_area(display_num, xauth);
+        if wm_alive {
+            let _ = set_work_area(display_num, xauth);
+        }
     }
     wm
 }
@@ -478,6 +482,24 @@ fn claim_display_num() -> Option<u16> {
             continue;
         }
         let claim = format!("/tmp/.blade-x{n}-claim");
+        // Reclaim stale/corrupt claim files whose owner died or whose content
+        // is unreadable and >60s old, so displays 99..200 never leak permanently.
+        if let Ok(meta) = std::fs::symlink_metadata(&claim) {
+            let stale = match std::fs::read_to_string(&claim)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                Some(pid) => !crate::platform::process_alive(pid),
+                None => meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(60)),
+            };
+            if stale {
+                let _ = std::fs::remove_file(&claim);
+            }
+        }
         if std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -508,9 +530,11 @@ impl Drop for VirtualDisplay {
             let _ = w.kill();
             let _ = w.wait();
         }
-        // Clean up the lock file + our claim + our Xauthority cookie.
+        // Clean up the lock file + X11 socket + our claim + our Xauthority cookie.
         let lock = format!("/tmp/.X{}-lock", self.display_num);
+        let sock = format!("/tmp/.X11-unix/X{}", self.display_num);
         let _ = std::fs::remove_file(lock);
+        let _ = std::fs::remove_file(sock);
         let _ = std::fs::remove_file(&self.auth_file);
         release_display_claim(self.display_num);
     }

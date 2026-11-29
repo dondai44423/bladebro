@@ -8,6 +8,8 @@
 //! This is deliberate — a thin layer that doesn't need to codegen every CDP
 //! domain. Typed convenience wrappers live on [`crate::cdp::CdpClient`].
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -50,7 +52,7 @@ pub struct CdpErrorPayload {
 pub struct CdpEvent {
     /// e.g. `Page.frameNavigated`, `Runtime.executionContextCreated`.
     pub method: String,
-    pub params: Value,
+    pub params: Arc<Value>,
     /// Present when the event belongs to a sub-session.
     pub session_id: Option<String>,
 }
@@ -101,7 +103,7 @@ impl CdpMessage {
             self.method.map(|method| {
                 CdpIncoming::Event(CdpEvent {
                     method,
-                    params: self.params.unwrap_or(Value::Null),
+                    params: Arc::new(self.params.unwrap_or(Value::Null)),
                     session_id: self.session_id,
                 })
             })

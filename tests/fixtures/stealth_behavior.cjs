@@ -249,8 +249,8 @@ async function rtcSdp() {
     const lines = desc.sdp.split('\r\n');
     assert.equal(lines.pop(), '', 'SDP still ends with CRLF');
     assert.ok(lines.every(l => l.length > 0), 'no blank SDP lines (Chrome rejects them): ' + JSON.stringify(desc.sdp));
-    assert.ok(!/typ (host|srflx)/.test(desc.sdp), 'host/srflx candidates removed');
-    assert.ok(desc.sdp.includes('typ relay') && desc.sdp.includes('a=ice-ufrag:abcd'), 'other lines kept');
+    assert.ok(!desc.sdp.includes('192.168.1.5') && !desc.sdp.includes('203.0.113.5') && !/typ srflx/.test(desc.sdp), 'raw-IP host and srflx candidates removed');
+    assert.ok(desc.sdp.includes('abc.local') && desc.sdp.includes('typ relay') && desc.sdp.includes('a=ice-ufrag:abcd'), 'mDNS .local, relay, and other lines kept');
   }
   assert.equal(RTCPeerConnection.prototype.addIceCandidate, aic, 'addIceCandidate stays native');
   await assert.rejects(pc.addIceCandidate({ candidate: 'candidate:1 1 udp 1 192.168.1.5 5 typ host', sdpMid: '0' }), e => e === sentinel);

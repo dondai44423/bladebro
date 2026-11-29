@@ -16,6 +16,10 @@ const SKIP_ON_COPY: &[&str] = &[
     "Crashpad",
     "Crash Reports",
     "RunningChromeVersion",
+    "DevToolsActivePort",
+    "BrowserMetrics-spare.pma",
+    "CrashpadMetrics-active.pma",
+    "CrashpadMetrics.pma",
     // Performance & component caches: large, regenerated on demand, and never
     // hold user logins, cookies, storage, or extensions. Skipping these cuts
     // real-browser clone copies from ~170+ MB down to ~10-25 MB.
@@ -40,6 +44,7 @@ const SKIP_ON_COPY: &[&str] = &[
     "OnDeviceHeadSuggestModel",
     "OptGuideOnDeviceModel",
     "OptimizationGuideModelsManifest",
+    "OptimizationGuidePredictionModels",
     "OptimizationHints",
     "CertificateRevocation",
     "ActorSafetyLists",
@@ -50,6 +55,11 @@ const SKIP_ON_COPY: &[&str] = &[
     "SafetyTips",
     "MEIPreload",
     "hyphen-data",
+    "Snapshots",
+    "Sync Data",
+    "PersistentOriginTrials",
+    "Shared Dictionary",
+    "Segmentation Platform",
 ];
 
 /// Files whose copy failure means logins or session decryption may be missing

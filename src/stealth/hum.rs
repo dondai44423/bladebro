@@ -16,6 +16,9 @@ use crate::stealth::biometrics::{log_normal, Rng};
 
 /// Idle threshold in ms — start humming after this much inactivity.
 const IDLE_THRESHOLD_MS: u64 = 3000;
+/// Stop humming after 90s of total inactivity so Chrome's renderer & GPU
+/// compositor can go genuinely idle between agent tasks without closing Chrome.
+const IDLE_STOP_MS: u64 = 90_000;
 
 /// Spawn the hum background task. Returns a handle that should be aborted
 /// when the Page is dropped.
@@ -37,7 +40,7 @@ async fn hum_loop(
     last_mouse: Arc<std::sync::Mutex<Option<(f64, f64)>>>,
 ) {
     let mut rng = Rng::new();
-    // Random-walk starting position — center of a typical viewport.
+    // Random-walk fallback position if no mouse action has run yet.
     let (mut mx, mut my) = (480.0_f64, 270.0_f64);
     // Cached viewport dims. Probing every cycle would put a metronome-
     // regular Runtime.evaluate on the wire — evaluation-timing is an L1
@@ -49,6 +52,10 @@ async fn hum_loop(
     loop {
         // Check interval — don't spin.
         tokio::time::sleep(Duration::from_secs(2)).await;
+
+        if cdp.is_closed() {
+            break;
+        }
 
         // Pause during actions.
         if is_busy.load(Ordering::Relaxed) {
@@ -70,49 +77,76 @@ async fn hum_loop(
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let elapsed = now.saturating_sub(last);
-        if elapsed < IDLE_THRESHOLD_MS {
+        if !(IDLE_THRESHOLD_MS..=IDLE_STOP_MS).contains(&elapsed) {
             continue;
         }
 
         cycle = cycle.wrapping_add(1);
         if cycle == 1 || cycle % 12 == 0 {
-            if let Some(dims) = cdp
-                .send(
-                    "Runtime.evaluate",
-                    Some(json!({
-                        "expression": "[window.innerWidth, window.innerHeight]",
-                        "returnByValue": true,
-                    })),
+            match cdp
+                .eval_isolated_with_timeout(
+                    "[window.innerWidth, window.innerHeight]",
+                    true,
+                    false,
+                    Duration::from_secs(3),
                 )
                 .await
-                .ok()
-                .and_then(|r| {
-                    let arr = r.get("result")?.get("value")?.as_array()?;
-                    Some((arr[0].as_f64()?, arr[1].as_f64()?))
-                })
             {
-                vw = dims.0;
-                vh = dims.1;
+                Ok(r) => {
+                    if let Some(arr) = r
+                        .get("result")
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.as_array())
+                    {
+                        if let (Some(w), Some(h)) = (
+                            arr.first().and_then(|v| v.as_f64()),
+                            arr.get(1).and_then(|v| v.as_f64()),
+                        ) {
+                            if w >= 60.0 && h >= 60.0 {
+                                vw = w;
+                                vh = h;
+                            }
+                        }
+                    }
+                }
+                Err(crate::error::BladeError::Closed) => break,
+                Err(_) => {}
             }
         }
 
-        // Random walk: small jitter from current position. Guard the
-        // clamp bounds: a tiny viewport (<40px) would make min>max and
-        // panic-clamp, silently killing the hum task.
-        let jx = rng.range(-12, 12) as f64;
-        let jy = rng.range(-12, 12) as f64;
+        // Re-check busy/enabled after the await so hum never races an action
+        // that started while the viewport query was in flight.
+        if is_busy.load(Ordering::Relaxed) || !crate::realbrowser::hum_enabled() || cdp.is_closed()
+        {
+            continue;
+        }
+
+        // Sync from the real cursor position (`last_mouse`) so hum drifts
+        // smoothly from where the last click/hover landed instead of
+        // teleporting back to viewport center.
+        let prev = *last_mouse.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((lx, ly)) = prev {
+            mx = lx;
+            my = ly;
+        }
+
+        // Small jitter (±6px) preserves hover targets while producing realistic
+        // micro-drift. Guard clamp bounds for tiny viewports.
+        let jx = rng.range(-6, 6) as f64;
+        let jy = rng.range(-6, 6) as f64;
         let xmax = (vw - 20.0).max(21.0);
         let ymax = (vh - 20.0).max(21.0);
         let new_x = (mx + jx).clamp(20.0, xmax);
         let new_y = (my + jy).clamp(20.0, ymax);
         // movementX/movementY deltas — PerimeterX/HUMAN tracks these.
-        let (dmx, dmy) = {
-            let lm = last_mouse.lock().unwrap_or_else(|e| e.into_inner());
-            lm.map(|(lx, ly)| ((new_x - lx).round() as i64, (new_y - ly).round() as i64))
-                .unwrap_or((jx as i64, jy as i64))
-        };
-        let _ = cdp
-            .send(
+        let (dmx, dmy) = prev
+            .map(|(lx, ly)| ((new_x - lx).round() as i64, (new_y - ly).round() as i64))
+            .unwrap_or((jx as i64, jy as i64));
+        if dmx == 0 && dmy == 0 {
+            continue;
+        }
+        match cdp
+            .send_with_timeout(
                 "Input.dispatchMouseEvent",
                 Some(json!({
                     "type": "mouseMoved",
@@ -121,11 +155,20 @@ async fn hum_loop(
                     "movementX": dmx,
                     "movementY": dmy,
                 })),
+                Duration::from_secs(3),
             )
-            .await;
-        *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((new_x, new_y));
-        mx = new_x;
-        my = new_y;
+            .await
+        {
+            Ok(_) => {
+                if !is_busy.load(Ordering::Relaxed) {
+                    *last_mouse.lock().unwrap_or_else(|e| e.into_inner()) = Some((new_x, new_y));
+                    mx = new_x;
+                    my = new_y;
+                }
+            }
+            Err(crate::error::BladeError::Closed) => break,
+            Err(_) => {}
+        }
 
         // Next hum (log-normal from persistent profile — same fidgeting pattern every session).
         let interval = log_normal(&mut rng, crate::knowledge::BEHAVIOR.hum_interval_ms, 0.5);

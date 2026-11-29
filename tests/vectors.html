@@ -408,12 +408,40 @@ async function run() {
     check("inner-within-screen", window.innerWidth <= screen.width && window.innerHeight <= screen.height,
           window.innerWidth + "x" + window.innerHeight + " in " + screen.width + "x" + screen.height);
     if (navigator.userAgentData) {
-      const hv = await navigator.userAgentData.getHighEntropyValues(["uaFullVersion"]);
+      const hv = await navigator.userAgentData.getHighEntropyValues(["uaFullVersion", "fullVersionList"]);
       const uaMaj = ((navigator.userAgent.match(/Chrome\/([\d.]+)/) || [])[1] || "").split(".")[0];
       const hvMaj = String(hv.uaFullVersion || "").split(".")[0];
       check("uad-full-version-coherent", !!uaMaj && uaMaj === hvMaj, "ua=" + uaMaj + " hv=" + hvMaj);
+      const brands = Array.isArray(navigator.userAgentData.brands) ? navigator.userAgentData.brands : [];
+      const fvl = Array.isArray(hv.fullVersionList) ? hv.fullVersionList : [];
+      const hasHeadless = brands.concat(fvl).some((b) => /Headless/i.test(String(b && b.brand || "")));
+      check("uad-no-headless-brand", !hasHeadless, brands.map((b) => b.brand).join(", "));
     }
     check("webgpu-api-shape", ("gpu" in navigator) && (navigator.gpu === null || typeof navigator.gpu.requestAdapter === "function"), "gpu=" + ("gpu" in navigator));
+
+    // --- v4.9.0: stealth hardening vectors ---
+    if (window.chrome && typeof chrome.csi === "function" && typeof chrome.loadTimes === "function") {
+      const cn = chrome.csi.name, ln = chrome.loadTimes.name;
+      check("polyfill-fn-name-isolated", chrome.csi !== chrome.loadTimes && (cn === "" || cn === "csi") && (ln === "" || ln === "loadTimes"),
+            "csi=" + JSON.stringify(cn) + " loadTimes=" + JSON.stringify(ln));
+    }
+    check("languages-frozen", Object.isFrozen(navigator.languages), "frozen=" + Object.isFrozen(navigator.languages));
+    {
+      const g = document.createElement("canvas").getContext("webgl");
+      const ext = g && g.getExtension("WEBGL_debug_renderer_info");
+      if (g && ext) {
+        const byNum = g.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+        const byStr = g.getParameter(String(ext.UNMASKED_RENDERER_WEBGL));
+        check("gl-webidl-string-enum", byNum === byStr, "same=" + (byNum === byStr));
+      }
+    }
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function" && typeof MediaDeviceInfo === "function") {
+      try {
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        const allProto = Array.isArray(devs) && devs.every((d) => d instanceof MediaDeviceInfo);
+        check("media-device-info-proto", allProto, "n=" + (devs ? devs.length : 0));
+      } catch (e) { info("media-device-info-proto", "threw: " + e.message); }
+    }
   }
 
   document.getElementById("out").textContent =

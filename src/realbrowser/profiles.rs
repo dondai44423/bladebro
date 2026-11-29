@@ -228,14 +228,32 @@ fn loopback_port_reachable(port: u16) -> bool {
 
 /// Live debug port owned by a real browser of this user on `root`. Filters
 /// out stale `DevToolsActivePort` files on every OS (Linux verifies process
-/// ownership; macOS/Windows verify the loopback port is actually listening).
+/// ownership and falls back to the live owner's `--remote-debugging-port`
+/// cmdline flag when `DevToolsActivePort` is stale; macOS/Windows verify the
+/// loopback port is actually listening).
 pub fn devtools_port_live(root: &Path) -> Option<u16> {
-    let port = devtools_port(root)?;
-    if crate::browser::endpoint_owned_by_own_browser(port) && loopback_port_reachable(port) {
-        Some(port)
-    } else {
-        None
+    let is_live = |port: u16| {
+        crate::browser::endpoint_owned_by_own_browser(port) && loopback_port_reachable(port)
+    };
+    if let Some(port) = std::fs::read_to_string(root.join("DevToolsActivePort"))
+        .ok()
+        .and_then(|b| parse_devtools_active_port(&b))
+    {
+        if is_live(port) {
+            return Some(port);
+        }
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(pid) = profile_owner_pid(root) {
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if let Some(port) = parse_remote_debugging_port_arg(&cmdline) {
+                if is_live(port) {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parse a Chrome `SingletonLock` symlink target (`<hostname>-<pid>`).
@@ -325,10 +343,16 @@ fn proc_fds_touch_root(
     };
     for fd in fds.flatten() {
         let fd_path = fd.path();
-        if let Ok(link) = std::fs::read_link(&fd_path) {
-            if link.starts_with(root) || canon.is_some_and(|c| link.starts_with(c)) {
-                return true;
-            }
+        let Ok(link) = std::fs::read_link(&fd_path) else {
+            continue;
+        };
+        if link.starts_with(root) || canon.is_some_and(|c| link.starts_with(c)) {
+            return true;
+        }
+        // Skip virtual kernel fds (socket:[...], pipe:[...], anon_inode:...)
+        // before incurring an extra stat syscall per fd.
+        if !link.is_absolute() {
+            continue;
         }
         if let Some((rdev, rino)) = root_dev_ino {
             if let Ok(meta) = std::fs::metadata(&fd_path) {

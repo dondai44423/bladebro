@@ -625,8 +625,10 @@ pub(super) fn build_gl_spoof(p: &GpuProfile) -> String {
 /// Coherence with the claimed GPU is kept by the profile's value whenever the
 /// backend can serve it.
 fn gl_getparameter_js(p: &GpuProfile) -> String {
+    let vendor_js = serde_json::to_string(&p.gl_vendor).unwrap_or_else(|_| "\"\"".into());
+    let renderer_js = serde_json::to_string(&p.gl_renderer).unwrap_or_else(|_| "\"\"".into());
     format!(
-        r#"var _fv='{vendor}',_fr='{renderer}';
+        r#"var _fv={vendor},_fr={renderer};
 var _glCaps={{3379:{mts},34024:{mrs},34076:{mcs},35661:{mctu},36183:{msamples}}};
 var _glVP=new Int32Array([{vp0},{vp1}]);
 var _glPtR=new Float32Array([{psr0},{psr1}]);
@@ -636,10 +638,13 @@ function _glPair(m,n){{if(!n||n.length!==2||!(n[0]>0)||!(n[1]>0))return m;var lo
 function _glMin2(m,n){{if(!n||n.length!==2||!(n[0]>0)||!(n[1]>0))return m;return new m.constructor([m[0]<n[0]?m[0]:n[0],m[1]<n[1]?m[1]:n[1]]);}}
 function _mkGP(proto){{
   var orig=proto.getParameter;
+  var chk=proto.isContextLost;
   _defFn(proto,'getParameter',orig,function(th,a,og){{
-    var r=og.apply(th,a);
+    if(a.length===0)return og.apply(th,a);
+    if(chk){{try{{Reflect.apply(chk,th,[]);}}catch(e){{return og.apply(th,a);}}}}
+    var p=Number(a[0])>>>0;
+    var r=og.apply(th,[p]);
     if(r===null||r===undefined)return r;
-    var p=a[0];
     if(p===37445)return _fv;
     if(p===37446)return _fr;
     if(p===3386)return _glMin2(_glVP,r);
@@ -651,8 +656,8 @@ function _mkGP(proto){{
 }}
 if(typeof WebGLRenderingContext!=='undefined')_mkGP(WebGLRenderingContext.prototype);
 if(typeof WebGL2RenderingContext!=='undefined'){{_mkGP(WebGL2RenderingContext.prototype);}}"#,
-        vendor = p.gl_vendor,
-        renderer = p.gl_renderer,
+        vendor = vendor_js,
+        renderer = renderer_js,
         mts = p.max_texture_size,
         mrs = p.max_renderbuffer_size,
         mcs = p.max_cube_map_size,
@@ -680,13 +685,14 @@ fn precision_remap_patch(enabled: bool) -> String {
     r#"
 function _mkPrec(proto){
   var orig=proto.getShaderPrecisionFormat;
+  var chk=proto.isContextLost;
   _defFn(proto,'getShaderPrecisionFormat',orig,function(th,a,og){
-    var b=Array.prototype.slice.call(a);
-    if(b.length>1){
-      if(b[1]===36337||b[1]===36336)b[1]=36338;
-      if(b[1]===36340||b[1]===36339)b[1]=36341;
-    }
-    return og.apply(th,b);
+    if(a.length<2)return og.apply(th,a);
+    if(chk){try{Reflect.apply(chk,th,[]);}catch(e){return og.apply(th,a);}}
+    var s=Number(a[0])>>>0,p=Number(a[1])>>>0;
+    if(p===36337||p===36336)p=36338;
+    if(p===36340||p===36339)p=36341;
+    return og.apply(th,[s,p]);
   });
 }
 _mkPrec(WebGLRenderingContext.prototype);
@@ -726,18 +732,22 @@ fn build_ext_patch(
     format!(
         r#"
 function _mkExts(proto,list){{
-  var set={{}};for(var i=0;i<list.length;i++)set[list[i]]=1;
+  var set=Object.create(null);for(var i=0;i<list.length;i++)set[list[i].toLowerCase()]=1;
+  var chk=proto.isContextLost;
   var oge=proto.getSupportedExtensions;
   _defFn(proto,'getSupportedExtensions',oge,function(th,a,og){{
     var r=og.apply(th,a);
     if(!r||typeof r.length!=='number')return r;
-    var out=[];for(var j=0;j<r.length;j++){{if(set[r[j]])out.push(r[j]);}}
+    var out=[];for(var j=0;j<r.length;j++){{if(set[String(r[j]).toLowerCase()])out.push(r[j]);}}
     return out;
   }});
   var ogx=proto.getExtension;
   _defFn(proto,'getExtension',ogx,function(th,a,og){{
-    var r=og.apply(th,a);
-    if(r!=null&&a.length>0&&!set[a[0]])return null;
+    if(a.length===0)return og.apply(th,a);
+    if(chk){{try{{Reflect.apply(chk,th,[]);}}catch(e){{return og.apply(th,a);}}}}
+    var k=String(a[0]);
+    var r=og.apply(th,[k]);
+    if(r!=null&&!set[k.toLowerCase()])return null;
     return r;
   }});
 }}
@@ -757,18 +767,23 @@ if(_ex2&&typeof WebGL2RenderingContext!=='undefined')_mkExts(WebGL2RenderingCont
 pub(super) fn build_worker_gl_spoof(p: &GpuProfile, locale: Option<&str>) -> String {
     let locale_patch = if let Some(l) = locale {
         let base = l.split('-').next().unwrap_or(l);
+        let langs = if base != l {
+            format!("Object.freeze(['{l}','{base}'])")
+        } else {
+            format!("Object.freeze(['{l}'])")
+        };
         format!(
             r#"
 try{{
   if(typeof WorkerNavigator!=='undefined'){{
-    var _wl='{l}';var _wls=['{l}','{base}'];
+    var _wl='{l}';var _wls={langs};
     _defGet(WorkerNavigator.prototype,'language',_ogs(WorkerNavigator.prototype,'language'),function(th,a,og){{og.apply(th,a);return _wl;}});
     _defGet(WorkerNavigator.prototype,'languages',_ogs(WorkerNavigator.prototype,'languages'),function(th,a,og){{og.apply(th,a);return _wls;}});
   }}
 }}catch(e){{}}
 "#,
             l = l,
-            base = base
+            langs = langs
         )
     } else {
         String::new()
