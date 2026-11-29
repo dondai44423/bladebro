@@ -11,24 +11,29 @@ Target a control by ref, selector, label, text, or coordinates. Use a fresh ref 
 | Goal | MCP action or option |
 |---|---|
 | Open or revisit a page | `navigate`, `back`, `forward`, `reload` |
-| Interact with controls | `click`, `type`, `fill`, `clear`, `select`, `press` |
+| Interact with controls | `click` (`button`, `double`/`click_count`, `modifiers`), `drag`, `check`/`uncheck`, `type` (`append`), `fill`, `clear`, `select`, `press` |
 | Inspect a live value | `read` with `format: "json"` for control values and options |
-| Reveal or wait for content | `hover`, `scroll`, `wait` |
-| Work with files | `upload`, `download`, `pdf` |
-| Read across a list | `collect` for scrolling lists, `paginate` for a Next control |
-| Combine a fixed series | `batch`; use `run` for branches and loops |
+| Reveal or wait for content | `hover`, `scroll` (`direction`, target `ref`/`selector`), `wait` (`text-gone`, `selector-gone`, `element-gone`, `url-change`, `network-idle`) |
+| Work with files | `upload` (single or `paths` array, hidden dropzones, label addressing), `download`, `pdf` |
+| Read across a list | `collect` for scrolling lists (supports `format: "json"` and `block`), `paginate` for a Next control |
+| Run page scripts | `eval` (supports top-level `await`, `ref`/`selector`, `format: "json"`) |
+| Combine a fixed series | `batch`; use `run` for branches, loops, and `save_as`/`{{var}}` interpolation |
 
 ```sh
 bladebro act click --text 'Continue'
+bladebro act click --selector '#item' --button right
+bladebro act drag --selector '#card' --to-selector '#done'
+bladebro act check --label 'Accept terms'
+bladebro act scroll down
 bladebro act read --label 'Country' --format json
-bladebro act wait element --text 'Results'
+bladebro act wait text-gone 'Loading...'
 ```
 
-Use `url` on supported actions to navigate before interacting. Targeted key presses check focus and only activate a background tab. An accepted click or submit dispatches once, even if the DOM stays quiet. If a disconnect makes a mutation's outcome unknown, inspect its destination before sending another action. Navigation failures caused by empty-body HTTP error responses report the exact status code, reason, and `Retry-After` header when present; landed 4xx/5xx pages attach an `http:` notice. `fill` fields accept optional `nth` and `role`, and `submit` accepts refs, text, or `selector=`/`ref=`/`text=` prefixes.
+Use `url` (and optional `block`) on supported actions to navigate before interacting. Targeted key presses check focus and only activate a background tab; `press` supports `F1`–`F12` and macOS editing chords (`Meta+a`/`c`/`v`/`x`/`z`/`Shift+z`). `type` with `append: true` appends without clearing, fails fast on `readonly` fields, and drives range sliders, color pickers, and date/time inputs natively. `check` and `uncheck` are idempotent on native and ARIA checkboxes/switches. `drag` drags from any element or coordinates to any destination element (including non-button cards and dropzones) or coordinates with biometric pointer motion. An accepted click or submit dispatches once, even if the DOM stays quiet. If a disconnect makes a mutation's outcome unknown, inspect its destination before sending another action. Navigation failures caused by empty-body HTTP error responses report the exact status code, reason, and `Retry-After` header when present; landed 4xx/5xx pages attach an `http:` notice. `fill` fields accept optional `nth` and `role`, and `submit` accepts refs, text, or `selector=`/`ref=`/`text=` prefixes.
 
-`read` inspects live control values, including toggle state and select labels. Large results can be offloaded. Select choices report their bound when clipped. An upload verifies delivery in the page. A popup opened by a click reports its tab ID. Switch tabs explicitly before acting in it.
+`read` inspects live control values, including toggle state and select labels. Large results can be offloaded. Select choices report their bound when clipped. An upload resolves hidden `<input type="file">` dropzones, accepts multiple files via `paths`, and verifies delivery in the page. A popup opened by a click or `eval` reports its tab ID. Switch tabs explicitly before acting in it.
 
-`paginate` takes a Next target such as `text=Next`, an extraction mode, and a page cap. The result retains each page and discloses when it stops early. `collect` scrolls a list and deduplicates the records it observes. `download` saves a browser attachment by default. For an HTTP response body without browser credentials, use `body: true` (32 MiB and 30 seconds max).
+`paginate` takes a Next target such as `text=Next`, an extraction mode, and a page cap, forwarding `nth`/`role` and reporting live URLs. `collect` scrolls a list (falling back to nested scrollable containers when the window does not scroll), honors `block` and `format: "json"`, and deduplicates the records it observes. `download` saves a browser attachment by default (honoring `timeout` and deduplicating conflicting filenames). For an HTTP response body without browser credentials, use `body: true` (32 MiB max, respects `timeout`).
 
 `slim: true` requests verdict-only output for successful input actions. It can be inherited by batch or run steps. Explicit reads and failures keep their detail. Batch stops on the first runtime error.
 
@@ -89,17 +94,19 @@ Use `act batch` for a straight sequence. Use `run` for conditions, loops, or rea
 bladebro run @steps.json
 ```
 
-For MCP, wrap the array in a `steps` field. Plans validate every static step before the first effect, including unchosen branches. A plan accepts up to 1,000 static steps and 32 nesting levels. A `while` requires a test and step array and accepts a maximum of 100 iterations. `optional: true` allows a runtime failure to be recorded and execution to continue locally. Completed actions remain in effect if a later step stops.
+For MCP, wrap the array in a `steps` field. Plans validate every static step before the first effect, including unchosen branches. A plan accepts up to 1,000 static steps and 32 nesting levels. A `while` requires a test and step array and accepts a maximum of 100 iterations. `optional: true` allows a runtime failure to be recorded and execution to continue locally. `save_as: "<name>"` captures a step's returned value (e.g. from `eval`, `read`, or `see`) so later steps can interpolate `{{name}}` into string parameters without an extra round-trip. Completed actions remain in effect if a later step stops.
 
 For machine output, MCP `format: "json"` on `run` reports overall `completed` or `stopped` status with one-based top-level steps and their outcomes. Set formats on individual reads when you also need structured step data. CLI `--json` controls the outer command envelope.
 
 ## Vision
 
 ```sh
-bladebro vision --marks --json
+bladebro vision --marks --format webp --quality 75 --json
+bladebro vision --full-page
+bladebro vision --ref e12
 ```
 
-MCP returns a PNG image block. The CLI saves the image and reports `image_path`. Marks identify interactive elements for visual tasks. Use `see` when text and element refs suffice.
+MCP returns an image block (`png`, `jpeg`, or `webp`). The CLI saves the image with the matching extension and reports `image_path`. Use `format` (`png` default, `jpeg`, `webp`) and `quality` (1–100) to shrink screenshots, `full_page: true` to capture the full scrollable document, `ref`/`selector` to crop to a single element, and `marks: true` to overlay numbered ref badges. Use `see` when text and element refs suffice.
 
 ## CLI results and lifetime
 
