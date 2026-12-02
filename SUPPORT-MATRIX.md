@@ -1,6 +1,6 @@
 # Support Matrix
 
-Current verification coverage by platform, browser engine, and runnable instrument. Current release: `4.8.4` (verified locally on Arch Linux x86_64 with Chromium `158.0.8127.36` and pinned `rustc 1.100.0`).
+Current verification coverage by platform, browser engine, and runnable instrument. Current release: `4.9.1` (verified locally on Arch Linux x86_64 with Chromium `158.0.8127.88` and pinned `rustc 1.100.0`).
 
 ## Platforms
 

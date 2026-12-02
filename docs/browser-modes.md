@@ -21,7 +21,7 @@ Real-browser mode uses your Chromium-family binary and selected profile. It runs
 | `rb mode` | What Bladebro does |
 |---|---|
 | `auto` · default | Attaches if a live, reachable debug endpoint is available, otherwise imports and uses a clone. |
-| `clone` | Imports your profile into a Bladebro-owned copy and automatically refreshes whenever your real browser writes newer logins, cookies, or storage. The source profile can stay open and is left untouched. |
+| `clone` | Imports your profile into a Bladebro-owned copy and automatically refreshes whenever your real browser writes newer logins, cookies, or storage. The source profile can stay open and is left untouched; installed web-app registries are excluded and Linux clones isolate `XDG_DATA_HOME` so desktop `.desktop` launchers stay intact. |
 | `profile` | Launches on your live profile. Close the browser first. Branded Chrome 136+ refuses remote debugging on its default data directory. |
 | `attach` | Connects to an existing debug endpoint (including `DevToolsActivePort`, Chrome 144+ `chrome://inspect#remote-debugging`, and fixed-port Linux browsers). The browser remains caller-owned and stays open when Bladebro detaches. |
 
