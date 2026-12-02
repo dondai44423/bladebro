@@ -294,9 +294,10 @@ pub(super) fn resolve_wait_timeout(step: &Value, default_secs: u64) -> Result<st
     Ok(std::time::Duration::from_secs(secs))
 }
 
-/// Substitute `{{var}}` placeholders in a step's own string fields (leaving
-/// nested branch/loop arrays untouched so they interpolate lazily right before
-/// they run, seeing variables saved by earlier steps in the same branch).
+/// Substitute `{{var}}` placeholders in a step's own string fields in a single
+/// pass (deterministic and immune to second-order expansion when a saved value
+/// itself contains `{{other}}`), leaving nested branch/loop arrays untouched so
+/// they interpolate lazily right before they run.
 fn substitute_vars(value: &Value, vars: &HashMap<String, String>) -> Value {
     if vars.is_empty() {
         return value.clone();
@@ -305,13 +306,23 @@ fn substitute_vars(value: &Value, vars: &HashMap<String, String>) -> Value {
         if !s.contains("{{") {
             return s.to_string();
         }
-        let mut out = s.to_string();
-        for (k, v) in vars {
-            let pat = format!("{{{{{k}}}}}");
-            if out.contains(&pat) {
-                out = out.replace(&pat, v);
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(open) = rest.find("{{") {
+            out.push_str(&rest[..open]);
+            let after_open = &rest[open + 2..];
+            if let Some(close) = after_open.find("}}") {
+                let key = &after_open[..close];
+                if let Some(val) = vars.get(key) {
+                    out.push_str(val);
+                    rest = &after_open[close + 2..];
+                    continue;
+                }
             }
+            out.push_str("{{");
+            rest = after_open;
         }
+        out.push_str(rest);
         out
     }
     fn walk(v: &Value, vars: &HashMap<String, String>, top: bool) -> Value {
@@ -890,6 +901,18 @@ mod condition_contract_tests {
         // Nested branch steps keep placeholders until that branch executes so
         // earlier steps inside the branch can bind/override vars.
         assert_eq!(resolved["then"][0]["url"], "https://example.com/{{token}}");
+
+        // Single-pass guarantee: a saved value containing `{{other}}` must
+        // never trigger second-order interpolation of another variable.
+        let mut tricky = HashMap::new();
+        tricky.insert(
+            "page_text".to_string(),
+            "literal {{secret}} here".to_string(),
+        );
+        tricky.insert("secret".to_string(), "TOP_SECRET".to_string());
+        let step2 = json!({"action": "type", "text": "{{page_text}} / {{secret}}"});
+        let resolved2 = super::substitute_vars(&step2, &tricky);
+        assert_eq!(resolved2["text"], "literal {{secret}} here / TOP_SECRET");
     }
 
     #[test]

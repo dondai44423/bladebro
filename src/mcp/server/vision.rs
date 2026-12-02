@@ -124,8 +124,9 @@ pub async fn capture_vision(
     // harmlessly when the target is mid-detach).
     let _ = page.activate_if_needed().await;
 
-    // Optional element crop: resolve ref or CSS selector, scroll into view,
-    // and compute CDP clip rect in document coordinates.
+    // Optional element crop: resolve ref or CSS selector (including open shadow
+    // roots and same-origin iframes), scroll into view only if off-screen, and
+    // compute CDP clip rect in main-document coordinates.
     let clip: Option<Value> = if !crop_ref.is_empty() || !crop_sel.is_empty() {
         let rect_expr = if !crop_ref.is_empty() {
             page.ensure_ref(crop_ref).await?;
@@ -140,23 +141,57 @@ pub async fn capture_vision(
             let frame_js = serde_json::to_string(&frame)?;
             format!(
                 "((sig,frame)=>{{ {preamble} \
-                 let doc=document;for(const idx of frame){{const ifr=[...doc.querySelectorAll('iframe')][idx];if(!ifr)return null;try{{doc=ifr.contentDocument;if(!doc)return null;}}catch(e){{return null;}}}} \
+                 let doc=document;const iframes=[]; \
+                 for(const idx of frame){{const ifr=[...doc.querySelectorAll('iframe')][idx];if(!ifr)return null;iframes.push(ifr);try{{doc=ifr.contentDocument;if(!doc)return null;}}catch(e){{return null;}}}} \
                  const all=deepAll(doc,sel);const fps=frame.join(',');const counts={{}};let el=null; \
                  for(const n of all){{const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;if(fps+'|'+r+'|'+nm+'|'+counts[key]===sig){{el=n;break;}}}} \
-                 if(!el)return null;el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); \
+                 if(!el)return null; \
+                 const b0=el.getBoundingClientRect(); \
+                 if(b0.width<=0||b0.height<=0)return null; \
+                 const vw=doc.defaultView?doc.defaultView.innerWidth:window.innerWidth; \
+                 const vh=doc.defaultView?doc.defaultView.innerHeight:window.innerHeight; \
+                 if(b0.top<0||b0.bottom>vh||b0.left<0||b0.right>vw){{try{{el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});}}catch(_e){{}}}} \
                  const b=el.getBoundingClientRect(); \
                  if(b.width<=0||b.height<=0)return null; \
-                 return {{x:Math.max(0,b.x+window.scrollX),y:Math.max(0,b.y+window.scrollY),width:b.width,height:b.height,scale:1}};}})({sig_js},{frame_js})",
+                 let ox=0,oy=0; \
+                 for(const ifr of iframes){{const ir=ifr.getBoundingClientRect();const cs=getComputedStyle(ifr);ox+=ir.left+(parseFloat(cs.borderLeftWidth)||0);oy+=ir.top+(parseFloat(cs.borderTopWidth)||0);}} \
+                 const rx=b.x+ox+window.scrollX,ry=b.y+oy+window.scrollY; \
+                 const x=Math.max(0,rx),y=Math.max(0,ry); \
+                 const width=b.width-(x-rx),height=b.height-(y-ry); \
+                 if(width<=0||height<=0)return null; \
+                 return {{x,y,width,height,scale:1}};}})({sig_js},{frame_js})",
                 preamble = *crate::page::perception::JS_PREAMBLE,
             )
         } else {
             let sel_js = serde_json::to_string(crop_sel)?;
             format!(
-                "((s)=>{{const el=document.querySelector(s);if(!el)return null; \
-                 el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}}); \
+                "((s)=>{{ \
+                 try{{document.querySelector(s);}}catch(e){{return {{__blade_err:'invalid CSS selector \"'+s+'\": '+String(e&&e.message||e)}};}} \
+                 let found=null; \
+                 function scan(root,iframes){{ \
+                   const m=root.querySelector(s); \
+                   if(m){{const r=m.getBoundingClientRect();if(r.width>0&&r.height>0){{found={{el:m,iframes}};return true;}}}} \
+                   const all=root.querySelectorAll('*'); \
+                   for(let i=0;i<all.length;i++){{ \
+                     const e=all[i]; \
+                     if(e.shadowRoot&&scan(e.shadowRoot,iframes))return true; \
+                     if(e.tagName==='IFRAME'){{try{{if(e.contentDocument&&scan(e.contentDocument,iframes.concat([e])))return true;}}catch(_e){{}}}} \
+                   }} \
+                   return false; \
+                 }} \
+                 if(!scan(document,[]))return null; \
+                 const el=found.el,iframes=found.iframes; \
+                 const b0=el.getBoundingClientRect(); \
+                 if(b0.top<0||b0.bottom>window.innerHeight||b0.left<0||b0.right>window.innerWidth){{try{{el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});}}catch(_e){{}}}} \
                  const b=el.getBoundingClientRect(); \
                  if(b.width<=0||b.height<=0)return null; \
-                 return {{x:Math.max(0,b.x+window.scrollX),y:Math.max(0,b.y+window.scrollY),width:b.width,height:b.height,scale:1}};}})({sel_js})"
+                 let ox=0,oy=0; \
+                 for(const ifr of iframes){{const ir=ifr.getBoundingClientRect();const cs=getComputedStyle(ifr);ox+=ir.left+(parseFloat(cs.borderLeftWidth)||0);oy+=ir.top+(parseFloat(cs.borderTopWidth)||0);}} \
+                 const rx=b.x+ox+window.scrollX,ry=b.y+oy+window.scrollY; \
+                 const x=Math.max(0,rx),y=Math.max(0,ry); \
+                 const width=b.width-(x-rx),height=b.height-(y-ry); \
+                 if(width<=0||height<=0)return null; \
+                 return {{x,y,width,height,scale:1}};}})({sel_js})"
             )
         };
         let res = page
@@ -164,6 +199,9 @@ pub async fn capture_vision(
             .eval_isolated_with_timeout(&rect_expr, true, false, std::time::Duration::from_secs(5))
             .await?;
         let val = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
+        if let Some(err) = val.get("__blade_err").and_then(|e| e.as_str()) {
+            return Ok(VisionShot::error(err.to_string()));
+        }
         if !val.is_object() {
             return Ok(VisionShot::error(format!(
                 "vision crop target not found or zero-sized ({})",

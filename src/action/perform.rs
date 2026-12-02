@@ -429,6 +429,11 @@ pub async fn perform_with_network(
                 )));
             }
             let current = read_checked(cdp, lpm, ref_id).await?;
+            if el.raw.role == "radio" && current && !*checked {
+                return Err(BladeError::Usage(format!(
+                    "{ref_id}: a checked radio cannot be unchecked by clicking it; select another option in its group"
+                )));
+            }
             if current == *checked {
                 let cap = capture(cdp).await?;
                 let delta = lpm.ingest(cap);

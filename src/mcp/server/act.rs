@@ -521,6 +521,11 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                 (Some(x), Some(y)) => Some((x, y)),
                 _ => None,
             };
+            let from_is_selector = from_xy.is_none()
+                && ref_id.is_empty()
+                && text.is_empty()
+                && label.is_empty()
+                && !selector.is_empty();
             let from_ref = if from_xy.is_some() {
                 None
             } else if !ref_id.is_empty() {
@@ -534,7 +539,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             } else if !selector.is_empty() {
                 // Drag sources are often non-button elements (cards, `draggable`
                 // divs, handles): resolve ANY visible matching DOM element.
-                from_xy = Some(resolve_any_selector_center(page, selector, nth).await?);
+                from_xy = Some(resolve_any_selector_center(page, selector, nth).await?.0);
                 None
             } else {
                 return Err(BladeError::Other(
@@ -565,8 +570,18 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                 Some(resolve_text_target(page, to_label_s, None, None).await?)
             } else if !to_sel_s.is_empty() {
                 // Dropzones are usually container divs, not buttons: resolve ANY
-                // visible matching DOM element.
-                to_xy = Some(resolve_any_selector_center(page, to_sel_s, None).await?);
+                // visible matching DOM element. If scrolling the destination
+                // moved the viewport, refresh `from_xy` when it came from a
+                // selector so the drag starts from its post-scroll position.
+                let (pt, scrolled) = resolve_any_selector_center(page, to_sel_s, None).await?;
+                to_xy = Some(pt);
+                if scrolled && from_is_selector {
+                    if let Ok((refreshed, _)) =
+                        resolve_any_selector_center(page, selector, nth).await
+                    {
+                        from_xy = Some(refreshed);
+                    }
+                }
                 None
             } else {
                 return Err(BladeError::Other(
@@ -1331,7 +1346,7 @@ async fn resolve_any_selector_center(
     page: &Page,
     selector: &str,
     nth: Option<usize>,
-) -> Result<(f64, f64)> {
+) -> Result<((f64, f64), bool)> {
     let sel_js = serde_json::to_string(selector)?;
     let idx = nth.unwrap_or(1).saturating_sub(1);
     let expr = format!(
@@ -1339,27 +1354,45 @@ async fn resolve_any_selector_center(
             const sel={sel_js};
             try{{document.querySelector(sel);}}catch(e){{return {{err:'invalid CSS selector "'+sel+'": '+String(e&&e.message||e)}};}}
             const hits=[];
-            function scan(root,ox,oy){{
+            function scan(root,iframes){{
                 const ms=root.querySelectorAll(sel);
                 for(let i=0;i<ms.length;i++){{
                     const el=ms[i];
                     const r=el.getBoundingClientRect();
-                    if(r.width>0&&r.height>0)hits.push({{el,ox,oy}});
+                    if(r.width>0&&r.height>0)hits.push({{el,iframes}});
                 }}
                 const all=root.querySelectorAll('*');
                 for(let i=0;i<all.length;i++){{
                     const e=all[i];
-                    if(e.shadowRoot)scan(e.shadowRoot,ox,oy);
-                    if(e.tagName==='IFRAME'){{try{{const fd=e.contentDocument;if(fd){{const ir=e.getBoundingClientRect();scan(fd,ox+ir.x,oy+ir.y);}}}}catch(_e){{}}}}
+                    if(e.shadowRoot)scan(e.shadowRoot,iframes);
+                    if(e.tagName==='IFRAME'){{try{{const fd=e.contentDocument;if(fd)scan(fd,iframes.concat([e]));}}catch(_e){{}}}}
                 }}
             }}
-            scan(document,0,0);
+            scan(document,[]);
             if(!hits.length)return {{err:'no visible element matches selector "'+sel+'"'}};
             if({idx}>=hits.length)return {{err:'nth={} out of range (only '+hits.length+' visible match(es) for "'+sel+'")'}};
             const pick=hits[{idx}];
-            try{{pick.el.scrollIntoView({{block:'center',inline:'nearest',behavior:'instant'}});}}catch(_e){{try{{pick.el.scrollIntoView({{block:'center'}});}}catch(_e2){{}}}}
+            function frameOffset(iframes){{
+                let ox=0,oy=0;
+                for(let i=0;i<iframes.length;i++){{
+                    const ir=iframes[i].getBoundingClientRect();
+                    const cs=getComputedStyle(iframes[i]);
+                    ox+=ir.left+(parseFloat(cs.borderLeftWidth)||0);
+                    oy+=ir.top+(parseFloat(cs.borderTopWidth)||0);
+                }}
+                return [ox,oy];
+            }}
+            const r0=pick.el.getBoundingClientRect();
+            const [ox0,oy0]=frameOffset(pick.iframes);
+            const sx0=window.scrollX,sy0=window.scrollY;
+            const inView=(r0.left+ox0)>=0&&(r0.right+ox0)<=window.innerWidth&&(r0.top+oy0)>=0&&(r0.bottom+oy0)<=window.innerHeight;
+            if(!inView){{
+                try{{pick.el.scrollIntoView({{block:'center',inline:'nearest',behavior:'instant'}});}}catch(_e){{try{{pick.el.scrollIntoView({{block:'center'}});}}catch(_e2){{}}}}
+            }}
+            const scrolled=window.scrollX!==sx0||window.scrollY!==sy0;
             const r=pick.el.getBoundingClientRect();
-            return {{cx:r.x+pick.ox+r.width/2,cy:r.y+pick.oy+r.height/2}};
+            const [ox,oy]=frameOffset(pick.iframes);
+            return {{cx:r.x+ox+r.width/2,cy:r.y+oy+r.height/2,scrolled}};
         }})()"#,
         idx + 1
     );
@@ -1381,7 +1414,11 @@ async fn resolve_any_selector_center(
         .get("cy")
         .and_then(|v| v.as_f64())
         .ok_or_else(|| BladeError::Other(format!("selector {selector:?} has no bounding box")))?;
-    Ok((cx, cy))
+    let scrolled = val
+        .get("scrolled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(((cx, cy), scrolled))
 }
 
 #[cfg(test)]

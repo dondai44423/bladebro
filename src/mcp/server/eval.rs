@@ -127,24 +127,35 @@ pub async fn handle_eval(
             // statement fallback. `void` discards the inert function, so
             // neither user code nor a remote object survives this check.
             // compileScript requires Runtime.enable, which leaks automation.
-            if exc.pointer("/exception/className").and_then(|v| v.as_str()) == Some("SyntaxError")
-                && i + 1 < expressions.len()
-            {
-                if let Ok(parsed) = page.cdp_ref().send_with_timeout(
-                    "Runtime.evaluate",
-                    Some(json!({"expression": format!("void function(){{return ({expression});}}"), "returnByValue": true})),
-                    std::time::Duration::from_secs(3),
-                ).await {
-                    if parsed.pointer("/exceptionDetails/exception/className").and_then(|v| v.as_str())
-                        == Some("SyntaxError")
-                    {
+            //
+            // `eval("return ...")` also rejects top-level `return` at compile
+            // time (`Illegal return statement`) before executing any code, and
+            // CSP `unsafe-eval` blocks `eval()` before compilation — both can
+            // safely fall through to the trailing function-body wrapper.
+            if i + 1 < expressions.len() {
+                let class = exc.pointer("/exception/className").and_then(|v| v.as_str());
+                if class == Some("SyntaxError") {
+                    if msg.contains("Illegal return statement") {
                         continue;
                     }
+                    if let Ok(parsed) = page.cdp_ref().send_with_timeout(
+                        "Runtime.evaluate",
+                        Some(json!({"expression": format!("void function(){{return ({expression});}}"), "returnByValue": true})),
+                        std::time::Duration::from_secs(3),
+                    ).await {
+                        if parsed.pointer("/exceptionDetails/exception/className").and_then(|v| v.as_str())
+                            == Some("SyntaxError")
+                        {
+                            continue;
+                        }
+                    }
+                } else if msg.contains("EvalError") && msg.contains("unsafe-eval") {
+                    continue;
                 }
             }
             if msg.contains("EvalError") && msg.contains("unsafe-eval") {
                 return Err(BladeError::Other(
-                    "eval failed: page CSP blocks eval(). Use a plain expression instead of statements on this page.".into(),
+                    "eval failed: page CSP blocks eval(). Use a plain expression or explicit `return` statements on this page.".into(),
                 ));
             }
             return Err(BladeError::Other(format!(
@@ -218,10 +229,10 @@ pub async fn handle_eval(
     unreachable!("at least one expression candidate is always provided");
 }
 
-/// Expression wrapper, optional top-level `await` wrappers, and direct-eval
-/// fallback (see handle_eval). Async wrappers run only after a parse-time
-/// SyntaxError (so non-await code pays zero overhead and side effects never
-/// run twice).
+/// Expression wrapper, optional top-level `await` wrappers, direct-eval
+/// fallback, and (for scripts with explicit `return`) a function-body fallback
+/// (see handle_eval). Fallbacks run only after a parse/compile-time error or
+/// CSP `unsafe-eval` block, so side effects never run twice.
 fn eval_wrappers(js: &str) -> Vec<String> {
     let mut out = vec![format!("(function(){{ return ({js}); }})()")];
     if js.contains("await") {
@@ -232,6 +243,9 @@ fn eval_wrappers(js: &str) -> Vec<String> {
         "(function(){{ return eval({}); }})()",
         serde_json::to_string(js).unwrap_or_else(|_| "\"\"".into())
     ));
+    if js.contains("return") && !js.contains("await") {
+        out.push(format!("(function(){{ {js} }})()"));
+    }
     out
 }
 
@@ -531,5 +545,8 @@ mod eval_contract_tests {
         assert_eq!(async_w.len(), 4);
         assert!(async_w[1].contains("async function"));
         assert!(async_w[2].contains("async function"));
+        let ret_w = super::eval_wrappers("const x = 2; return x * 3;");
+        assert_eq!(ret_w.len(), 3);
+        assert_eq!(ret_w[2], "(function(){ const x = 2; return x * 3; })()");
     }
 }
