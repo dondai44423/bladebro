@@ -128,18 +128,25 @@ fn filesystem_arg(dir: &Path) -> String {
 
 /// Arguments before the browser's own flags: the session profile, the
 /// downloads dir `Page.setDownloadBehavior` names and the upload staging
-/// dir, all shared into the sandbox.
+/// dir, all shared into the sandbox, plus optional per-session XDG_DATA_HOME
+/// isolation injected inside the sandbox (never on the host `flatpak` CLI,
+/// which reads host `XDG_DATA_HOME/flatpak` to locate user installations).
 fn run_args(
     export: &Export,
     user_data_dir: &Path,
     downloads_dir: &Path,
     staging_dir: &Path,
+    xdg: Option<&super::IsolatedXdgData>,
 ) -> Vec<String> {
     let mut args = vec!["run".to_string()];
     args.extend(export.scope.map(String::from));
     args.push(filesystem_arg(user_data_dir));
     args.push(filesystem_arg(downloads_dir));
     args.push(filesystem_arg(staging_dir));
+    if let Some(xdg) = xdg {
+        args.push(format!("--env=XDG_DATA_HOME={}", xdg.data_home.display()));
+        args.push(format!("--env=XDG_DATA_DIRS={}", xdg.data_dirs));
+    }
     args.push(export.app_id.clone());
     args
 }
@@ -152,7 +159,11 @@ pub(super) fn is_flatpak_export(chrome_path: &str) -> bool {
 /// `flatpak run` for a Flatpak export with the session profile, the
 /// downloads dir and the upload staging dir shared into the sandbox; `None`
 /// when `chrome_path` is not an export.
-pub(super) fn launch_command(chrome_path: &str, user_data_dir: &Path) -> Option<Command> {
+pub(super) fn launch_command(
+    chrome_path: &str,
+    user_data_dir: &Path,
+    xdg: Option<&super::IsolatedXdgData>,
+) -> Option<Command> {
     let export = parse_export(Path::new(chrome_path), &|key| std::env::var(key).ok())?;
     let flatpak = find_in_path("flatpak").or_else(|| {
         ["/usr/bin/flatpak", "/usr/local/bin/flatpak"]
@@ -183,7 +194,7 @@ pub(super) fn launch_command(chrome_path: &str, user_data_dir: &Path) -> Option<
     });
     let _ = crate::platform::secure_create_dir_all(staging);
     let mut cmd = Command::new(flatpak);
-    cmd.args(run_args(&export, user_data_dir, &downloads, staging));
+    cmd.args(run_args(&export, user_data_dir, &downloads, staging, xdg));
     Some(cmd)
 }
 
@@ -405,7 +416,8 @@ mod tests {
                 &parsed,
                 Path::new("/state/blade/profiles/sess-42"),
                 Path::new("/state/blade/downloads"),
-                Path::new("/state/blade/uploads/42")
+                Path::new("/state/blade/uploads/42"),
+                None,
             ),
             [
                 "run",
@@ -415,6 +427,30 @@ mod tests {
                 "--filesystem=/state/blade/uploads/42",
                 "org.chromium.Chromium"
             ]
+        );
+        let xdg = super::super::IsolatedXdgData {
+            data_home: PathBuf::from("/state/blade/profiles/sess-42/.blade-xdg-data"),
+            data_dirs: "/home/u/.local/share:/usr/local/share:/usr/share".into(),
+        };
+        assert_eq!(
+            run_args(
+                &parsed,
+                Path::new("/state/blade/profiles/sess-42"),
+                Path::new("/state/blade/downloads"),
+                Path::new("/state/blade/uploads/42"),
+                Some(&xdg),
+            ),
+            [
+                "run",
+                "--user",
+                "--filesystem=/state/blade/profiles/sess-42",
+                "--filesystem=/state/blade/downloads",
+                "--filesystem=/state/blade/uploads/42",
+                "--env=XDG_DATA_HOME=/state/blade/profiles/sess-42/.blade-xdg-data",
+                "--env=XDG_DATA_DIRS=/home/u/.local/share:/usr/local/share:/usr/share",
+                "org.chromium.Chromium"
+            ],
+            "XDG isolation must be passed into the sandbox via --env before the app id"
         );
         assert_eq!(
             parse_export(&system_export, &env).map(|e| e.scope),
@@ -433,7 +469,8 @@ mod tests {
                 &parsed,
                 Path::new("/odd:dir\\x/sess-1"),
                 Path::new("/odd:dir\\x/downloads"),
-                Path::new("/odd:dir\\x/uploads/1")
+                Path::new("/odd:dir\\x/uploads/1"),
+                None,
             )[2..5],
             [
                 "--filesystem=/odd\\:dir\\\\x/sess-1",
@@ -508,6 +545,7 @@ mod tests {
             &data.join("profiles/sess-4242"),
             &data.join("downloads"),
             &staging,
+            None,
         );
         let shared: Vec<PathBuf> = args
             .iter()

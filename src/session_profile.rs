@@ -1489,4 +1489,54 @@ mod ownership_tests {
         drop(reclaimed);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Issue #102: cloning a real profile (or copying a pre-existing template
+    /// into a session dir) must never copy PWA registries/assets or the
+    /// per-session Linux XDG sandbox, while still preserving cookies, storage,
+    /// and preferences.
+    #[test]
+    fn copy_profile_excludes_pwa_registries_and_xdg_sandbox() {
+        let root = std::env::temp_dir().join(format!(
+            "blade-copy-pwa-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("Profile 1/Network")).unwrap();
+        std::fs::create_dir_all(src.join("Profile 1/Sync Data/LevelDB")).unwrap();
+        std::fs::create_dir_all(src.join("Profile 1/Web Applications/_crx_abc")).unwrap();
+        std::fs::create_dir_all(src.join("Profile 1/WebApps")).unwrap();
+        std::fs::create_dir_all(src.join(".blade-xdg-data/applications")).unwrap();
+        std::fs::write(src.join("Profile 1/Network/Cookies"), b"cookie-db").unwrap();
+        std::fs::write(src.join("Profile 1/Preferences"), b"{}").unwrap();
+        std::fs::write(src.join("Profile 1/PreferredApps"), b"{}").unwrap();
+        std::fs::write(src.join("Profile 1/Sync Data/LevelDB/000001.ldb"), b"pwa").unwrap();
+        std::fs::write(
+            src.join("Profile 1/Web Applications/_crx_abc/manifest.json"),
+            b"{}",
+        )
+        .unwrap();
+        std::fs::write(src.join("Profile 1/WebApps/000001.ldb"), b"pwa").unwrap();
+        std::fs::write(
+            src.join(".blade-xdg-data/applications/chrome-abc-Profile_1.desktop"),
+            b"[Desktop Entry]",
+        )
+        .unwrap();
+
+        let report = copy_profile_ex_report(&src, &dst, &[]);
+        assert!(report.copied_cookies, "cookies must still be copied");
+        assert!(dst.join("Profile 1/Network/Cookies").is_file());
+        assert!(dst.join("Profile 1/Preferences").is_file());
+        assert!(!dst.join("Profile 1/Sync Data").exists());
+        assert!(!dst.join("Profile 1/Web Applications").exists());
+        assert!(!dst.join("Profile 1/WebApps").exists());
+        assert!(!dst.join("Profile 1/PreferredApps").exists());
+        assert!(!dst.join(".blade-xdg-data").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

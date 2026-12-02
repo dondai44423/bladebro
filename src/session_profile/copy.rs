@@ -56,7 +56,20 @@ const SKIP_ON_COPY: &[&str] = &[
     "MEIPreload",
     "hyphen-data",
     "Snapshots",
+    // Installed web-app (PWA) registries, manifests, and OS-integration state
+    // (issue #102): copying these into a throwaway clone `--user-data-dir`
+    // causes Chromium to see the user's PWAs and regenerate their OS launchers
+    // (`.desktop` files on Linux, App Shims on macOS, Start-Menu shortcuts on
+    // Windows) pointing at the ephemeral `sess-<pid>` path, breaking them after
+    // session cleanup. Skipping them here protects all OSes and purges them
+    // even from pre-existing templates on the next session copy.
     "Sync Data",
+    "Web Applications",
+    "WebApps",
+    "PreferredApps",
+    // Per-session Linux XDG_DATA_HOME sandbox created inside owned session dirs
+    // (never copied into templates or synced back).
+    ".blade-xdg-data",
     "PersistentOriginTrials",
     "Shared Dictionary",
     "Segmentation Platform",

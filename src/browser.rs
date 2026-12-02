@@ -70,6 +70,89 @@ fn browser_temp_env(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Per-session Linux XDG data isolation for non-user-root browser launches
+/// (`rb clone` and the agent lane; never `rb mode profile`, whose `--user-data-dir`
+/// IS the user's real profile root).
+///
+/// Chromium's `web_app_shortcut_linux.cc` writes `.desktop` launchers and
+/// `icons/hicolor/*/apps/chrome-*.png` into `$XDG_DATA_HOME` using filenames
+/// keyed only by `<app-id>-<profile-dir>` (no user-data-dir component), and
+/// embeds the running `--user-data-dir` in `Exec=`. Redirecting `XDG_DATA_HOME`
+/// into `<user_data_dir>/.blade-xdg-data` traps any desktop/icon/mime writes
+/// inside the throwaway session dir while keeping read access to user fonts
+/// (`fonts` symlink for fontconfig's `<dir prefix="xdg">fonts</dir>`) and
+/// themes/icons (`XDG_DATA_DIRS` prepended with the real `XDG_DATA_HOME`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct IsolatedXdgData {
+    pub(super) data_home: std::path::PathBuf,
+    pub(super) data_dirs: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn prepare_isolated_xdg_data_home(
+    user_data_dir: &std::path::Path,
+    link_fonts: bool,
+) -> Option<IsolatedXdgData> {
+    prepare_isolated_xdg_data_home_with(
+        user_data_dir,
+        &platform::home_dir(),
+        &|k| std::env::var(k).ok(),
+        link_fonts,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn prepare_isolated_xdg_data_home_with(
+    user_data_dir: &std::path::Path,
+    home: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    link_fonts: bool,
+) -> Option<IsolatedXdgData> {
+    let scratch = user_data_dir.join(".blade-xdg-data");
+    platform::secure_create_dir_all(&scratch).ok()?;
+    let _ = platform::secure_create_dir_all(&scratch.join("applications"));
+
+    let real_data_home = env("XDG_DATA_HOME")
+        .filter(|v| !v.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local").join("share"));
+
+    // Preserve user-installed fonts (`~/.local/share/fonts`): fontconfig's
+    // `<dir prefix="xdg">fonts</dir>` reads `$XDG_DATA_HOME/fonts` directly,
+    // not `XDG_DATA_DIRS`. Never symlink `applications` or `icons` (those are
+    // the write sinks this sandbox isolates).
+    if link_fonts {
+        let src_fonts = real_data_home.join("fonts");
+        let dst_fonts = scratch.join("fonts");
+        if src_fonts.is_dir() && std::fs::symlink_metadata(&dst_fonts).is_err() {
+            let _ = std::os::unix::fs::symlink(&src_fonts, &dst_fonts);
+        }
+    }
+
+    // Prepend the real XDG_DATA_HOME to XDG_DATA_DIRS so GTK/Qt/Chromium read
+    // lookups (icon themes, cursors, MIME database) still find user data while
+    // all writes go to the throwaway `XDG_DATA_HOME`.
+    let existing_dirs = env("XDG_DATA_DIRS")
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    let real_str = real_data_home.to_string_lossy();
+    let data_dirs = if existing_dirs
+        .split(':')
+        .any(|entry| entry == real_str.as_ref())
+    {
+        existing_dirs
+    } else {
+        format!("{real_str}:{existing_dirs}")
+    };
+
+    Some(IsolatedXdgData {
+        data_home: scratch,
+        data_dirs,
+    })
+}
+
 /// A launched Chrome process + virtual display + session
 /// profile. Chrome killed on Drop; the session profile is
 /// synced back to the template and removed on explicit
@@ -465,5 +548,99 @@ mod cleanup_tests {
             profile_removed,
             "the failed attempt's profile must be removed"
         );
+    }
+
+    /// Issue #102: owned throwaway profiles must isolate XDG_DATA_HOME into
+    /// `<user_data_dir>/.blade-xdg-data` (mode 0700) so Chromium cannot
+    /// overwrite the user's real `.desktop` launchers or icons, while still
+    /// exposing user fonts (`fonts` symlink) and read-only XDG_DATA_DIRS — and
+    /// removing the session dir must never touch the user's real fonts.
+    #[test]
+    fn xdg_data_isolation_preserves_fonts_and_data_dirs_without_touching_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "blade-xdg-iso-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let real_share = home.join(".local/share");
+        let real_fonts = real_share.join("fonts");
+        let real_apps = real_share.join("applications");
+        std::fs::create_dir_all(&real_fonts).unwrap();
+        std::fs::create_dir_all(&real_apps).unwrap();
+        let font_file = real_fonts.join("CustomEmoji.ttf");
+        std::fs::write(&font_file, b"font-bytes").unwrap();
+        let sess = root.join("sess-123");
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let env_empty = |_k: &str| None;
+        let iso = prepare_isolated_xdg_data_home_with(&sess, &home, &env_empty, true)
+            .expect("isolated xdg");
+        assert_eq!(iso.data_home, sess.join(".blade-xdg-data"));
+        assert!(iso.data_home.join("applications").is_dir());
+        assert_eq!(
+            std::fs::metadata(&iso.data_home)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read_link(iso.data_home.join("fonts")).unwrap(),
+            real_fonts,
+            "user fonts must remain visible to fontconfig"
+        );
+        assert!(
+            std::fs::symlink_metadata(iso.data_home.join("applications"))
+                .unwrap()
+                .file_type()
+                .is_dir(),
+            "applications must be a private directory, never symlinked to host"
+        );
+        assert!(
+            !iso.data_home.join("icons").exists(),
+            "icons must never symlink to host"
+        );
+        assert_eq!(
+            iso.data_dirs,
+            format!("{}:/usr/local/share:/usr/share", real_share.display())
+        );
+
+        // Existing XDG_DATA_DIRS already containing the real data home must not duplicate it.
+        let custom_xdg = root.join("custom-xdg");
+        std::fs::create_dir_all(&custom_xdg).unwrap();
+        let custom_str = custom_xdg.display().to_string();
+        let env_custom = |k: &str| match k {
+            "XDG_DATA_HOME" => Some(custom_str.clone()),
+            "XDG_DATA_DIRS" => Some(format!("{custom_str}:/usr/share")),
+            _ => None,
+        };
+        let iso2 = prepare_isolated_xdg_data_home_with(&sess, &home, &env_custom, false)
+            .expect("custom xdg");
+        assert_eq!(iso2.data_dirs, format!("{custom_str}:/usr/share"));
+
+        // Relative XDG_DATA_HOME is ignored per XDG spec.
+        let env_rel = |k: &str| match k {
+            "XDG_DATA_HOME" => Some("relative/share".into()),
+            _ => None,
+        };
+        let iso3 = prepare_isolated_xdg_data_home_with(&sess, &home, &env_rel, false)
+            .expect("relative fallback");
+        assert!(iso3
+            .data_dirs
+            .starts_with(&format!("{}:", real_share.display())));
+
+        // Cleaning up the session dir must remove the symlink, never the host font files.
+        std::fs::remove_dir_all(&sess).unwrap();
+        assert!(
+            font_file.is_file(),
+            "removing session dir must never follow the fonts symlink into host ~/.local/share/fonts"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

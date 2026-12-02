@@ -254,7 +254,7 @@ impl Browser {
         let mode_str = "headful";
         eprintln!("[bladebro] launching Chrome from {chrome_path} on port {port} ({mode_str})");
 
-        let mut cmd = browser_command(&chrome_path, &user_data_dir);
+        let mut cmd = browser_command(&chrome_path, &user_data_dir, true);
         browser_temp_env(&mut cmd);
         // G11: bounded startup-stderr capture — a failed launch must be
         // diagnosable instead of guessed at (the runner investigation lost
@@ -464,6 +464,11 @@ impl Browser {
                 }
             }
         }
+        // Only owned throwaway profiles (`rb clone`) isolate XDG_DATA_HOME so
+        // Chromium cannot overwrite the user's real `.desktop` launchers with
+        // an ephemeral `sess-<pid>` path (issue #102). `rb mode profile` runs
+        // on the user's real root, where `--user-data-dir` stays valid.
+        let isolate_xdg = profile.is_owned();
         let mut profile_guard = ProfileDropGuard(Some(profile));
 
         let mut last_err = None;
@@ -504,7 +509,7 @@ impl Browser {
             // Use `browser_command` so Flatpak exports run via `flatpak run`
             // with `user_data_dir`, downloads, and upload staging shared into
             // the sandbox (native binaries execute directly as before).
-            let mut cmd = browser_command(&binary_str, &user_data_dir);
+            let mut cmd = browser_command(&binary_str, &user_data_dir, isolate_xdg);
             browser_temp_env(&mut cmd);
             // BLADE_RB_DEBUG=1 inherits stderr directly; otherwise capture
             // bounded startup stderr so failures include the real browser error.
@@ -780,16 +785,51 @@ pub(super) fn is_flatpak_browser(_chrome_path: &str) -> bool {
     false
 }
 
-/// `flatpak run` with the session profile shared into the sandbox — run
-/// as-is, Chrome would use a sandbox-private profile that vanishes on exit.
-pub(super) fn browser_command(chrome_path: &str, user_data_dir: &std::path::Path) -> Command {
+/// Build the browser child `Command`: Flatpak exports run via `flatpak run`
+/// with the session profile shared into the sandbox, and Linux launches on
+/// non-user-root profiles (`isolate_xdg = true`) isolate `XDG_DATA_HOME` into
+/// `<user_data_dir>/.blade-xdg-data` so Chromium cannot overwrite the user's
+/// `.desktop` web-app launchers or icons (issue #102).
+pub(super) fn browser_command(
+    chrome_path: &str,
+    user_data_dir: &std::path::Path,
+    isolate_xdg: bool,
+) -> Command {
     #[cfg(target_os = "linux")]
-    if let Some(cmd) = super::flatpak::launch_command(chrome_path, user_data_dir) {
-        return cmd;
+    {
+        let flatpak = is_flatpak_browser(chrome_path);
+        let xdg = if isolate_xdg {
+            super::prepare_isolated_xdg_data_home(user_data_dir, !flatpak)
+        } else {
+            None
+        };
+        if let Some(cmd) = super::flatpak::launch_command(chrome_path, user_data_dir, xdg.as_ref())
+        {
+            return cmd;
+        }
+        let mut cmd = Command::new(chrome_path);
+        if let Some(xdg) = xdg {
+            cmd.env("XDG_DATA_HOME", &xdg.data_home)
+                .env("XDG_DATA_DIRS", &xdg.data_dirs);
+        }
+        cmd
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = user_data_dir;
-    Command::new(chrome_path)
+    #[cfg(target_os = "android")]
+    {
+        let mut cmd = Command::new(chrome_path);
+        if isolate_xdg {
+            if let Some(xdg) = super::prepare_isolated_xdg_data_home(user_data_dir, true) {
+                cmd.env("XDG_DATA_HOME", &xdg.data_home)
+                    .env("XDG_DATA_DIRS", &xdg.data_dirs);
+            }
+        }
+        cmd
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (user_data_dir, isolate_xdg);
+        Command::new(chrome_path)
+    }
 }
 
 /// S15: warn when no emoji font is installed. Kasada/Akamai render emoji on
