@@ -76,7 +76,7 @@ bladebro state open-tab https://example.com
 bladebro state compress status
 ```
 
-Named sessions save cookies and storage. Return to the saved origin before loading, then reload as needed. Cookie and storage reads keep full values, using artifacts for large results. Treat browser profiles, named sessions, and artifacts as private. An empty string is a valid explicit value for a storage write.
+Named sessions save cookies and storage. Return to the saved origin before loading, then reload as needed. Cookie and storage reads keep full values, using artifacts for large results. Passing a bare domain to `state cookies` (for example `bladebro state cookies example.edu` or MCP `domain: "example.edu"`) reads browser-wide cookies for that domain, its subdomains, and matching wildcard parent cookies; passing a full URL (`https://...`) reads cookies sent to that URL; omitting both reads the current page's cookies. Treat browser profiles, named sessions, and artifacts as private. An empty string is a valid explicit value for a storage write.
 
 ## Run
 

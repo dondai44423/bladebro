@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Consistent `state cookies` domain vs. URL filtering across CLI and MCP (#107)**:
+  - Bare domains passed to `bladebro state cookies example.edu` (or MCP `state(op="cookies", url="example.edu")` / `domain="example.edu"`) now read the browser-wide cookie store and match the domain, its subdomains, and RFC 6265 wildcard parent cookies (`.example.edu` applies to `portal.example.edu`, while host-only `example.edu` does not).
+  - Full URLs (`https://portal.example.edu/app`, `host/path`, `localhost:8080`) continue to query cookies sent to that exact URL.
+- **Unambiguous browser context identity & live MCP clone refresh (#107)**:
+  - MCP launch and drift-relaunch notes now report the exact resolved real-browser mode (`attach`, `profile`, or `clone` with short generation tag) instead of telling agents a disk clone is "the user's own browser", and explicitly state that disk-flushed logins carry over while memory-only session/SSO cookies from a running browser stay in RAM.
+  - `bladebro rb refresh` now works cleanly while a live MCP session is open: it stops the CLI daemon, atomically replaces the clone template under the template lock with a new `.blade-import` generation, reports `generation` and `live_sessions_will_relaunch` (so running MCP sessions automatically relaunch onto the fresh clone on their next tool call while discarding stale sync-back), and keeps `rb forget` refusing while any clone session is live.
+  - `bladebro rb status --json` now exposes `context` (`isolated_agent` | `existing_browser` | `separate_clone`), `clone_generation`, `clone_imported_at`, `live_clone_sessions`, and `daemon_running`.
+- **SQLite WAL/SHM profile-copy safety & template locking (#107)**:
+  - Profile cloning now skips volatile SQLite `-shm` shared-memory index files, copies main database files before `-wal`/`-journal` sidecars, includes `Cookies-wal` bytes in clone staleness detection, and serializes `SessionProfile::create_real()` against concurrent template imports under `.template.guard`.
+- **Documentation & help clarity for `BLADE_IDLE_TIMEOUT` vs. MCP stdio lifetime (#103)**:
+  - Clarified in `docs/configuration.md` and `bladebro help` that `BLADE_IDLE_TIMEOUT` shuts down only an eligible owned Chrome instance (relaunched on the next browser tool call), whereas the `bladebro mcp` stdio server remains alive until its client closes stdin (EOF).
+
+### Dependencies
+- Bumped `tokio` (`1.54.1` → `1.54.2`, #104), `serde` (`1.0.229` → `1.0.230`, #105), and `serde_json` (`1.0.154` → `1.0.157`, #106).
+
 ## [4.9.1] - 2026-12-03
 
 ### Fixed

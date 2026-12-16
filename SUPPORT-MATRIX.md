@@ -1,6 +1,6 @@
 # Support Matrix
 
-Current verification coverage by platform, browser engine, and runnable instrument. Current release: `4.9.1` (verified locally on Arch Linux x86_64 with Chromium `158.0.8127.88` and pinned `rustc 1.100.0`).
+Current verification coverage by platform, browser engine, and runnable instrument. Current release: `4.9.2` (verified locally on Arch Linux x86_64 with Chromium `159.0.8154.58` and pinned `rustc 1.100.0`).
 
 ## Platforms
 
@@ -17,7 +17,7 @@ Current verification coverage by platform, browser engine, and runnable instrume
 
 | Engine | Verified scope |
 |---|---|
-| Chromium `158` (Arch Linux x86_64) | Full local verification floor (`audit`, `diff_oracle` agent + real lanes, `qol_probe`, `lane_matrix`, `gap44`, `reliability_probe`) |
+| Chromium `159` (Arch Linux x86_64) | Full local verification floor (`audit`, `diff_oracle` agent + real lanes, `qol_probe`, `lane_matrix`, `gap44`, `reliability_probe`) |
 | Google Chrome Stable (Ubuntu CI) | Parallel `probes.yml` browser jobs (`audit`, `oracle`, `qol`, `lanes`, `gap44`, `reliability`) |
 | Flatpak `org.chromium.Chromium` (`1.18.4` x86_64) | Discovery, sandboxed launch, host persistence, upload staging, download, and teardown verified on Linux x86_64 |
 | Chromium forks (Brave, Helium, Arc, Edge, Vivaldi, Opera, Opera GX, Thorium, Ungoogled Chromium) | Discovery, wrapper/AppImage PID ownership, and clone unit/integration fixtures (`tools/rb_live/helium.py` available for manual Helium runs) |

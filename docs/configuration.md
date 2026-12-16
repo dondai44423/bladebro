@@ -43,7 +43,7 @@ Embedded `user:pass@` credentials are refused at launch. Use an endpoint you can
 | `BLADE_NO_COMPRESS=1` | Disable automatic output pruning. |
 | `BLADE_PLAIN=1` | Suppress ANSI styling in CLI output. |
 | `BLADE_CMD_TIMEOUT` | Daemon response timeout in seconds, default 300. |
-| `BLADE_IDLE_TIMEOUT` | Owned daemon idle timeout in seconds, default 600. |
+| `BLADE_IDLE_TIMEOUT` | Seconds of inactivity before an eligible owned **browser** closes (`0` disables; default `600`; skipped on the real-browser lane unless `rb idle-shutdown on`). Does **not** exit the `bladebro` CLI daemon (`bladebro stop` exits it) or a `bladebro mcp` stdio server (closing the client's stdio transport exits it). |
 | `BLADE_NO_UPDATE_CHECK=1` | Skip update checks. |
 | `BLADE_TRANSPORT=pipe` | Select the optional MCP DevTools pipe. Default is WebSocket. |
 | `BLADE_CHROME_FLAGS` | Extra launch flags, parsed as shell-style arguments. |
@@ -60,6 +60,7 @@ Advanced compatibility settings include `BLADE_GPU`, `BLADE_WEBGL`, `BLADE_MEDIA
 | Flatpak browser has no access to uploads | Use a detected Flatpak export rather than a wrapper around it. On the agent lane, the driver stages uploads into a shared per-process directory and verifies delivery in-page. The desktop D-Bus and portal must be available. |
 | CLI still uses old flags or binary | Run `bladebro stop`, then start the command again. Restart an existing MCP host process separately. |
 | A browser you started stays open after the server exits | External attach leaves shutdown to the caller. |
+| Multiple idle `bladebro` processes exist with no Chrome running | Normal when multiple MCP client sessions are open after `BLADE_IDLE_TIMEOUT` has closed Chrome. Each `bladebro mcp` process lives until its client closes stdio (EOF); calling a browser tool (such as `state tabs`) will relaunch Chrome on demand. |
 | A download or read produced a file path | The file belongs to the Bladebro host. Use tool artifact paging when the caller cannot access that filesystem. |
 
 When no native Linux browser is found, discovery can use an installed Chromium-family Flatpak export. The supported agent-lane launch shares the owned profile and downloads directory with the sandbox. Local runtime coverage varies by host. [Support matrix](../SUPPORT-MATRIX.md).

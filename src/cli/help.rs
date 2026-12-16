@@ -89,7 +89,7 @@ EXIT CODES
 ENVIRONMENT
   BLADE_HOME           isolate everything (daemon, Chrome, sessions, knowledge) in a directory
   BLADE_CMD_TIMEOUT    client wait for a daemon response, seconds (default 300)
-  BLADE_IDLE_TIMEOUT   daemon idle before Chrome shuts down, seconds (default 600)
+  BLADE_IDLE_TIMEOUT   idle seconds before owned Chrome closes (default 600; keeps daemon/MCP alive)
   BLADE_NO_COMPRESS=1  disable response compression
   BLADE_NO_ACTIVATE=1  never raise the browser window on input, navigation, or tab ops
   BLADE_LANE           real|agent — force the real-browser lane for this process
@@ -313,7 +313,10 @@ fn command_help_json(cmd: &str) -> Option<Value> {
                 "bladebro state block images,fonts",
                 "bladebro state compress off"
             ],
-            "notes": ["save/load persists cookies+storage; navigate to the saved origin before load, then reload"]
+            "notes": [
+                "cookies: bare domain (example.com) reads browser-wide cookies for that domain + subdomains; full URL (https://...) reads cookies sent to that URL; omit both for the current page",
+                "save/load persists cookies+storage; navigate to the saved origin before load, then reload"
+            ]
         }),
         "run" => json!({
             "usage": "bladebro run '<json-steps>' | @file | -",
@@ -385,10 +388,10 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             ],
             "notes": [
                 "real-browser lane: the agent drives YOUR Chromium-family browser (your profile data, your display) with zero page patches; the driver-side stack (perception, LPM, refs, adapters, token efficiency, biometrics) is unchanged",
-                "mechanisms: clone (default — imported copy that auto-refreshes whenever your source profile has newer logins/state; your browser may stay open), profile (your live profile — close the browser first), attach (a running browser exposing a debug endpoint, incl. fixed-port Linux discovery and Chrome 144+ chrome://inspect#remote-debugging); auto = attach if a live endpoint is reachable, else clone",
+                "mechanisms: clone (default — separate Bladebro-owned copy that auto-refreshes when source profile disk state updates; browser may stay open; carries disk-flushed logins, while memory-only SSO/session cookies stay in the running browser's RAM), profile (user's live profile — close browser first), attach (user's existing running browser via debug endpoint, incl. fixed-port Linux discovery and Chrome 144+ chrome://inspect#remote-debugging); auto = attach if a live endpoint is reachable, else clone",
                 "attach caveat (measured, Chrome 151): an ephemeral `--remote-debugging-port=0` arm — and Chrome's approval flow — makes Chrome itself report navigator.webdriver=true; arm a FIXED port for a false reading (the lane never masks Chrome's own value)",
-                "every surface picks a switch or refreshed clone up at its next action — the CLI daemon restarts immediately; a running MCP session switches its browser on the next call (owned browsers relaunch; an attached browser is detached, not closed)",
-                "`rb pause` refuses input, navigation, history, downloads, collecting and tab operations (reads, waits and eval stay available); `rb forget` wipes the imported copy; `rb refresh` forces a fresh re-import; `rb use --binary` supports custom/nix/AppImage/Flatpak binaries"
+                "every surface picks a switch or `rb refresh` up at its next action — the CLI daemon restarts immediately; a running MCP session detects the new clone generation and relaunches on its next call (an attached browser is detached, not closed)",
+                "`rb status --json` exposes `context` (isolated_agent | existing_browser | separate_clone), `effective_mode`, `clone_generation`, and `live_clone_sessions`; `rb pause` refuses input/navigation/downloads/collecting/tab ops; `rb forget` wipes the clone (refuses while a clone session is live); `rb use --binary` supports custom/nix/AppImage/Flatpak binaries"
             ]
         }),
         "hermes" => json!({
@@ -404,7 +407,8 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             "notes": [
                 "MCP server on stdio — the integration surface for AI agents (Claude, Cursor, opencode, pi)",
                 "client config: {\"command\":\"bladebro\",\"args\":[\"mcp\"]}",
-                "drives Chrome over WebSocket by default (navigator.webdriver stays false natively — zero page patches); BLADE_TRANSPORT=pipe opts into the zero-port pipe transport instead"
+                "drives Chrome over WebSocket by default (navigator.webdriver stays false natively — zero page patches); BLADE_TRANSPORT=pipe opts into the zero-port pipe transport instead",
+                "BLADE_IDLE_TIMEOUT closes only an eligible owned Chrome instance (next browser tool call relaunches it); the stdio MCP process itself stays alive until the client closes stdin (EOF)"
             ]
         }),
         "audit" => json!({
@@ -528,7 +532,7 @@ pub fn help_json(cmd: Option<&str>) -> Result<String> {
         "env": {
             "BLADE_HOME": "isolate daemon/Chrome/sessions/knowledge in a directory",
             "BLADE_CMD_TIMEOUT": "client wait for a daemon response, seconds (default 300)",
-            "BLADE_IDLE_TIMEOUT": "daemon idle before Chrome shuts down, seconds (default 600)",
+            "BLADE_IDLE_TIMEOUT": "idle seconds before owned Chrome closes (default 600; 0 disables; daemon/MCP process stays alive until stop/EOF)",
             "BLADE_NO_COMPRESS": "set 1 to disable response compression",
             "BLADE_NO_ACTIVATE": "set 1 to keep Bladebro from raising the browser window on input, navigation, or tab ops (open-tab opens in the background)",
             "BLADE_LANE": "real|agent — force the real-browser lane for this process",
@@ -818,21 +822,27 @@ page-injection layer switches OFF entirely (a real environment needs no
 masks; truth has no tells to catch). Everything driver-side still runs:
 perception, refs, adapters, token efficiency, biometrics + idle hum.
 
-Mechanisms: clone (default — imports your profile and automatically refreshes
-whenever your real browser has newer logins/cookies/storage; your browser may
-stay open; the source is never written to), profile (launches on your live
-profile — close the browser first; branded Google Chrome 136+ refuses CDP
-on the default dir, so use clone/attach there), attach (drives a running
-browser that already exposes a debug endpoint — fixed-port Linux discovery,
---remote-debugging-port=0, or Chrome 144+ chrome://inspect#remote-debugging
-with per-connection approval). Attach caveat (measured, Chrome 151): an
-ephemeral `--remote-debugging-port=0` arm — and the approval flow — makes
-Chrome itself report navigator.webdriver=true on every page; arm a FIXED
-port for a false reading. The lane never masks Chrome's own value.
+Mechanisms: clone (default — separate Bladebro-managed copy that auto-refreshes
+whenever your source profile writes newer disk state; your browser may stay open
+and the source is never written to; disk-flushed logins carry over, while
+memory-only session/SSO cookies from a running browser stay in RAM — log in once
+inside the clone or use `attach` to share live in-memory sessions), profile
+(launches on your live profile — close the browser first; branded Google Chrome
+136+ refuses CDP on the default dir, so use clone/attach there), attach (drives
+your existing running browser that already exposes a debug endpoint — fixed-port
+Linux discovery, --remote-debugging-port=0, or Chrome 144+
+chrome://inspect#remote-debugging with per-connection approval). Attach caveat
+(measured, Chrome 151): an ephemeral `--remote-debugging-port=0` arm — and the
+approval flow — makes Chrome itself report navigator.webdriver=true on every
+page; arm a FIXED port for a false reading. The lane never masks Chrome's own
+value.
 
-The switch applies to the CLI daemon and to MCP sessions — the daemon
-restarts immediately, and a running MCP relaunches its browser at the next
-call; no host restart is ever needed.
+`rb status --json` reports `context` (`isolated_agent` | `existing_browser` |
+`separate_clone`), `effective_mode`, `clone_generation`, and
+`live_clone_sessions`. Switches and `rb refresh` apply to both CLI and MCP: the
+CLI daemon restarts immediately, and a running MCP session detects the new
+clone generation and relaunches its browser on the next tool call — no host
+restart is needed.
 "#
         }
         "stop" => {
