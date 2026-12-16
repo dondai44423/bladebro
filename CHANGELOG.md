@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.9.2] - 2026-12-17
+
 ### Fixed
 - **Consistent `state cookies` domain vs. URL filtering across CLI and MCP (#107)**:
   - Bare domains passed to `bladebro state cookies example.edu` (or MCP `state(op="cookies", url="example.edu")` / `domain="example.edu"`) now read the browser-wide cookie store and match the domain, its subdomains, and RFC 6265 wildcard parent cookies (`.example.edu` applies to `portal.example.edu`, while host-only `example.edu` does not).
@@ -2383,7 +2385,8 @@ Pre-release. Hardening pass complete, CLI update pending.
 - Fill only handled text fields (auto-detect type)
 - Multi-tab hang (5s timeout on Input events, 3s on Target.getTargets)
 
-[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.9.1...HEAD
+[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.9.2...HEAD
+[4.9.2]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.2
 [4.9.1]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.1
 [4.9.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.0
 [4.8.4]: https://github.com/dondai44423/bladebro/releases/tag/v4.8.4
