@@ -176,10 +176,17 @@ pub(crate) fn parse_state_args(args: &[String]) -> Result<Value> {
             j["name"] = json!(key);
         }
         "cookies" => {
-            // Optional positional URL filters the list to that domain.
-            if j.get("url").is_none() {
-                if let Some(u) = pos.first() {
-                    j["url"] = json!(u);
+            // Optional positional target: a bare domain (`example.edu`,
+            // `.example.edu`) filters browser-wide cookies for that domain and
+            // its subdomains; a full URL (`https://...`, `host/path`,
+            // `localhost:8080`) filters cookies sent to that URL.
+            if j.get("url").is_none() && j.get("domain").is_none() {
+                if let Some(target) = pos.first() {
+                    if crate::state::looks_like_bare_domain(target) {
+                        j["domain"] = json!(target);
+                    } else {
+                        j["url"] = json!(target);
+                    }
                 }
             }
         }

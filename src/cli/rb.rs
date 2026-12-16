@@ -11,10 +11,12 @@ fn rb_row(label: &str, value: &str) -> String {
     crate::ui::kv(label, value, 9)
 }
 
-/// `rb refresh` / `rb forget` must not run under a live clone session (an
-/// MCP server, a second daemon): only the CLI daemon can be stopped from
-/// here, and any other session's exit copies its stale clone back over a
-/// refresh — or its browser keeps running inside a wiped root.
+/// `rb forget` must not run under a live clone session (an MCP server, a
+/// second daemon): wiping `<root>` deletes `profiles/sess-<pid>` under its
+/// open browser. (`rb refresh` is safe under live sessions because
+/// `import_template` swaps `template/` atomically under the template lock with
+/// a new `.blade-import` generation — stale sessions discard their sync-back
+/// on exit and relaunch onto the fresh clone on their next tool call.)
 fn refuse_under_live_clone_sessions(id: &str, sub: &str) -> Result<()> {
     let pids = crate::realbrowser::live_clone_sessions(id);
     if pids.is_empty() {
@@ -22,14 +24,10 @@ fn refuse_under_live_clone_sessions(id: &str, sub: &str) -> Result<()> {
     }
     let owners: Vec<String> = pids.iter().map(|p| format!("pid {p}")).collect();
     Err(crate::error::BladeError::Other(format!(
-        "the `{id}` clone is in use by a running bladebro session ({}) — {} Close that \
-         session (its MCP client, or `bladebro stop`), then retry `bladebro rb {sub}`.",
-        owners.join(", "),
-        if sub == "forget" {
-            "wiping it would delete the profile under its open browser."
-        } else {
-            "its exit would copy the old clone back over the refresh."
-        }
+        "the `{id}` clone is in use by a running bladebro session ({}) — wiping it would \
+         delete the profile under its open browser. Close that session (its MCP client, or \
+         `bladebro stop`), then retry `bladebro rb {sub}`.",
+        owners.join(", ")
     )))
 }
 
@@ -54,6 +52,23 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
         "status" => {
             let paused = rb::input_paused();
             let sel = rb::resolve_selection(&cfg);
+            let eff_mode = sel.as_ref().ok().map(|(_, p)| rb::effective_mode(&cfg, &p.root));
+            let context = rb::context_kind(cfg.enabled, eff_mode);
+            let live_sessions: Vec<u32> = sel
+                .as_ref()
+                .ok()
+                .map(|(s, _)| rb::live_clone_sessions(&s.id))
+                .unwrap_or_default();
+            let daemon_live = {
+                #[cfg(unix)]
+                {
+                    super::daemon_running()
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
             if json_mode {
                 let attach_port = sel.as_ref().ok().and_then(|(_, p)| rb::devtools_port(&p.root));
                 let attach_live = sel
@@ -69,11 +84,20 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     .as_ref()
                     .ok()
                     .and_then(|(_, p)| rb::profile_in_use(&p.root));
+                let clone_generation = sel
+                    .as_ref()
+                    .ok()
+                    .and_then(|(s, _)| rb::template_import_generation(&s.id));
+                let clone_imported_at = sel
+                    .as_ref()
+                    .ok()
+                    .and_then(|(s, _)| rb::template_imported_at(&s.id));
                 let v = serde_json::json!({
                     "ok": true,
                     "enabled": cfg.enabled,
+                    "context": context,
                     "mode": cfg.mode.as_str(),
-                    "effective_mode": sel.as_ref().ok().map(|(_, p)| rb::effective_mode(&cfg, &p.root).as_str()),
+                    "effective_mode": eff_mode.map(|m| m.as_str()),
                     "browser": cfg.browser.clone(),
                     "profile": cfg.profile.clone(),
                     "binary": cfg.binary.clone(),
@@ -86,6 +110,10 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     "browsers_found": rb::discover().iter().map(|b| b.id.clone()).collect::<Vec<_>>(),
                     "template": sel.as_ref().ok().map(|(s, _)| rb::has_template(&s.id)),
                     "template_fresh": template_fresh,
+                    "clone_generation": clone_generation,
+                    "clone_imported_at": clone_imported_at,
+                    "live_clone_sessions": live_sessions,
+                    "daemon_running": daemon_live,
                     "source": sel.as_ref().ok().and_then(|(s, _)| rb::template_source(&s.id)),
                     "source_in_use": source_in_use,
                 });
@@ -128,12 +156,18 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                             ui::smoke(&profile.path.display().to_string())
                         ),
                     ));
+                    let resolved_mode = rb::effective_mode(&cfg, &profile.root);
+                    let mode_label = match resolved_mode {
+                        rb::Mode::Attach => "existing running browser (attach)",
+                        rb::Mode::Profile => "user's live profile",
+                        rb::Mode::Clone | rb::Mode::Auto => "separate Bladebro-managed clone",
+                    };
                     rows.push((
                         "mode",
                         format!(
-                            "{} → {} (now)",
+                            "{} → {} · {mode_label}",
                             cfg.mode.as_str(),
-                            rb::effective_mode(&cfg, &profile.root).as_str()
+                            resolved_mode.as_str()
                         ),
                     ));
                     if let Some(port) = rb::devtools_port_live(&profile.root) {
@@ -156,12 +190,28 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                             } else {
                                 ui::amber("stale — source profile updated (auto-refreshes on `rb on` or next launch)")
                             };
+                            let gen_tag = rb::template_import_generation(&spec.id)
+                                .map(|g| format!(" · gen {}", rb::short_generation(&g)))
+                                .unwrap_or_default();
                             rows.push((
                                 "clone",
-                                format!("{files} files ({}) · {freshness}", rb::human_bytes(bytes)),
+                                format!(
+                                    "{files} files ({}) · {freshness}{gen_tag}",
+                                    rb::human_bytes(bytes)
+                                ),
                             ));
                             if let Some(src) = rb::template_source(&spec.id) {
                                 rows.push(("source", ui::smoke(&src)));
+                            }
+                            if resolved_mode == rb::Mode::Clone {
+                                if let Some(owner) = rb::profile_in_use(&profile.root) {
+                                    rows.push((
+                                        "live",
+                                        ui::smoke(&format!(
+                                            "source browser open ({owner}) — disk-flushed logins copy; memory-only SSO/session cookies stay in RAM"
+                                        )),
+                                    ));
+                                }
                             }
                             let failed = rb::template_failed_critical(&spec.id);
                             if !failed.is_empty() {
@@ -179,6 +229,14 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                             "clone",
                             ui::smoke("not imported yet (first launch imports)"),
                         )),
+                    }
+                    if !live_sessions.is_empty() {
+                        let pids: Vec<String> =
+                            live_sessions.iter().map(|p| format!("pid {p}")).collect();
+                        rows.push((
+                            "sessions",
+                            format!("{} active on clone (relaunch on next call after `rb refresh`)", pids.join(", ")),
+                        ));
                     }
                 }
                 Err(e) => rows.push(("selection", ui::crimson(&e.to_string()))),
@@ -207,12 +265,16 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                 // running MCP/daemon session relaunch onto the new clone on its
                 // next call.
                 let mut refreshed = false;
+                let mut generation: Option<String> = None;
+                let mut live_sessions: Vec<u32> = Vec::new();
                 if let Ok((spec, profile)) = rb::resolve_selection(&cfg) {
                     if rb::effective_mode(&cfg, &profile.root) == rb::Mode::Clone
                         && !rb::template_is_fresh(&spec.id, &profile.root, &profile.key)
                     {
-                        restart_daemon_for_lane().await;
+                        stop_daemon_for_clone_change().await?;
+                        live_sessions = rb::live_clone_sessions(&spec.id);
                         refreshed = rb::ensure_current_import(&spec, &profile)?.is_some();
+                        generation = rb::template_import_generation(&spec.id);
                     }
                 }
                 if json_mode {
@@ -220,6 +282,8 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                         "ok": true,
                         "enabled": true,
                         "refreshed": refreshed,
+                        "generation": generation,
+                        "live_sessions_will_relaunch": live_sessions,
                         "note": if refreshed { "already on (clone refreshed from newer profile)" } else { "already on" }
                     }));
                 } else if refreshed {
@@ -228,6 +292,20 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                         ui::bold("Real-browser lane:"),
                         ui::bold(&ui::green("already ON"))
                     );
+                    if !live_sessions.is_empty() {
+                        let pids: Vec<String> =
+                            live_sessions.iter().map(|p| format!("pid {p}")).collect();
+                        println!(
+                            "{}",
+                            rb_row(
+                                "note",
+                                &format!(
+                                    "running session(s) ({}) will relaunch onto this refreshed clone on their next tool call",
+                                    pids.join(", ")
+                                )
+                            )
+                        );
+                    }
                 } else {
                     println!("{} {}", ui::bold("Real-browser lane:"), ui::bold(&ui::green("already ON")) + " — `bladebro rb status` for details");
                 }
@@ -617,19 +695,24 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
 
         "refresh" => {
             let (spec, profile) = rb::resolve_selection(&cfg)?;
-            if let Some(owner) = rb::profile_in_use(&profile.root) {
+            let source_in_use = rb::profile_in_use(&profile.root);
+            if let Some(owner) = &source_in_use {
                 eprintln!(
-                    "{} note: your browser ({owner}) is open — the copy may miss the last writes \
-                     (the source is never touched).",
+                    "{} note: your browser ({owner}) is open — disk-flushed logins copy (the \
+                     source is never touched), while memory-only session/SSO cookies stay in RAM.",
                     ui::err::dim("[realbrowser]")
                 );
             }
-            // A live clone session syncs back over the template on exit —
-            // that would clobber the fresh import. Stop the daemon (failing
-            // if it does not stop) and refuse while any other session runs.
+            // Stop the CLI daemon (failing if it does not stop) so subsequent
+            // CLI commands launch directly onto the fresh clone. Other live
+            // sessions (e.g. a running MCP server) stay safe: `import_template`
+            // swaps `template/` atomically under the template lock with a new
+            // `.blade-import` generation, stale sessions discard sync-back on
+            // exit, and MCP relaunches onto the new clone on its next call.
             stop_daemon_for_clone_change().await?;
-            refuse_under_live_clone_sessions(&spec.id, "refresh")?;
+            let live_sessions = rb::live_clone_sessions(&spec.id);
             let stats = rb::ensure_import(&spec, &profile)?;
+            let generation = rb::template_import_generation(&spec.id);
             if json_mode {
                 println!("{}", serde_json::json!({
                     "ok": true,
@@ -639,15 +722,36 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     "ms": stats.ms,
                     "copied_cookies": stats.copied_cookies,
                     "failed_critical": stats.failed_critical,
+                    "generation": generation,
+                    "live_sessions_will_relaunch": live_sessions,
+                    "source_in_use": source_in_use,
                 }));
             } else {
+                let gen_part = generation
+                    .as_deref()
+                    .map(|g| format!(", gen {}", rb::short_generation(g)))
+                    .unwrap_or_default();
                 println!(
-                    "clone refreshed from {} ({} files, {} in {}ms)",
+                    "clone refreshed from {} ({} files, {} in {}ms{gen_part})",
                     ui::dim(&profile.path.display().to_string()),
                     stats.files,
                     rb::human_bytes(stats.bytes),
                     stats.ms
                 );
+                if !live_sessions.is_empty() {
+                    let pids: Vec<String> =
+                        live_sessions.iter().map(|p| format!("pid {p}")).collect();
+                    println!(
+                        "{}",
+                        rb_row(
+                            "note",
+                            &format!(
+                                "running session(s) ({}) will relaunch onto this refreshed clone on their next tool call",
+                                pids.join(", ")
+                            )
+                        )
+                    );
+                }
                 if !stats.failed_critical.is_empty() {
                     println!(
                         "{} locked profile file(s) skipped: {} — close {} and run `bladebro rb refresh` again",

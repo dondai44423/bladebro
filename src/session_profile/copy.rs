@@ -162,13 +162,29 @@ fn copy_dir_filtered(
         cut.first.get_or_insert_with(|| src.to_path_buf());
         return;
     }
-    let entries = match std::fs::read_dir(src) {
-        Ok(e) => e,
+    let mut entries: Vec<_> = match std::fs::read_dir(src) {
+        Ok(e) => e.flatten().collect(),
         Err(_) => return,
     };
-    for entry in entries.flatten() {
+    // Safe hot-copy order for SQLite WAL databases (e.g. `Network/Cookies` +
+    // `Network/Cookies-wal` on a running browser): always copy the main DB
+    // file BEFORE its `-wal`/`-journal` sidecar so a concurrent write between
+    // the two copies cannot leave an older WAL paired with a newer main DB.
+    entries.sort_by_key(|e| {
+        let n = e.file_name();
+        let s = n.to_string_lossy();
+        u8::from(s.ends_with("-wal") || s.ends_with("-journal"))
+    });
+    for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
-        if SKIP_ON_COPY.contains(&name.as_str()) || extra_skip.contains(&name.as_str()) {
+        // Skip SQLite `-shm` shared-memory WAL index files: they are volatile
+        // mmap indexes tied to the live process; SQLite cleanly rebuilds them
+        // from the `-wal` file on open, whereas a torn `-shm` copy can cause
+        // WAL index mismatches.
+        if SKIP_ON_COPY.contains(&name.as_str())
+            || extra_skip.contains(&name.as_str())
+            || name.ends_with("-shm")
+        {
             continue;
         }
         let s = entry.path();

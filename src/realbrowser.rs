@@ -70,14 +70,14 @@ pub use self::profiles::{
     same_dir, ProfileInfo,
 };
 pub use self::select::{
-    effective_mode, ensure_current_import, ensure_import, resolve_selection, session_drifted,
-    sole_root_id, validate_binary_override,
+    active_context_note, context_kind, effective_mode, ensure_current_import, ensure_import,
+    resolve_selection, session_drifted, short_generation, sole_root_id, validate_binary_override,
 };
 pub use self::template::{
     forget, has_template, human_bytes, import_template, live_clone_sessions, profile_state_stamp,
     root_for, source_meta_path, template_dir, template_failed_critical, template_import_generation,
-    template_is_fresh, template_matches, template_source, template_stats, ImportStats,
-    ProfileStamp,
+    template_imported_at, template_is_fresh, template_matches, template_source, template_stats,
+    ImportStats, ProfileStamp,
 };
 
 // ── Lane switch ─────────────────────────────────────────────────────────
@@ -804,5 +804,17 @@ mod tests {
             launch_fingerprint_full(None, &attach_cfg, Some("gen-2"), true),
             "attach mode never owns launches so clone gen and audio must not reset it"
         );
+    }
+
+    #[test]
+    fn context_kind_and_short_generation_are_unambiguous() {
+        assert_eq!(context_kind(false, None), "isolated_agent");
+        assert_eq!(context_kind(false, Some(Mode::Clone)), "isolated_agent");
+        assert_eq!(context_kind(true, Some(Mode::Attach)), "existing_browser");
+        assert_eq!(context_kind(true, Some(Mode::Profile)), "existing_browser");
+        assert_eq!(context_kind(true, Some(Mode::Clone)), "separate_clone");
+        assert_eq!(context_kind(true, None), "unknown");
+        assert_eq!(short_generation("1797450000123456-4210"), "123456-4210");
+        assert_eq!(short_generation("short-9"), "short-9");
     }
 }

@@ -409,6 +409,25 @@ impl SessionProfile {
         std::fs::write(dir.join(".blade-owner"), std::process::id().to_string())
             .map_err(|e| BladeError::Other(format!("cannot mark profile ownership: {e}")))?;
         let template = root.join("template");
+        // Serialize against concurrent `import_template` (`rb refresh` / `rb on`)
+        // and sole-survivor `sync_back_impl` so a launching session never copies
+        // a half-swapped template directory.
+        let mut lock = None;
+        for attempt in 0..30 {
+            if let Some(l) = Self::acquire_lock_at(root) {
+                lock = Some(l);
+                break;
+            }
+            if attempt < 29 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        let _lock = lock.ok_or_else(|| {
+            BladeError::Other(
+                "browser clone template is busy (an import or sync is in progress) — retry shortly"
+                    .into(),
+            )
+        })?;
         if template.is_dir() {
             copy_profile(&template, &dir);
         }
@@ -1536,6 +1555,36 @@ mod ownership_tests {
         assert!(!dst.join("Profile 1/WebApps").exists());
         assert!(!dst.join("Profile 1/PreferredApps").exists());
         assert!(!dst.join(".blade-xdg-data").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_profile_preserves_sqlite_wal_and_skips_volatile_shm() {
+        let root = std::env::temp_dir().join(format!(
+            "blade-copy-wal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("Default/Network")).unwrap();
+        std::fs::write(src.join("Default/Network/Cookies"), b"main-db").unwrap();
+        std::fs::write(src.join("Default/Network/Cookies-wal"), b"wal-frames").unwrap();
+        std::fs::write(src.join("Default/Network/Cookies-shm"), b"volatile-shm").unwrap();
+        std::fs::write(src.join("Default/History"), b"history-db").unwrap();
+        std::fs::write(src.join("Default/History-shm"), b"volatile-shm").unwrap();
+
+        let report = copy_profile_ex_report(&src, &dst, &[]);
+        assert!(report.copied_cookies);
+        assert!(dst.join("Default/Network/Cookies").is_file());
+        assert!(dst.join("Default/Network/Cookies-wal").is_file());
+        assert!(!dst.join("Default/Network/Cookies-shm").exists());
+        assert!(dst.join("Default/History").is_file());
+        assert!(!dst.join("Default/History-shm").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

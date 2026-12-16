@@ -423,16 +423,51 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
     }
 }
 
-/// The `cookies` domain filter: the cookie belongs to `filter` or one of
-/// its subdomains.
+/// True when a `state cookies` target is a bare hostname/domain (e.g.
+/// `example.edu`, `.example.edu`, `portal.example.edu`) rather than a URL
+/// with a scheme, path, query, fragment, or port (`https://example.edu`,
+/// `example.edu/app`, `localhost:8080`).
+///
+/// Bare domains filter the browser-wide cookie store by domain + subdomains
+/// (`cookie_in_domain`), while full URLs ask Chrome for cookies sent to that
+/// exact URL (`Network.getCookies { urls }`).
+pub(crate) fn looks_like_bare_domain(target: &str) -> bool {
+    let t = target.trim();
+    !t.is_empty()
+        && !t.contains("://")
+        && !t.contains('/')
+        && !t.contains('?')
+        && !t.contains('#')
+        && !t.contains(':')
+        && !t.chars().any(char::is_whitespace)
+}
+
+/// The `cookies` domain filter: matches cookies owned by `filter` or one of
+/// its subdomains (e.g. `example.edu` matches `.example.edu`, `example.edu`,
+/// `portal.example.edu`), AND wildcard parent cookies that apply to `filter`
+/// per RFC 6265 (e.g. `.example.edu` matches `portal.example.edu`, whereas
+/// host-only `example.edu` does not).
 fn cookie_in_domain(cookie: &Value, filter: &str) -> bool {
-    let filter = filter.trim_start_matches('.').to_ascii_lowercase();
-    let domain = cookie["domain"]
-        .as_str()
-        .unwrap_or_default()
+    let filter = filter
+        .trim()
         .trim_start_matches('.')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    !filter.is_empty() && (domain == filter || domain.ends_with(&format!(".{filter}")))
+    if filter.is_empty() {
+        return false;
+    }
+    let raw_domain = cookie["domain"].as_str().unwrap_or_default().trim();
+    let is_wildcard = raw_domain.starts_with('.');
+    let domain = raw_domain
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() {
+        return false;
+    }
+    domain == filter
+        || domain.ends_with(&format!(".{filter}"))
+        || (is_wildcard && filter.ends_with(&format!(".{domain}")))
 }
 
 /// Domains of the unpartitioned cookies named `name` that Chrome would
@@ -1065,5 +1100,67 @@ mod cookie_jar_tests {
         // Without a domain the page-scoped read is unchanged.
         let out = perform(&cdp, &get_cookies(None)).await.unwrap();
         assert_eq!(out, "page=v domain=127.0.0.1\n");
+    }
+
+    #[test]
+    fn looks_like_bare_domain_distinguishes_domains_from_urls() {
+        for bare in [
+            "example.edu",
+            ".example.edu",
+            "portal.example.edu",
+            "localhost",
+        ] {
+            assert!(looks_like_bare_domain(bare), "{bare} must be a bare domain");
+        }
+        for url in [
+            "",
+            "   ",
+            "https://example.edu",
+            "http://portal.example.edu/app",
+            "example.edu/app",
+            "example.edu?a=1",
+            "example.edu#top",
+            "127.0.0.1:8080",
+            "localhost:3000",
+        ] {
+            assert!(
+                !looks_like_bare_domain(url),
+                "{url} must be treated as URL/non-domain"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cookies_domain_filter_matches_parent_subdomains_and_wildcard_only() {
+        let (cdp, _jar) = fake_jar::start(
+            ORIGIN,
+            vec![
+                cookie("wild", ".example.edu", -1.0),
+                cookie("root_host", "example.edu", -1.0),
+                cookie("portal", "portal.example.edu", -1.0),
+                cookie("lms", "lms.example.edu", -1.0),
+                cookie("other", "notexample.edu", -1.0),
+            ],
+        )
+        .await;
+
+        // Parent bare domain (and leading-dot form) returns parent + all subdomains.
+        for filter in ["example.edu", ".example.edu", "Example.EDU."] {
+            let out = perform(&cdp, &get_cookies(Some(filter))).await.unwrap();
+            let names: Vec<&str> = out.lines().filter_map(|l| l.split('=').next()).collect();
+            assert_eq!(
+                names,
+                ["wild", "root_host", "portal", "lms"],
+                "{filter}: {out}"
+            );
+        }
+
+        // Subdomain filter returns that subdomain AND wildcard `.example.edu`,
+        // but excludes host-only `example.edu` and sibling `lms.example.edu`.
+        let out = perform(&cdp, &get_cookies(Some("portal.example.edu")))
+            .await
+            .unwrap();
+        let names: Vec<&str> = out.lines().filter_map(|l| l.split('=').next()).collect();
+        assert_eq!(names, ["wild", "portal"], "{out}");
     }
 }

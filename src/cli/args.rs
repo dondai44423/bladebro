@@ -701,8 +701,25 @@ mod tests {
 
     #[test]
     fn state_cookies_optional_url_and_block_clear() {
+        // Bare domain positional routes to `domain` (matches parent + subdomains).
         let v = parse_state_args(&a(&["cookies", "example.com"])).unwrap();
-        assert_eq!(v["url"], "example.com");
+        assert_eq!(v["domain"], "example.com");
+        assert!(v.get("url").is_none());
+        let v = parse_state_args(&a(&["cookies", ".example.edu"])).unwrap();
+        assert_eq!(v["domain"], ".example.edu");
+        assert!(v.get("url").is_none());
+        // Full URL / path / host:port positional routes to `url` (exact URL cookies).
+        let v = parse_state_args(&a(&["cookies", "https://portal.example.edu/app"])).unwrap();
+        assert_eq!(v["url"], "https://portal.example.edu/app");
+        assert!(v.get("domain").is_none());
+        let v = parse_state_args(&a(&["cookies", "127.0.0.1:8080"])).unwrap();
+        assert_eq!(v["url"], "127.0.0.1:8080");
+        assert!(v.get("domain").is_none());
+        // Explicit flags always win.
+        let v = parse_state_args(&a(&["cookies", "--url", "https://example.com"])).unwrap();
+        assert_eq!(v["url"], "https://example.com");
+        let v = parse_state_args(&a(&["cookies", "--domain", "example.com"])).unwrap();
+        assert_eq!(v["domain"], "example.com");
         let v = parse_state_args(&a(&["block", "clear"])).unwrap();
         assert_eq!(v["clear"], true);
         let v = parse_state_args(&a(&["block", "images,fonts"])).unwrap();

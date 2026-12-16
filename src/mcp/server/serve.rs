@@ -222,6 +222,7 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                             || page.is_none()
                             || page.as_ref().map(|p| p.is_closed()).unwrap_or(true);
                         if need_launch {
+                            let mut append_real_context = false;
                             if browser.is_some() {
                                 if drifted {
                                     eprintln!(
@@ -232,9 +233,15 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                                     }
                                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                                     relaunch_note = Some(match (lane_switched, crate::realbrowser::real_lane()) {
-                                        (true, true) => "note: the real-browser lane is now ON — Chrome was relaunched as the user's own browser (their profile data; page patches off). Page state reset to about:blank; navigate to continue.".into(),
+                                        (true, true) => {
+                                            append_real_context = true;
+                                            "note: real-browser lane is now ON — Chrome was relaunched (page state reset to about:blank; navigate to continue).".into()
+                                        }
                                         (true, false) => "note: the real-browser lane is now OFF — Chrome was relaunched as the isolated agent browser. Page state reset to about:blank; navigate to continue.".into(),
-                                        (false, true) => "note: real-browser settings or cloned profile updated — Chrome was relaunched with the updated profile/settings. Page state reset to about:blank; navigate to continue.".into(),
+                                        (false, true) => {
+                                            append_real_context = true;
+                                            "note: real-browser settings or cloned profile updated — Chrome was relaunched with the updated profile/settings (page state reset to about:blank; navigate to continue).".into()
+                                        }
                                         (false, false) => "note: browser settings changed (e.g. audio) — Chrome was relaunched with the updated settings. Page state reset to about:blank; navigate to continue.".into(),
                                     });
                                 } else {
@@ -261,7 +268,8 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                                 );
                                 page = None;
                                 relaunch_note = Some(if crate::realbrowser::real_lane() {
-                                    "note: the real-browser lane settings changed — bladebro detached from the attached browser (left running, untouched) and reopened per the current settings. Page state reset to about:blank; navigate to continue.".into()
+                                    append_real_context = true;
+                                    "note: real-browser lane settings changed — bladebro detached from the attached browser (left running, untouched) and reopened per the current settings (page state reset to about:blank; navigate to continue).".into()
                                 } else {
                                     "note: the real-browser lane is now OFF — bladebro detached from the attached browser (left running, untouched) and relaunched as the isolated agent browser. Page state reset to about:blank; navigate to continue.".into()
                                 });
@@ -282,10 +290,16 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                                     browser = new_browser;
                                     page = Some(new_page);
                                     launched = crate::realbrowser::launch_fingerprint();
-                                    if crate::realbrowser::real_lane() && relaunch_note.is_none() {
-                                        relaunch_note = Some(
-                                            "note: real-browser lane — this Chrome is the user's own browser (their profile data; page patches off).".into()
-                                        );
+                                    if crate::realbrowser::real_lane() {
+                                        let ctx_note = crate::realbrowser::active_context_note();
+                                        if append_real_context {
+                                            relaunch_note = Some(match relaunch_note.take() {
+                                                Some(prev) => format!("{prev}\n{ctx_note}"),
+                                                None => ctx_note,
+                                            });
+                                        } else if relaunch_note.is_none() {
+                                            relaunch_note = Some(ctx_note);
+                                        }
                                     }
                                     // Set knowledge base on the new page.
                                     if let Some(ref mut p) = page {

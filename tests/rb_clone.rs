@@ -136,13 +136,22 @@ fn selecting_a_profile_in_another_user_data_root_reimports_the_clone() {
 }
 
 #[test]
-fn refresh_and_forget_refuse_while_a_clone_session_is_live() {
-    // `rb refresh` / `rb forget` only stopped the CLI daemon. A live MCP
-    // server's clone session survived: its exit synced the stale copy back
-    // over the refreshed template, and forget deleted the root under its
-    // running browser. This test process stands in as that live owner.
+fn refresh_bumps_generation_under_live_session_while_forget_still_refuses() {
+    // A live MCP server holds `profiles/sess-<pid>`.
+    // - `rb forget` MUST still refuse because wiping `<root>` deletes `sess-<pid>`
+    //   under the live browser.
+    // - `rb refresh` MUST succeed cleanly without touching `sess-<pid>`: it
+    //   swaps `template/` atomically with a new `.blade-import` generation so
+    //   stale sessions discard sync-back on exit and relaunch onto the fresh
+    //   clone on their next tool call.
     let f = Fixture::new();
+    assert_eq!(f.cli(&["status"])["context"], "isolated_agent");
     f.cli(&["on"]);
+    let st_before = f.cli(&["status"]);
+    assert_eq!(st_before["context"], "separate_clone");
+    let gen_before = st_before["clone_generation"].as_str().unwrap().to_string();
+    assert!(!gen_before.is_empty());
+
     let root = f.rb_root();
     std::fs::write(root.join("template/Default/agent-state"), "kept").unwrap();
     let me = std::process::id();
@@ -150,20 +159,38 @@ fn refresh_and_forget_refuse_while_a_clone_session_is_live() {
     std::fs::create_dir_all(&sess).unwrap();
     std::fs::write(sess.join(".blade-owner"), me.to_string()).unwrap();
 
-    for sub in ["refresh", "forget"] {
-        let text = f.refused(&[sub]);
-        assert!(text.contains(&format!("pid {me}")), "{sub}: {text}");
-        assert!(
-            root.join("template/Default/agent-state").is_file(),
-            "{sub} touched the clone under a live session"
-        );
-        assert!(sess.is_dir(), "{sub} removed a live session dir");
-    }
+    // `rb status` exposes the live clone session.
+    let st_live = f.cli(&["status"]);
+    assert_eq!(st_live["live_clone_sessions"], serde_json::json!([me]));
 
-    // Once that session is gone both work again.
-    std::fs::remove_dir_all(&sess).unwrap();
-    assert_eq!(f.cli(&["refresh"])["ok"], true);
+    // `rb forget` still refuses while the session is live.
+    let text = f.refused(&["forget"]);
+    assert!(text.contains(&format!("pid {me}")), "forget: {text}");
+    assert!(
+        root.join("template/Default/agent-state").is_file(),
+        "forget touched the clone under a live session"
+    );
+    assert!(sess.is_dir(), "forget removed a live session dir");
+
+    // `rb refresh` succeeds cleanly, bumps generation, reports the live session,
+    // and leaves `sess-<pid>` untouched.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let refreshed = f.cli(&["refresh"]);
+    assert_eq!(refreshed["ok"], true);
+    assert_eq!(
+        refreshed["live_sessions_will_relaunch"],
+        serde_json::json!([me])
+    );
+    let gen_after = refreshed["generation"].as_str().unwrap().to_string();
+    assert_ne!(
+        gen_after, gen_before,
+        "refresh must advance clone generation so MCP relaunches"
+    );
     assert!(!root.join("template/Default/agent-state").exists());
+    assert!(sess.is_dir(), "refresh must never touch a live session dir");
+
+    // Once that session exits, `rb forget` works again.
+    std::fs::remove_dir_all(&sess).unwrap();
     assert_eq!(f.cli(&["forget"])["removed"], true);
     assert!(!root.exists());
 }
@@ -235,6 +262,15 @@ fn stale_clone_auto_refreshes_when_source_cookies_update() {
     assert_eq!(
         std::fs::read_to_string(f.rb_root().join("template/Default/Cookies")).unwrap(),
         "logged-in-x-auth-token-and-ct0-cookies"
+    );
+
+    // Uncheckpointed SQLite WAL writes (`Cookies-wal`) must also mark stale.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(src_default.join("Cookies-wal"), "new-wal-cookie-frame").unwrap();
+    assert_eq!(
+        f.cli(&["status"])["template_fresh"],
+        false,
+        "status must report stale clone after source Cookies-wal write"
     );
 }
 

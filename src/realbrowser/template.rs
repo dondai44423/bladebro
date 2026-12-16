@@ -99,10 +99,27 @@ pub fn profile_state_stamp(profile_dir: &Path) -> ProfileStamp {
             max_mtime_ns = ns;
         }
     }
-    let cookies_bytes = std::fs::metadata(profile_dir.join("Network").join("Cookies"))
-        .or_else(|_| std::fs::metadata(profile_dir.join("Cookies")))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    // Sum main DB + WAL bytes so uncheckpointed cookie writes in a running
+    // browser's WAL file also invalidate the freshness stamp.
+    let cookies_bytes = {
+        let net_main = std::fs::metadata(profile_dir.join("Network").join("Cookies"))
+            .map(|m| m.len())
+            .ok();
+        let net_wal = std::fs::metadata(profile_dir.join("Network").join("Cookies-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Some(main_len) = net_main {
+            main_len.saturating_add(net_wal)
+        } else {
+            let root_main = std::fs::metadata(profile_dir.join("Cookies"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let root_wal = std::fs::metadata(profile_dir.join("Cookies-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            root_main.saturating_add(root_wal)
+        }
+    };
     ProfileStamp {
         max_mtime_ns,
         cookies_bytes,
@@ -300,6 +317,13 @@ pub fn template_source(id: &str) -> Option<String> {
     let txt = std::fs::read_to_string(source_meta_path(id)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
     v.get("source").and_then(|s| s.as_str()).map(String::from)
+}
+
+/// Unix timestamp (seconds) of the last clone import, for `rb status`.
+pub fn template_imported_at(id: &str) -> Option<u64> {
+    let txt = std::fs::read_to_string(source_meta_path(id)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    v.get("imported_at").and_then(|s| s.as_u64())
 }
 
 /// True when the clone template for `id` exists AND was imported from the

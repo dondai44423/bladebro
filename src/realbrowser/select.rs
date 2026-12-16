@@ -343,14 +343,88 @@ pub fn ensure_current_import(
     ensure_import(spec, profile).map(Some)
 }
 
+/// Compact display form of a clone `.blade-import` generation tag
+/// (`<nanos>-<pid>` → last 6 digits of nanos + `-<pid>`).
+pub fn short_generation(gen: &str) -> String {
+    let trimmed = gen.trim();
+    if let Some((head, tail)) = trimmed.split_once('-') {
+        let short_head = if head.len() > 6 {
+            &head[head.len() - 6..]
+        } else {
+            head
+        };
+        format!("{short_head}-{tail}")
+    } else if trimmed.len() > 12 {
+        trimmed[trimmed.len() - 12..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Unambiguous high-level browser context kind for diagnostics & JSON status:
+/// - `"isolated_agent"`: default Bladebro-owned isolated browser (`rb` off)
+/// - `"existing_browser"`: user's live running browser (`attach`) or live profile (`profile`)
+/// - `"separate_clone"`: Bladebro-managed copy of the user's profile (`clone`)
+pub fn context_kind(enabled: bool, effective: Option<Mode>) -> &'static str {
+    if !enabled {
+        return "isolated_agent";
+    }
+    match effective {
+        Some(Mode::Attach | Mode::Profile) => "existing_browser",
+        Some(Mode::Clone) => "separate_clone",
+        _ => "unknown",
+    }
+}
+
+/// Format the one-line MCP launch/relaunch identity note for the active
+/// real-browser lane, explicitly distinguishing the user's existing browser
+/// (`attach`/`profile`) from a separate Bladebro-owned clone (`clone`).
+pub fn active_context_note() -> String {
+    let cfg = config();
+    let Ok((spec, profile)) = resolve_selection(&cfg) else {
+        return "note: real-browser lane active (page patches off).".into();
+    };
+    let mode = effective_mode(&cfg, &profile.root);
+    match mode {
+        Mode::Attach => {
+            let port_part = devtools_port_live(&profile.root)
+                .or_else(|| devtools_port(&profile.root))
+                .map(|p| format!(" on port {p}"))
+                .unwrap_or_default();
+            format!(
+                "note: real-browser lane (attach — user's existing {} `{}`{port_part}; page patches off, browser stays open on exit).",
+                spec.name, profile.name
+            )
+        }
+        Mode::Profile => format!(
+            "note: real-browser lane (profile — user's live {} `{}` profile; page patches off).",
+            spec.name, profile.name
+        ),
+        Mode::Clone | Mode::Auto => {
+            let gen_part = template_import_generation(&spec.id)
+                .map(|g| format!(", gen {}", short_generation(&g)))
+                .unwrap_or_default();
+            let open_part = if profile_in_use(&profile.root).is_some() {
+                ", source browser open"
+            } else {
+                ""
+            };
+            format!(
+                "note: real-browser lane (clone — separate copy of {} `{}`{gen_part}{open_part}; page patches off). Carries disk-flushed logins; memory-only session/SSO cookies from a running browser do not copy — log in here or use `rb mode attach`.",
+                spec.name, profile.name
+            )
+        }
+    }
+}
+
 /// Import (or re-import) the selected profile's root into the clone.
 pub fn ensure_import(spec: &BrowserSpec, profile: &ProfileInfo) -> Result<ImportStats> {
     let running_owner = profile_in_use(&profile.root);
     if let Some(owner) = &running_owner {
         eprintln!(
-            "{} your browser ({owner}) is open — importing its profile now. Very recent \
-             in-memory cookie writes may not have flushed to disk yet; the source is never \
-             written to. Close it and run `bladebro rb refresh` for a guaranteed clean snapshot.",
+            "{} your browser ({owner}) is open — importing its profile now (source is never \
+             written to). Disk-flushed logins carry over, but memory-only session/SSO cookies \
+             and unflushed writes stay in that browser's RAM.",
             crate::ui::err::dim("[realbrowser]")
         );
     }

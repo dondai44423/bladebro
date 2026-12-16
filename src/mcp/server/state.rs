@@ -167,29 +167,36 @@ async fn handle_state_inner(args: &Value, page: &mut Page) -> Result<String> {
 
     let op = match op_str {
         "cookies" => {
-            // If url is provided, filter cookies to that domain.
-            // A domain reads that domain (and subdomains) browser-wide.
-            // Otherwise, use the current page URL so the agent gets
-            // relevant cookies, not a 100+ line dump of all browser cookies.
-            let filter_url = if !url.is_empty() {
-                Some(url.to_string())
-            } else if args.get("domain").and_then(Value::as_str).is_some() {
-                None
+            // A bare domain (`example.edu` / `.example.edu`) passed via `domain`
+            // — or via `url` without scheme/path/port — filters the browser-wide
+            // cookie store for that domain and its subdomains (consistent with
+            // CLI `bladebro state cookies example.edu`). Full URLs query cookies
+            // sent to that URL. Without either, read the current page's cookies
+            // (or all cookies when on about:blank).
+            let raw_domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty());
+            let (filter_url, filter_domain) = if !url.is_empty()
+                && raw_domain.is_none()
+                && crate::state::looks_like_bare_domain(url)
+            {
+                (None, Some(url.to_string()))
+            } else if !url.is_empty() {
+                (Some(url.to_string()), raw_domain.map(String::from))
+            } else if let Some(d) = raw_domain {
+                (None, Some(d.to_string()))
             } else {
                 let current = page.model().url().to_string();
                 if current.is_empty() || current == "about:blank" {
-                    None
+                    (None, None)
                 } else {
-                    Some(current)
+                    (Some(current), None)
                 }
             };
             StateOp::GetCookies {
                 urls: filter_url.map(|u| vec![u]).unwrap_or_default(),
-                domain: args
-                    .get("domain")
-                    .and_then(Value::as_str)
-                    .filter(|d| !d.is_empty())
-                    .map(String::from),
+                domain: filter_domain,
             }
         }
         "set-cookie" => StateOp::SetCookie {
