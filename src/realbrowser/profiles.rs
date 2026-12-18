@@ -172,6 +172,20 @@ pub fn parse_devtools_active_port(body: &str) -> Option<u16> {
         .filter(|p| *p > 0)
 }
 
+/// Browser WebSocket path (line 2 of `DevToolsActivePort`) when line 1 names
+/// `port`. Chrome's `chrome://inspect` flow serves no HTTP discovery, so this
+/// is the only place the browser endpoint is published. Untrusted input.
+pub fn devtools_browser_ws_path(root: &Path, port: u16) -> Option<String> {
+    let body = std::fs::read_to_string(root.join("DevToolsActivePort")).ok()?;
+    let mut lines = body.lines();
+    if parse_devtools_active_port(lines.next()?) != Some(port) {
+        return None;
+    }
+    let path = lines.next()?.trim();
+    (path.starts_with("/devtools/browser/") && !path.contains(char::is_whitespace))
+        .then(|| path.to_string())
+}
+
 /// Parse `--remote-debugging-port=<N>` (N > 0) from a NUL- or space-separated
 /// browser command line. Used as a Linux fallback when a browser was armed
 /// with a FIXED port (which does not always write `DevToolsActivePort`).

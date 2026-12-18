@@ -112,14 +112,16 @@ pub async fn list_page_targets(base: &str) -> Result<Vec<TargetInfo>> {
 /// pages, and only fall back to extension/internal targets if nothing else
 /// exists.
 pub async fn first_page_target(base: &str) -> Result<TargetInfo> {
-    let mut pages: Vec<TargetInfo> = list_page_targets(base)
+    let pages: Vec<TargetInfo> = list_page_targets(base)
         .await?
         .into_iter()
         .filter(|t| t.web_socket_debugger_url.is_some())
         .collect();
-    if pages.is_empty() {
-        return Err(BladeError::NoTarget);
-    }
+    pick_best_page(pages).ok_or(BladeError::NoTarget)
+}
+
+/// The most useful page of `pages` (see [`first_page_target`] for the order).
+pub fn pick_best_page(mut pages: Vec<TargetInfo>) -> Option<TargetInfo> {
     let priority = |url: &str| -> u8 {
         if url.starts_with("https://") || url.starts_with("http://") {
             0
@@ -136,14 +138,11 @@ pub async fn first_page_target(base: &str) -> Result<TargetInfo> {
             2
         }
     };
-    if let Some((best_idx, _)) = pages
+    let (best_idx, _) = pages
         .iter()
         .enumerate()
-        .min_by_key(|(_, t)| priority(&t.url))
-    {
-        return Ok(pages.swap_remove(best_idx));
-    }
-    Err(BladeError::NoTarget)
+        .min_by_key(|(_, t)| priority(&t.url))?;
+    Some(pages.swap_remove(best_idx))
 }
 
 /// Best-effort raw JSON dump of `/json` — used by the probe subcommand for

@@ -103,9 +103,8 @@ pub(super) async fn launch_browser(
     if crate::realbrowser::real_lane() && port == 0 {
         let (browser, base) = crate::browser::launch_lane().await?;
         let result = async {
-            let target = cdp::first_page_target(&base).await?;
-            let client = CdpClient::connect(target.ws_url()?).await?;
-            let page = Page::attach(CdpSession::root(client), &base, None).await?;
+            let (session, browser_client) = cdp::attach_session(&base).await?;
+            let page = Page::attach(session, &base, browser_client).await?;
             Ok(page)
         }
         .await;
