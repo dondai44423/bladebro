@@ -645,9 +645,8 @@ async fn launch_browser() -> Result<(Page, Option<crate::browser::Browser>)> {
     crate::realbrowser::init_lane();
     let (browser, base) = crate::browser::launch_lane().await?;
     let result = async {
-        let target = crate::cdp::first_page_target(&base).await?;
-        let client = crate::cdp::CdpClient::connect(target.ws_url()?).await?;
-        let page = Page::attach(crate::cdp::CdpSession::root(client), &base, None).await?;
+        let (session, browser_client) = crate::cdp::attach_session(&base).await?;
+        let page = Page::attach(session, &base, browser_client).await?;
         if browser.is_some() && !crate::realbrowser::real_lane() {
             crate::logins::restore(page.cdp_ref()).await?;
         }

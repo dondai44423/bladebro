@@ -65,9 +65,9 @@ pub use self::controls::{
     hum_enabled, input_paused, pause_path, paused_error, set_paused, should_idle_shutdown,
 };
 pub use self::profiles::{
-    devtools_port, devtools_port_live, list_profiles, parse_devtools_active_port,
-    parse_remote_debugging_port_arg, parse_singleton_owner, profile_in_use, profile_owner_pid,
-    same_dir, ProfileInfo,
+    devtools_browser_ws_path, devtools_port, devtools_port_live, list_profiles,
+    parse_devtools_active_port, parse_remote_debugging_port_arg, parse_singleton_owner,
+    profile_in_use, profile_owner_pid, same_dir, ProfileInfo,
 };
 pub use self::select::{
     active_context_note, context_kind, effective_mode, ensure_current_import, ensure_import,
@@ -287,6 +287,22 @@ mod tests {
         assert_eq!(parse_devtools_active_port("0\n"), None);
         assert_eq!(parse_devtools_active_port(""), None);
         assert_eq!(parse_devtools_active_port("not-a-port\n"), None);
+    }
+
+    #[test]
+    fn browser_ws_path_needs_matching_port_and_valid_line_two() {
+        let dir = std::env::temp_dir().join(format!("blade-wsp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_for = |body: &str, port| {
+            std::fs::write(dir.join("DevToolsActivePort"), body).unwrap();
+            devtools_browser_ws_path(&dir, port)
+        };
+        let ok = "9333\n/devtools/browser/u-1\n";
+        assert_eq!(path_for(ok, 9333).as_deref(), Some("/devtools/browser/u-1"));
+        assert_eq!(path_for(ok, 9334), None);
+        assert_eq!(path_for("9333\n", 9333), None);
+        assert_eq!(path_for("9333\n/json/version\n", 9333), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

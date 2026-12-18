@@ -97,7 +97,11 @@ impl CdpClient {
     /// `ws_url` is typically a target's `webSocketDebuggerUrl` from
     /// [`crate::cdp::discovery`], e.g. `ws://127.0.0.1:9222/devtools/page/<id>`.
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let deadline = Duration::from_secs(5);
+        Self::connect_with_deadline(ws_url, Duration::from_secs(5)).await
+    }
+
+    /// [`connect`](Self::connect) with a caller-chosen handshake deadline.
+    pub async fn connect_with_deadline(ws_url: &str, deadline: Duration) -> Result<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_CDP_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_CDP_MESSAGE_BYTES));
