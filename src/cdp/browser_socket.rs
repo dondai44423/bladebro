@@ -9,6 +9,8 @@
 //! handed back as the page's `browser_client`, so tab listing, creation and
 //! switching reuse the same connection.
 
+use std::time::Duration;
+
 use serde_json::{json, Value};
 
 use super::client::CdpClient;
@@ -16,15 +18,22 @@ use super::discovery::{first_page_target, pick_best_page, TargetInfo};
 use super::session::CdpSession;
 use crate::error::{BladeError, Result};
 
+/// Handshake deadline for the browser socket. Chrome's `chrome://inspect` flow
+/// holds the WebSocket handshake until the user clicks "Allow" in its
+/// remote-debugging prompt, so the usual 5 s connect deadline would expire
+/// before a person can react.
+const APPROVAL_DEADLINE: Duration = Duration::from_secs(60);
+
 /// Session for the best page at `base`, plus the browser-level client when the
 /// browser socket was used (`None` for plain HTTP discovery).
 pub async fn attach_session(base: &str) -> Result<(CdpSession, Option<CdpClient>)> {
-    attach_session_with(base, || lane_ws_path(base)).await
+    attach_session_with(base, APPROVAL_DEADLINE, || lane_ws_path(base)).await
 }
 
 /// [`attach_session`] with an injectable browser-ws-path lookup.
 pub(crate) async fn attach_session_with(
     base: &str,
+    approval_deadline: Duration,
     ws_path: impl FnOnce() -> Option<String>,
 ) -> Result<(CdpSession, Option<CdpClient>)> {
     let http_err = match http_session(base).await {
@@ -35,7 +44,10 @@ pub(crate) async fn attach_session_with(
         return Err(http_err);
     };
     let ws_url = format!("ws://{base}{path}");
-    match browser_session(&ws_url).await {
+    eprintln!(
+        "[bladebro] attaching via chrome://inspect: click \"Allow\" in Chrome's remote-debugging prompt"
+    );
+    match browser_session(&ws_url, approval_deadline).await {
         Ok((session, client)) => Ok((session, Some(client))),
         Err(e) => Err(BladeError::Other(format!(
             "{http_err}; browser WebSocket fallback ({path}) failed: {e}"
@@ -50,8 +62,24 @@ async fn http_session(base: &str) -> Result<CdpSession> {
     ))
 }
 
-async fn browser_session(ws_url: &str) -> Result<(CdpSession, CdpClient)> {
-    let client = CdpClient::connect(ws_url).await?;
+async fn browser_session(
+    ws_url: &str,
+    approval_deadline: Duration,
+) -> Result<(CdpSession, CdpClient)> {
+    let client = CdpClient::connect_with_deadline(ws_url, approval_deadline)
+        .await
+        .map_err(|e| match e {
+            BladeError::Timeout(d) => BladeError::Other(format!(
+                "timed out after {} waiting for the browser WebSocket — approve Bladebro in \
+                 Chrome's \"Allow remote debugging\" prompt (chrome://inspect#remote-debugging)",
+                fmt_deadline(d)
+            )),
+            BladeError::Transport(m) => BladeError::Other(format!(
+                "{m} — Chrome refused the connection; if its \"Allow remote debugging\" prompt \
+                 appeared, click Allow (chrome://inspect#remote-debugging)"
+            )),
+            other => other,
+        })?;
     let res = client.send("Target.getTargets", None).await?;
     let pages = res
         .get("targetInfos")
@@ -71,6 +99,14 @@ async fn browser_session(ws_url: &str) -> Result<(CdpSession, CdpClient)> {
         .ok_or_else(|| BladeError::Other("Target.attachToTarget returned no sessionId".into()))?;
     let session = CdpSession::child(client.clone(), sid);
     Ok((session, client))
+}
+
+fn fmt_deadline(d: Duration) -> String {
+    if d.as_secs() >= 1 {
+        format!("{}s", d.as_secs())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
 }
 
 fn page_info(t: &Value) -> Option<TargetInfo> {
@@ -106,7 +142,9 @@ mod tests {
     /// Mock of Chrome's inspect flow: every plain-HTTP request is an empty
     /// 404; a WebSocket upgrade is accepted and answers CDP browser commands.
     /// Returns (port, number of accepted ws connections).
-    async fn mock_inspect_chrome() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    async fn mock_inspect_chrome(
+        handshake_delay: Duration,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -132,6 +170,8 @@ mod tests {
                 }
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::spawn(async move {
+                    // Chrome holds the handshake until the user approves.
+                    tokio::time::sleep(handshake_delay).await;
                     let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
                         return;
                     };
@@ -159,12 +199,13 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back_to_browser_socket_when_http_discovery_is_404() {
-        let (port, conns) = mock_inspect_chrome().await;
+        let (port, conns) = mock_inspect_chrome(Duration::ZERO).await;
         let base = format!("127.0.0.1:{port}");
-        let (session, client) =
-            attach_session_with(&base, || Some("/devtools/browser/mock-id".into()))
-                .await
-                .expect("fallback attach");
+        let (session, client) = attach_session_with(&base, Duration::from_secs(5), || {
+            Some("/devtools/browser/mock-id".into())
+        })
+        .await
+        .expect("fallback attach");
         assert!(client.is_some(), "browser client must be kept for tab ops");
         assert_eq!(session.session_id(), Some("S-WEB"), "best page picked");
         assert_eq!(
@@ -176,13 +217,32 @@ mod tests {
 
     #[tokio::test]
     async fn without_ws_path_the_http_error_is_reported() {
-        let (port, conns) = mock_inspect_chrome().await;
+        let (port, conns) = mock_inspect_chrome(Duration::ZERO).await;
         let base = format!("127.0.0.1:{port}");
-        let Err(err) = attach_session_with(&base, || None).await else {
+        let Err(err) = attach_session_with(&base, Duration::from_secs(5), || None).await else {
             panic!("must fail without a ws path");
         };
         let msg = err.to_string();
         assert!(msg.contains("HTTP 404"), "{msg}");
         assert_eq!(conns.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn slow_approval_times_out_with_hint_unless_deadline_covers_it() {
+        let (port, _) = mock_inspect_chrome(Duration::from_millis(300)).await;
+        let base = format!("127.0.0.1:{port}");
+        let path = || Some("/devtools/browser/mock-id".to_string());
+        let Err(err) = attach_session_with(&base, Duration::from_millis(100), path).await else {
+            panic!("100ms deadline must time out");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out after 100ms") && msg.contains("Allow remote debugging"),
+            "{msg}"
+        );
+        let (session, _) = attach_session_with(&base, Duration::from_secs(5), path)
+            .await
+            .expect("deadline longer than the approval delay succeeds");
+        assert_eq!(session.session_id(), Some("S-WEB"));
     }
 }

@@ -388,7 +388,7 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             ],
             "notes": [
                 "real-browser lane: the agent drives YOUR Chromium-family browser (your profile data, your display) with zero page patches; the driver-side stack (perception, LPM, refs, adapters, token efficiency, biometrics) is unchanged",
-                "mechanisms: clone (default — separate Bladebro-owned copy that auto-refreshes when source profile disk state updates; browser may stay open; carries disk-flushed logins, while memory-only SSO/session cookies stay in the running browser's RAM), profile (user's live profile — close browser first), attach (user's existing running browser via debug endpoint, incl. fixed-port Linux discovery and Chrome 144+ chrome://inspect#remote-debugging); auto = attach if a live endpoint is reachable, else clone",
+                "mechanisms: clone (default — separate Bladebro-owned copy that auto-refreshes when source profile disk state updates; browser may stay open; carries disk-flushed logins, while memory-only SSO/session cookies stay in the running browser's RAM), profile (user's live profile — close browser first), attach (user's existing running browser via debug endpoint, incl. fixed-port Linux discovery and Chrome 144+ chrome://inspect#remote-debugging — click Allow in Chrome's prompt when Bladebro attaches); auto = attach if a live endpoint is reachable, else clone",
                 "attach caveat (measured, Chrome 151): an ephemeral `--remote-debugging-port=0` arm — and Chrome's approval flow — makes Chrome itself report navigator.webdriver=true; arm a FIXED port for a false reading (the lane never masks Chrome's own value)",
                 "every surface picks a switch or `rb refresh` up at its next action — the CLI daemon restarts immediately; a running MCP session detects the new clone generation and relaunches on its next call (an attached browser is detached, not closed)",
                 "`rb status --json` exposes `context` (isolated_agent | existing_browser | separate_clone), `effective_mode`, `clone_generation`, and `live_clone_sessions`; `rb pause` refuses input/navigation/downloads/collecting/tab ops; `rb forget` wipes the clone (refuses while a clone session is live); `rb use --binary` supports custom/nix/AppImage/Flatpak binaries"
@@ -831,11 +831,11 @@ inside the clone or use `attach` to share live in-memory sessions), profile
 136+ refuses CDP on the default dir, so use clone/attach there), attach (drives
 your existing running browser that already exposes a debug endpoint — fixed-port
 Linux discovery, --remote-debugging-port=0, or Chrome 144+
-chrome://inspect#remote-debugging with per-connection approval). Attach caveat
-(measured, Chrome 151): an ephemeral `--remote-debugging-port=0` arm — and the
-approval flow — makes Chrome itself report navigator.webdriver=true on every
-page; arm a FIXED port for a false reading. The lane never masks Chrome's own
-value.
+chrome://inspect#remote-debugging — click Allow in Chrome's prompt). Attach
+caveat (measured, Chrome 151): an ephemeral `--remote-debugging-port=0` arm —
+and the approval flow — makes Chrome itself report navigator.webdriver=true on
+every page; arm a FIXED port for a false reading. The lane never masks Chrome's
+own value.
 
 `rb status --json` reports `context` (`isolated_agent` | `existing_browser` |
 `separate_clone`), `effective_mode`, `clone_generation`, and
