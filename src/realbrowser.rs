@@ -65,9 +65,9 @@ pub use self::controls::{
     hum_enabled, input_paused, pause_path, paused_error, set_paused, should_idle_shutdown,
 };
 pub use self::profiles::{
-    devtools_port, devtools_port_live, list_profiles, parse_devtools_active_port,
-    parse_remote_debugging_port_arg, parse_singleton_owner, profile_in_use, profile_owner_pid,
-    same_dir, ProfileInfo,
+    devtools_browser_ws_path, devtools_port, devtools_port_live, list_profiles,
+    parse_devtools_active_port, parse_devtools_active_port_full, parse_remote_debugging_port_arg,
+    parse_singleton_owner, profile_in_use, profile_owner_pid, same_dir, ProfileInfo,
 };
 pub use self::select::{
     active_context_note, context_kind, effective_mode, ensure_current_import, ensure_import,
@@ -287,6 +287,60 @@ mod tests {
         assert_eq!(parse_devtools_active_port("0\n"), None);
         assert_eq!(parse_devtools_active_port(""), None);
         assert_eq!(parse_devtools_active_port("not-a-port\n"), None);
+    }
+
+    #[test]
+    fn devtools_active_port_full_keeps_valid_browser_path() {
+        assert_eq!(
+            parse_devtools_active_port_full("9222\n/devtools/browser/ab-12\n"),
+            Some((9222, Some("/devtools/browser/ab-12".into())))
+        );
+        // Missing line 2 (fixed-port / `--remote-debugging-port=0` variants).
+        assert_eq!(
+            parse_devtools_active_port_full("9222\n"),
+            Some((9222, None))
+        );
+        // Untrusted line 2: wrong prefix, empty id, whitespace, control chars,
+        // traversal, query/fragment — all dropped, port still parsed.
+        for bad in [
+            "/json/version",
+            "/devtools/browser/",
+            "/devtools/browser/a b",
+            "/devtools/browser/a\u{1}b",
+            "/devtools/browser/../x",
+            "/devtools/browser/a?x=1",
+            "/devtools/browser/a#f",
+            "ws://evil/devtools/browser/a",
+            "",
+        ] {
+            assert_eq!(
+                parse_devtools_active_port_full(&format!("9222\n{bad}\n")),
+                Some((9222, None)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_devtools_active_port_full("junk\n/devtools/browser/a"),
+            None
+        );
+        assert_eq!(parse_devtools_active_port_full(""), None);
+    }
+
+    #[test]
+    fn browser_ws_path_requires_matching_port() {
+        let dir = std::env::temp_dir().join(format!("blade-dap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("DevToolsActivePort"),
+            "9333\n/devtools/browser/u1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            devtools_browser_ws_path(&dir, 9333).as_deref(),
+            Some("/devtools/browser/u1")
+        );
+        assert_eq!(devtools_browser_ws_path(&dir, 9334), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -77,22 +77,35 @@ fn devtools_client() -> Result<&'static reqwest::Client> {
         .map_err(|e| BladeError::Other(format!("failed to build devtools HTTP client: {e}")))
 }
 
+/// GET `path` on the debug endpoint and decode the JSON body.
+///
+/// A non-2xx status is reported as such: Chrome's `chrome://inspect` flow
+/// answers every `/json*` path with an empty `404`, which would otherwise
+/// surface as an opaque "error decoding response body".
+async fn get_json<T: serde::de::DeserializeOwned>(base: &str, path: &str) -> Result<T> {
+    let url = format!("http://{base}{path}");
+    let resp = devtools_client()?.get(&url).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(BladeError::Other(format!(
+            "debug endpoint returned HTTP {} for {path} (no HTTP discovery; Chrome's \
+             chrome://inspect flow exposes only the browser WebSocket)",
+            status.as_u16()
+        )));
+    }
+    Ok(resp.json().await?)
+}
+
 /// Fetch `/json/version` from a browser debug endpoint.
 ///
 /// `base` is the `host:port` (no scheme), e.g. `127.0.0.1:9222`.
 pub async fn version(base: &str) -> Result<VersionInfo> {
-    let url = format!("http://{base}/json/version");
-    let client = devtools_client()?;
-    let info: VersionInfo = client.get(&url).send().await?.json().await?;
-    Ok(info)
+    get_json(base, "/json/version").await
 }
 
 /// List all targets from `/json`.
 pub async fn list_targets(base: &str) -> Result<Vec<TargetInfo>> {
-    let url = format!("http://{base}/json");
-    let client = devtools_client()?;
-    let targets: Vec<TargetInfo> = client.get(&url).send().await?.json().await?;
-    Ok(targets)
+    get_json(base, "/json").await
 }
 
 /// Convenience: list only page-type targets with a usable WebSocket URL.
@@ -112,14 +125,16 @@ pub async fn list_page_targets(base: &str) -> Result<Vec<TargetInfo>> {
 /// pages, and only fall back to extension/internal targets if nothing else
 /// exists.
 pub async fn first_page_target(base: &str) -> Result<TargetInfo> {
-    let mut pages: Vec<TargetInfo> = list_page_targets(base)
+    let pages: Vec<TargetInfo> = list_page_targets(base)
         .await?
         .into_iter()
         .filter(|t| t.web_socket_debugger_url.is_some())
         .collect();
-    if pages.is_empty() {
-        return Err(BladeError::NoTarget);
-    }
+    pick_best_page(pages).ok_or(BladeError::NoTarget)
+}
+
+/// The most useful page of `pages` (see [`first_page_target`] for the order).
+pub fn pick_best_page(mut pages: Vec<TargetInfo>) -> Option<TargetInfo> {
     let priority = |url: &str| -> u8 {
         if url.starts_with("https://") || url.starts_with("http://") {
             0
@@ -136,20 +151,53 @@ pub async fn first_page_target(base: &str) -> Result<TargetInfo> {
             2
         }
     };
-    if let Some((best_idx, _)) = pages
+    let (best_idx, _) = pages
         .iter()
         .enumerate()
-        .min_by_key(|(_, t)| priority(&t.url))
-    {
-        return Ok(pages.swap_remove(best_idx));
-    }
-    Err(BladeError::NoTarget)
+        .min_by_key(|(_, t)| priority(&t.url))?;
+    Some(pages.swap_remove(best_idx))
 }
 
 /// Best-effort raw JSON dump of `/json` — used by the probe subcommand for
 /// diagnostics. Returns the parsed value so callers can pretty-print.
 pub async fn raw_targets(base: &str) -> Result<Value> {
-    let url = format!("http://{base}/json");
-    let client = devtools_client()?;
-    Ok(client.get(&url).send().await?.json().await?)
+    get_json(base, "/json").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn non_2xx_discovery_reports_http_status_not_decode_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let base = format!("127.0.0.1:{port}");
+        let err = version(&base).await.unwrap_err().to_string();
+        assert!(
+            err.contains("HTTP 404") && err.contains("/json/version"),
+            "{err}"
+        );
+        assert!(!err.contains("decoding"), "{err}");
+        let err = list_targets(&base).await.unwrap_err().to_string();
+        assert!(
+            err.contains("HTTP 404") && err.contains("for /json"),
+            "{err}"
+        );
+    }
 }

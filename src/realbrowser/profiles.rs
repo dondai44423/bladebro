@@ -164,12 +164,44 @@ pub fn list_profiles(root: &Path) -> Vec<ProfileInfo> {
 /// ws path. Chrome writes this into the profile dir whenever a debug
 /// endpoint is live (launch flag or the chrome://inspect approval flow).
 pub fn parse_devtools_active_port(body: &str) -> Option<u16> {
-    body.lines()
+    parse_devtools_active_port_full(body).map(|(port, _)| port)
+}
+
+/// Like [`parse_devtools_active_port`], plus line 2 — the browser WebSocket
+/// path (`/devtools/browser/<id>`). Chrome's `chrome://inspect` flow serves
+/// no HTTP discovery (`/json*` is 404), so this line is the only place the
+/// browser endpoint is published. The file is untrusted input: a path that is
+/// not a plain `/devtools/browser/<id>` is dropped (`None`), never passed on.
+pub fn parse_devtools_active_port_full(body: &str) -> Option<(u16, Option<String>)> {
+    let mut lines = body.lines();
+    let port = lines
         .next()?
         .trim()
         .parse::<u16>()
         .ok()
-        .filter(|p| *p > 0)
+        .filter(|p| *p > 0)?;
+    let path = lines
+        .next()
+        .map(str::trim)
+        .filter(|p| valid_browser_ws_path(p))
+        .map(String::from);
+    Some((port, path))
+}
+
+fn valid_browser_ws_path(path: &str) -> bool {
+    path.strip_prefix("/devtools/browser/").is_some_and(|id| {
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// The browser WebSocket path published in `root`'s `DevToolsActivePort`,
+/// only when that file names exactly `port`.
+pub fn devtools_browser_ws_path(root: &Path, port: u16) -> Option<String> {
+    let body = std::fs::read_to_string(root.join("DevToolsActivePort")).ok()?;
+    match parse_devtools_active_port_full(&body)? {
+        (p, Some(path)) if p == port => Some(path),
+        _ => None,
+    }
 }
 
 /// Parse `--remote-debugging-port=<N>` (N > 0) from a NUL- or space-separated
