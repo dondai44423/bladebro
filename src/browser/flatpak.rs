@@ -145,7 +145,8 @@ fn run_args(
     args.push(filesystem_arg(staging_dir));
     if let Some(xdg) = xdg {
         args.push(format!("--env=XDG_DATA_HOME={}", xdg.data_home.display()));
-        args.push(format!("--env=XDG_DATA_DIRS={}", xdg.data_dirs));
+        // Keep Flatpak's own XDG_DATA_DIRS. Zypak looks up the app's
+        // desktop entry in /app/share, absent in the host search path.
     }
     args.push(export.app_id.clone());
     args
@@ -447,10 +448,9 @@ mod tests {
                 "--filesystem=/state/blade/downloads",
                 "--filesystem=/state/blade/uploads/42",
                 "--env=XDG_DATA_HOME=/state/blade/profiles/sess-42/.blade-xdg-data",
-                "--env=XDG_DATA_DIRS=/home/u/.local/share:/usr/local/share:/usr/share",
                 "org.chromium.Chromium"
             ],
-            "XDG isolation must be passed into the sandbox via --env before the app id"
+            "isolate writes without hiding Flatpak desktop entries from Zypak"
         );
         assert_eq!(
             parse_export(&system_export, &env).map(|e| e.scope),
