@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.9.3] - 2026-12-19
+
 ### Fixed
 - Chrome’s remote debugging switch now works with `rb mode attach` and `auto` when Chrome returns HTTP 404 for tab discovery. Click **Allow** in Chrome within 60 seconds. The CLI and MCP reuse that connection for tab operations and leave Chrome open on detach (#109, #111).
 - `rb status` and `rb on` show the display setting and warn when `visible off` launches headless Chrome. Attach leaves the existing window alone. `help act` explains the difference between pointer input and a synthetic DOM click (#108).
@@ -2390,7 +2392,8 @@ Pre-release. Hardening pass complete, CLI update pending.
 - Fill only handled text fields (auto-detect type)
 - Multi-tab hang (5s timeout on Input events, 3s on Target.getTargets)
 
-[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.9.2...HEAD
+[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.9.3...HEAD
+[4.9.3]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.3
 [4.9.2]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.2
 [4.9.1]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.1
 [4.9.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.0
