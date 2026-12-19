@@ -130,13 +130,10 @@ mod tests {
             }
         });
 
-        for err in [
-            super::super::discovery::version(&base).await.unwrap_err(),
-            attach_session(&base, None)
-                .await
-                .err()
-                .expect("missing endpoint"),
-        ] {
+        let Err(no_path) = attach_session(&base, None).await else {
+            panic!("an HTTP 404 without a browser path must fail");
+        };
+        for err in [no_path, crate::cdp::version(&base).await.unwrap_err()] {
             assert!(err.to_string().contains("404"), "{err}");
         }
         assert_eq!(conns.load(Ordering::SeqCst), 0);
