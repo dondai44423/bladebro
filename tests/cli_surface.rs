@@ -265,3 +265,29 @@ fn stderr_styling_follows_stderr_not_stdout() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn rb_display_warns_for_headless_launches_only() {
+    let home = home("display");
+    for (mode, visible, expected) in [
+        ("clone", false, "headless (visible off)"),
+        ("profile", true, "visible on"),
+        ("attach", false, "visible off ignored for attach"),
+    ] {
+        let config = serde_json::json!({
+            "enabled":true, "mode":mode, "visible":visible, "browser":"missing-fixture"
+        });
+        std::fs::write(home.join("realbrowser.json"), config.to_string()).unwrap();
+        for sub in ["status", "on"] {
+            let out = bladebro(&home, &["rb", sub]);
+            let text = stdout(&out);
+            assert!(out.status.success() && text.contains(expected), "{text}");
+            assert_eq!(text.contains("HeadlessChrome"), mode == "clone", "{text}");
+            let out = bladebro(&home, &["rb", sub, "--json"]);
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["visible"], visible);
+            assert!(v["display"].as_str().unwrap().contains(expected));
+        }
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}

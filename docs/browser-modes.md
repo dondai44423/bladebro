@@ -16,7 +16,7 @@ bladebro rb status
 bladebro rb on
 ```
 
-Real-browser mode uses your Chromium-family binary and selected profile. It runs on your display and disables the driver's page injection layer. Page perception, element refs, actions, and the CLI/MCP interface remain available.
+Real-browser mode uses your Chromium-family binary and selected profile. It disables page injection. `rb status` and `rb on` show the display setting. With `rb visible off`, a browser launched by Bladebro runs headless and can report `HeadlessChrome` to sites. Use `rb visible on` to request a window. On Linux without a display, Chrome still launches headless. Attach leaves the running browser’s display unchanged. Page perception, element refs, actions, and the CLI/MCP interface remain available.
 
 | `rb mode` | What Bladebro does |
 |---|---|

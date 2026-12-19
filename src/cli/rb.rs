@@ -11,6 +11,30 @@ fn rb_row(label: &str, value: &str) -> String {
     crate::ui::kv(label, value, 9)
 }
 
+/// Visibility controls launches only. An attached Chrome owns its display.
+fn display_note(visible: bool, mode: crate::realbrowser::Mode) -> &'static str {
+    if mode == crate::realbrowser::Mode::Attach {
+        if visible {
+            "existing browser (visible on ignored for attach)"
+        } else {
+            "existing browser (visible off ignored for attach)"
+        }
+    } else if visible {
+        "visible on (window requested)"
+    } else {
+        "WARNING: headless (visible off) — sites can see HeadlessChrome. Page patches are off. Run `bladebro rb visible on` or `bladebro rb off`."
+    }
+}
+
+fn display_row(visible: bool, mode: crate::realbrowser::Mode) -> String {
+    let note = display_note(visible, mode);
+    if !visible && mode != crate::realbrowser::Mode::Attach {
+        crate::ui::amber(note)
+    } else {
+        note.into()
+    }
+}
+
 /// `rb forget` must not run under a live clone session (an MCP server, a
 /// second daemon): wiping `<root>` deletes `profiles/sess-<pid>` under its
 /// open browser. (`rb refresh` is safe under live sessions because
@@ -54,6 +78,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
             let sel = rb::resolve_selection(&cfg);
             let eff_mode = sel.as_ref().ok().map(|(_, p)| rb::effective_mode(&cfg, &p.root));
             let context = rb::context_kind(cfg.enabled, eff_mode);
+            let mode = eff_mode.unwrap_or(cfg.mode);
             let live_sessions: Vec<u32> = sel
                 .as_ref()
                 .ok()
@@ -104,6 +129,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     "attach_port": attach_port,
                     "attach_live": attach_live,
                     "visible": cfg.visible,
+                    "display": display_note(cfg.visible, mode),
                     "idle_shutdown": cfg.idle_shutdown,
                     "idle_hum": cfg.idle_hum,
                     "paused": paused,
@@ -125,7 +151,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
             } else {
                 ("STANDBY", ui::Tone::Smoke)
             };
-            let mut rows: Vec<(&str, String)> = Vec::new();
+            let mut rows = vec![("display", display_row(cfg.visible, mode))];
             match sel {
                 Ok((spec, profile)) => {
                     let auto = if cfg.browser.is_none() {
@@ -156,7 +182,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                             ui::smoke(&profile.path.display().to_string())
                         ),
                     ));
-                    let resolved_mode = rb::effective_mode(&cfg, &profile.root);
+                    let resolved_mode = mode;
                     let mode_label = match resolved_mode {
                         rb::Mode::Attach => "existing running browser (attach)",
                         rb::Mode::Profile => "user's live profile",
@@ -173,7 +199,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     if let Some(port) = rb::devtools_port_live(&profile.root) {
                         rows.push((
                             "attach",
-                            format!("live debug endpoint on 127.0.0.1:{port} — auto will attach"),
+                            format!("127.0.0.1:{port} is listening — Chrome may ask for approval"),
                         ));
                     } else if let Some(port) = rb::devtools_port(&profile.root) {
                         rows.push((
@@ -265,10 +291,12 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                 // running MCP/daemon session relaunch onto the new clone on its
                 // next call.
                 let mut refreshed = false;
+                let mut mode = cfg.mode;
                 let mut generation: Option<String> = None;
                 let mut live_sessions: Vec<u32> = Vec::new();
                 if let Ok((spec, profile)) = rb::resolve_selection(&cfg) {
-                    if rb::effective_mode(&cfg, &profile.root) == rb::Mode::Clone
+                    mode = rb::effective_mode(&cfg, &profile.root);
+                    if mode == rb::Mode::Clone
                         && !rb::template_is_fresh(&spec.id, &profile.root, &profile.key)
                     {
                         stop_daemon_for_clone_change().await?;
@@ -281,6 +309,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     println!("{}", serde_json::json!({
                         "ok": true,
                         "enabled": true,
+                        "visible": cfg.visible, "display": display_note(cfg.visible, mode),
                         "refreshed": refreshed,
                         "generation": generation,
                         "live_sessions_will_relaunch": live_sessions,
@@ -309,6 +338,9 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                 } else {
                     println!("{} {}", ui::bold("Real-browser lane:"), ui::bold(&ui::green("already ON")) + " — `bladebro rb status` for details");
                 }
+                if !json_mode {
+                    println!("{}", rb_row("display", &display_row(cfg.visible, mode)));
+                }
                 return Ok(());
             }
             let (spec, profile) = rb::resolve_selection(&cfg)?;
@@ -335,6 +367,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
             if json_mode {
                 let v = serde_json::json!({
                     "ok": true, "enabled": true, "mode": mode.as_str(),
+                    "visible": cfg.visible, "display": display_note(cfg.visible, mode),
                     "browser": spec.id, "profile": profile.key,
                     "refreshed": imported.is_some(),
                     "failed_critical": imported.as_ref().map(|s| &s.failed_critical),
@@ -353,10 +386,7 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                     ),
                 ),
                 ("mechanism", mode.as_str().to_string()),
-                (
-                    "stealth",
-                    "zero page patches — your real environment IS the stealth".into(),
-                ),
+                ("display", display_row(cfg.visible, mode)),
                 (
                     "caution",
                     ui::amber("the agent browses AS YOU (accounts, sessions, reputation) over a loopback debug port"),

@@ -284,6 +284,7 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             "notes": [
                 "unquoted multi-word values join: act click Sign in == act click \"Sign in\"",
                 "big JSON payloads: @file or - (stdin)",
+                "Use act click for pointer input. DOM .click() in eval sends a synthetic event.",
                 "eval result contract: `result: <compact JSON>` on ONE line — json.loads that line; a returned JSON string is flagged in a note; --format json returns the value itself",
                 "batch steps may include {\"action\":\"see\"|\"extract\",...} to read inline; url= on any step navigates first"
             ]
@@ -388,7 +389,7 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             ],
             "notes": [
                 "real-browser lane: the agent drives YOUR Chromium-family browser (your profile data, your display) with zero page patches; the driver-side stack (perception, LPM, refs, adapters, token efficiency, biometrics) is unchanged",
-                "mechanisms: clone (default — separate Bladebro-owned copy that auto-refreshes when source profile disk state updates; browser may stay open; carries disk-flushed logins, while memory-only SSO/session cookies stay in the running browser's RAM), profile (user's live profile — close browser first), attach (user's existing running browser via debug endpoint, incl. fixed-port Linux discovery and Chrome 144+ chrome://inspect#remote-debugging); auto = attach if a live endpoint is reachable, else clone",
+                "mechanisms: clone (separate Bladebro-owned copy that auto-refreshes when source profile disk state updates; browser may stay open; carries disk-flushed logins, while memory-only SSO/session cookies stay in the running browser's RAM), profile (user's live profile — close browser first), attach (user's existing running browser via debug endpoint, incl. fixed-port Linux discovery and Chrome 144+ chrome://inspect#remote-debugging); auto (default) = attach if a live endpoint is reachable, else clone",
                 "attach caveat (measured, Chrome 151): an ephemeral `--remote-debugging-port=0` arm — and Chrome's approval flow — makes Chrome itself report navigator.webdriver=true; arm a FIXED port for a false reading (the lane never masks Chrome's own value)",
                 "every surface picks a switch or `rb refresh` up at its next action — the CLI daemon restarts immediately; a running MCP session detects the new clone generation and relaunches on its next call (an attached browser is detached, not closed)",
                 "`rb status --json` exposes `context` (isolated_agent | existing_browser | separate_clone), `effective_mode`, `clone_generation`, and `live_clone_sessions`; `rb pause` refuses input/navigation/downloads/collecting/tab ops; `rb forget` wipes the clone (refuses while a clone session is live); `rb use --binary` supports custom/nix/AppImage/Flatpak binaries"
@@ -654,6 +655,7 @@ RESULT SHAPES (stable — parse them without guessing)
   read          live text/control value, checked/indeterminate and ARIA state,
                 select choices (first 80; options_total/options_truncated disclose bounds).
                 --format json returns structured properties; large reads offload.
+  click         use act click for pointer input. DOM .click() in eval sends a synthetic event.
   eval          one line: `result: <compact JSON of the returned value>` — read
                 that line, json.loads it. A returned string that CONTAINS JSON is
                 called out in a `note:` line (parse the value once more — do not
@@ -822,7 +824,8 @@ page-injection layer switches OFF entirely (a real environment needs no
 masks; truth has no tells to catch). Everything driver-side still runs:
 perception, refs, adapters, token efficiency, biometrics + idle hum.
 
-Mechanisms: clone (default — separate Bladebro-managed copy that auto-refreshes
+Auto (default) tries attach first, then clone.
+Mechanisms: clone (separate Bladebro-managed copy that auto-refreshes
 whenever your source profile writes newer disk state; your browser may stay open
 and the source is never written to; disk-flushed logins carry over, while
 memory-only session/SSO cookies from a running browser stay in RAM — log in once
