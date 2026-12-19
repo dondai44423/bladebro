@@ -127,18 +127,21 @@ class Mcp:
 
 
 def pids_under(path):
-    """Main chromium processes whose command line names `path` (helpers skipped)."""
+    """Match the exact scratch profile root for both Chrome and Chromium."""
+    root = os.fsencode(os.path.abspath(path)) + b"/"
     out = []
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
         try:
-            cmd = open(f"/proc/{pid}/cmdline", "rb").read().decode("utf8", "ignore").replace("\x00", " ")
-        except Exception:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                # Chrome can rewrite argv into a single process title.
+                args = b" " + f.read().replace(b"\0", b" ")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-        if "chrome_crashpad" in cmd or "--type=" in cmd:
+        if b" --type=" in args or b"chrome_crashpad" in args:
             continue
-        if path in cmd and ("chromium" in cmd or cmd.startswith("Xvfb ")):
+        if b" --user-data-dir=" + root in args:
             out.append(int(pid))
     return out
 
