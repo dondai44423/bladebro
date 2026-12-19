@@ -1,6 +1,6 @@
 # Support Matrix
 
-Current verification coverage by platform, browser engine, and runnable instrument. Current release: `4.9.2` (verified locally on Arch Linux x86_64 with Chromium `159.0.8154.58` and pinned `rustc 1.100.0`).
+Verification coverage for Bladebro `4.9.3`. The browser checks below run on Linux x86_64. Native builds and unit tests on other platforms have separate coverage.
 
 For development checks, use the [development workflow](CONTRIBUTING.md#development-workflow). Commands in the matrix describe CI coverage.
 
@@ -8,7 +8,7 @@ For development checks, use the [development workflow](CONTRIBUTING.md#developme
 
 | Platform | Blocking CI (`ci.yml` / `gate.yml`) | Release & Runtime Coverage |
 |---|---|---|
-| Linux x86_64 | `fmt`, `clippy --profile gate --workspace --all-targets -- -D warnings`, full Rust suite, MSRV `1.86.0` check | glibc `2.28` `zigbuild` + ABI check + binary smoke in `release.yml`; parallel Chrome suite in `probes.yml`; full local probe floor + `diff_oracle` on both lanes |
+| Linux x86_64 | `fmt`, `clippy --profile gate --workspace --all-targets -- -D warnings`, full Rust suite, MSRV `1.86.0` check | glibc `2.28` `zigbuild` + ABI check + binary smoke in `release.yml`; parallel Chrome suite in `probes.yml`; Chrome approval and Flatpak startup on Ubuntu |
 | Linux ARM64 | Cross `cargo check --all-targets` (`zig cc`) | glibc `2.28` `zigbuild` + ABI check in `release.yml`; physical ARM64/Raspberry Pi browser runtime not run |
 | macOS Apple Silicon (`darwin-arm64`) | Native `cargo check --all-targets`, unit tests (`--lib`), CLI link on `macos-26` | Native `macos-26` release binary in `release.yml` |
 | macOS Intel (`darwin-x64`) | Cross `cargo check --all-targets` | Built alongside ARM64 on one `macos-26` runner in `release.yml`; not executed natively (`macos-26-intel` wedges headful Chrome in `ISIconManager` XPC) |
@@ -19,9 +19,10 @@ For development checks, use the [development workflow](CONTRIBUTING.md#developme
 
 | Engine | Verified scope |
 |---|---|
-| Chromium `159` (Arch Linux x86_64) | Full local verification floor (`audit`, `diff_oracle` agent + real lanes, `qol_probe`, `lane_matrix`, `gap44`, `reliability_probe`) |
+| Chromium `159` (Arch Linux x86_64) | Previously verified on v4.9.2 (`audit`, `diff_oracle` agent + real lanes, `qol_probe`, `lane_matrix`, `gap44`, `reliability_probe`) |
+| Google Chrome 159 (Ubuntu x86_64) | Remote debugging through the Chrome approval prompt with HTTP discovery unavailable. Switching away from an attached browser leaves it open. |
 | Google Chrome Stable (Ubuntu CI) | Parallel `probes.yml` browser jobs (`audit`, `oracle`, `qol`, `lanes`, `gap44`, `reliability`) |
-| Flatpak `org.chromium.Chromium` (`1.18.4` x86_64) | Discovery, sandboxed launch, host persistence, upload staging, download, and teardown verified on Linux x86_64 |
+| User Flatpak `org.chromium.Chromium` 159 (Ubuntu x86_64) | Real-browser clone launches and page readback with visibility on and off. Chrome used the launch retry with `--no-sandbox` inside Flatpak on this host. |
 | Chromium forks (Brave, Helium, Arc, Edge, Vivaldi, Opera, Opera GX, Thorium, Ungoogled Chromium) | Discovery, wrapper/AppImage PID ownership, and clone unit/integration fixtures (`tools/rb_live/helium.py` available for manual Helium runs) |
 
 ## Feature-to-Instrument Map
