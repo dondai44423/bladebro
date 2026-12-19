@@ -669,7 +669,7 @@ async fn run_tool(
     // Explicit --host/--port: drive that already-running browser directly.
     // Skip the local daemon entirely (never launch or own Chrome here).
     if let Some(base) = external {
-        let result = run_connected(tool, args, &base, true).await?;
+        let result = run_connected(tool, args, &base, true, None).await?;
         let code = print_result(&result, json_mode);
         if code != 0 {
             exit_with(code);
@@ -757,7 +757,9 @@ async fn run_tool(
     // mid-launch lets the launch finish (the launch paths are not all safe
     // to drop half-way) but stops its retries.
     let mut signal = crate::platform::TerminationSignal::listen();
-    let (browser, base) = signal.during_launch(crate::browser::launch_lane()).await?;
+    let (browser, base, ws_path) = signal
+        .during_launch(crate::browser::launch_endpoint())
+        .await?;
 
     // `external = real_lane`: on the real browser we never restore saved
     // logins, warm the profile, or snapshot cookies — it is not ours.
@@ -767,6 +769,7 @@ async fn run_tool(
             args,
             &base,
             crate::realbrowser::real_lane(),
+            ws_path.as_deref(),
         ))
         .await;
 
@@ -791,10 +794,15 @@ async fn run_tool(
 /// warm the profile (no surprise navigation away from the user's tab), or shut
 /// Chrome down. `external=false` owns the browser, so it restores logins,
 /// warms on first run, and the caller owns shutdown.
-async fn run_connected(tool: &str, args: &Value, base: &str, external: bool) -> Result<ToolResult> {
-    let target = crate::cdp::first_page_target(base).await?;
-    let client = crate::cdp::CdpClient::connect(target.ws_url()?).await?;
-    let mut page = Page::attach(crate::cdp::CdpSession::root(client), base, None).await?;
+async fn run_connected(
+    tool: &str,
+    args: &Value,
+    base: &str,
+    external: bool,
+    ws_path: Option<&str>,
+) -> Result<ToolResult> {
+    let (session, browser_client) = crate::cdp::attach_session(base, ws_path).await?;
+    let mut page = Page::attach(session, base, browser_client).await?;
 
     if !external {
         // Re-inject saved logins before anything navigates.

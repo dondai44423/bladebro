@@ -668,10 +668,17 @@ impl Browser {
 /// profile launch (owned, `Some`), or attach to a running debuggable
 /// browser (never owned, `None`). Returns that browser and the CDP base.
 pub async fn launch_lane() -> Result<(Option<Browser>, String)> {
+    let (browser, base, _) = launch_endpoint().await?;
+    Ok((browser, base))
+}
+
+/// Capture the optional inspect path from the same profile whose listener
+/// we verified. Never look up a second selection during discovery.
+pub(crate) async fn launch_endpoint() -> Result<(Option<Browser>, String, Option<String>)> {
     if !crate::realbrowser::real_lane() {
         let browser = Browser::launch(0).await?;
         let base = browser.base();
-        return Ok((Some(browser), base));
+        return Ok((Some(browser), base, None));
     }
 
     let cfg = crate::realbrowser::config();
@@ -713,7 +720,8 @@ pub async fn launch_lane() -> Result<(Option<Browser>, String)> {
                  (no launch, no shutdown)",
                 spec.name, profile.name
             );
-            Ok((None, format!("127.0.0.1:{port}")))
+            let path = crate::realbrowser::devtools_browser_ws_path(&profile.root, port);
+            Ok((None, format!("127.0.0.1:{port}"), path))
         }
         crate::realbrowser::Mode::Clone => {
             if spec.binary.as_os_str().is_empty() {
@@ -733,7 +741,7 @@ pub async fn launch_lane() -> Result<(Option<Browser>, String)> {
             let browser =
                 Browser::launch_real(&spec.binary, sp, cfg.visible, profile_dir_arg).await?;
             let base = browser.base();
-            Ok((Some(browser), base))
+            Ok((Some(browser), base, None))
         }
         crate::realbrowser::Mode::Profile => {
             if spec.binary.as_os_str().is_empty() {
@@ -768,7 +776,7 @@ pub async fn launch_lane() -> Result<(Option<Browser>, String)> {
             let browser =
                 Browser::launch_real(&spec.binary, sp, cfg.visible, profile_dir_arg).await?;
             let base = browser.base();
-            Ok((Some(browser), base))
+            Ok((Some(browser), base, None))
         }
         crate::realbrowser::Mode::Auto => unreachable!("effective_mode resolves Auto"),
     }

@@ -77,22 +77,25 @@ fn devtools_client() -> Result<&'static reqwest::Client> {
         .map_err(|e| BladeError::Other(format!("failed to build devtools HTTP client: {e}")))
 }
 
+async fn discover<T: serde::de::DeserializeOwned>(base: &str, path: &str) -> Result<T> {
+    let response = devtools_client()?
+        .get(format!("http://{base}/{path}"))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(response.json().await?)
+}
+
 /// Fetch `/json/version` from a browser debug endpoint.
 ///
 /// `base` is the `host:port` (no scheme), e.g. `127.0.0.1:9222`.
 pub async fn version(base: &str) -> Result<VersionInfo> {
-    let url = format!("http://{base}/json/version");
-    let client = devtools_client()?;
-    let info: VersionInfo = client.get(&url).send().await?.json().await?;
-    Ok(info)
+    discover(base, "json/version").await
 }
 
 /// List all targets from `/json`.
 pub async fn list_targets(base: &str) -> Result<Vec<TargetInfo>> {
-    let url = format!("http://{base}/json");
-    let client = devtools_client()?;
-    let targets: Vec<TargetInfo> = client.get(&url).send().await?.json().await?;
-    Ok(targets)
+    discover(base, "json").await
 }
 
 /// Convenience: list only page-type targets with a usable WebSocket URL.
@@ -121,7 +124,7 @@ pub async fn first_page_target(base: &str) -> Result<TargetInfo> {
 }
 
 /// The most useful page of `pages` (see [`first_page_target`] for the order).
-pub fn pick_best_page(mut pages: Vec<TargetInfo>) -> Option<TargetInfo> {
+pub(super) fn pick_best_page(mut pages: Vec<TargetInfo>) -> Option<TargetInfo> {
     let priority = |url: &str| -> u8 {
         if url.starts_with("https://") || url.starts_with("http://") {
             0
@@ -148,7 +151,5 @@ pub fn pick_best_page(mut pages: Vec<TargetInfo>) -> Option<TargetInfo> {
 /// Best-effort raw JSON dump of `/json` — used by the probe subcommand for
 /// diagnostics. Returns the parsed value so callers can pretty-print.
 pub async fn raw_targets(base: &str) -> Result<Value> {
-    let url = format!("http://{base}/json");
-    let client = devtools_client()?;
-    Ok(client.get(&url).send().await?.json().await?)
+    discover(base, "json").await
 }

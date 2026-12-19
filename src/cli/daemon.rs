@@ -643,9 +643,10 @@ async fn launch_browser() -> Result<(Page, Option<crate::browser::Browser>)> {
     // daemon or MCP process. The daemon/MCP loops additionally detect the
     // change mid-session and relaunch a live browser (see run_daemon).
     crate::realbrowser::init_lane();
-    let (browser, base) = crate::browser::launch_lane().await?;
+    let (browser, base, ws_path) = crate::browser::launch_endpoint().await?;
     let result = async {
-        let (session, browser_client) = crate::cdp::attach_session(&base).await?;
+        let (session, browser_client) =
+            crate::cdp::attach_session(&base, ws_path.as_deref()).await?;
         let page = Page::attach(session, &base, browser_client).await?;
         if browser.is_some() && !crate::realbrowser::real_lane() {
             crate::logins::restore(page.cdp_ref()).await?;

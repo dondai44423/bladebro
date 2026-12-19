@@ -55,6 +55,7 @@ pub use self::flags::{
     set_launched_headless, set_launched_no_sandbox, set_launched_pipe, GlReconcile, GlStage,
     GpuState, Transport,
 };
+pub(crate) use self::launch::launch_endpoint;
 pub use self::launch::launch_lane;
 pub use self::probe::{probe_gl_live, GlLive, WorkerEvidence};
 // Chromium appends a singleton socket name under TMPDIR. Hermes and other

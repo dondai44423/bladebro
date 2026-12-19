@@ -84,8 +84,7 @@ impl Page {
         self.cdp.reset_isolated();
     }
 
-    /// List the browser's page targets — over the pipe's browser-level
-    /// connection in pipe mode, over the HTTP debug endpoint in WS mode.
+    /// List pages over the browser connection (pipe or inspect) or HTTP.
     pub(super) async fn list_page_targets(&self) -> Vec<crate::cdp::TargetInfo> {
         if let Some(bc) = &self.browser_client {
             // Short timeout: Target.getTargets is browser-level and should

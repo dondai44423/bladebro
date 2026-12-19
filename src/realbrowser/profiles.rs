@@ -182,7 +182,8 @@ pub fn devtools_browser_ws_path(root: &Path, port: u16) -> Option<String> {
         return None;
     }
     let path = lines.next()?.trim();
-    (path.starts_with("/devtools/browser/") && !path.contains(char::is_whitespace))
+    let id = path.strip_prefix("/devtools/browser/")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         .then(|| path.to_string())
 }
 

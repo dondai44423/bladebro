@@ -302,6 +302,12 @@ mod tests {
         assert_eq!(path_for(ok, 9334), None);
         assert_eq!(path_for("9333\n", 9333), None);
         assert_eq!(path_for("9333\n/json/version\n", 9333), None);
+        for id in ["", "../x", "..", "x y", "x?y", "x#y", "%2e%2e"] {
+            assert_eq!(
+                path_for(&format!("9333\n/devtools/browser/{id}"), 9333),
+                None
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

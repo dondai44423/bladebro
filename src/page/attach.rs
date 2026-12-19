@@ -43,8 +43,8 @@ pub(crate) fn accept_language_header(locale: &str) -> String {
 impl Page {
     /// Attach to an existing page target over `cdp`, enable the core domains,
     /// and run an initial capture to seed the model.
-    /// `browser_client` is the browser-level connection in pipe mode (S1) —
-    /// used for tab listing since pipe mode has no HTTP debug endpoint.
+    /// Pipe and Chrome's inspect mode reuse the browser connection for
+    /// tab operations because neither offers HTTP discovery.
     pub async fn attach(
         mut cdp: CdpSession,
         base: &str,

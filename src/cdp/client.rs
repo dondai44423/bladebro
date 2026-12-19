@@ -101,7 +101,7 @@ impl CdpClient {
     }
 
     /// [`connect`](Self::connect) with a caller-chosen handshake deadline.
-    pub async fn connect_with_deadline(ws_url: &str, deadline: Duration) -> Result<Self> {
+    pub(super) async fn connect_with_deadline(ws_url: &str, deadline: Duration) -> Result<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_CDP_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_CDP_MESSAGE_BYTES));

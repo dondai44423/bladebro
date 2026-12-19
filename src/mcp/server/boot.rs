@@ -101,9 +101,9 @@ pub(super) async fn launch_browser(
     // navigator.webdriver) and never the isolated agent browser — this lane
     // launches or attaches the user's own browser (see `launch_lane`).
     if crate::realbrowser::real_lane() && port == 0 {
-        let (browser, base) = crate::browser::launch_lane().await?;
+        let (browser, base, ws_path) = crate::browser::launch_endpoint().await?;
         let result = async {
-            let (session, browser_client) = cdp::attach_session(&base).await?;
+            let (session, browser_client) = cdp::attach_session(&base, ws_path.as_deref()).await?;
             let page = Page::attach(session, &base, browser_client).await?;
             Ok(page)
         }

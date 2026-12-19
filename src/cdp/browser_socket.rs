@@ -21,13 +21,9 @@ const APPROVAL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Session for the best page at `base`, plus the browser-level client when the
 /// browser socket was used (`None` for plain HTTP discovery).
-pub async fn attach_session(base: &str) -> Result<(CdpSession, Option<CdpClient>)> {
-    attach_session_with(base, || lane_ws_path(base)).await
-}
-
-async fn attach_session_with(
+pub(crate) async fn attach_session(
     base: &str,
-    ws_path: impl FnOnce() -> Option<String>,
+    ws_path: Option<&str>,
 ) -> Result<(CdpSession, Option<CdpClient>)> {
     let http_err = match first_page_target(base).await {
         Ok(target) => {
@@ -36,13 +32,14 @@ async fn attach_session_with(
         }
         Err(e) => e,
     };
-    let Some(path) = ws_path() else {
+    let Some(path) = ws_path else {
         return Err(http_err);
     };
+    eprintln!("[realbrowser] If Chrome asks, click Allow to attach (up to 60 seconds).");
     match browser_session(&format!("ws://{base}{path}")).await {
         Ok((session, client)) => Ok((session, Some(client))),
         Err(e) => Err(BladeError::Other(format!(
-            "{http_err}; browser WebSocket fallback failed: {e}"
+            "{http_err}; browser WebSocket failed: {e}. Check the Chrome approval prompt."
         ))),
     }
 }
@@ -55,13 +52,15 @@ async fn browser_session(ws_url: &str) -> Result<(CdpSession, CdpClient)> {
         .into_iter()
         .flatten()
         .filter(|t| t["type"] == "page")
-        .map(|t| TargetInfo {
-            id: t["targetId"].as_str().unwrap_or_default().into(),
-            kind: "page".into(),
-            url: t["url"].as_str().unwrap_or_default().into(),
-            title: t["title"].as_str().unwrap_or_default().into(),
-            attached: t["attached"].as_bool().unwrap_or(false),
-            web_socket_debugger_url: None,
+        .filter_map(|t| {
+            Some(TargetInfo {
+                id: t["targetId"].as_str()?.into(),
+                kind: "page".into(),
+                url: t["url"].as_str().unwrap_or_default().into(),
+                title: t["title"].as_str().unwrap_or_default().into(),
+                attached: t["attached"].as_bool().unwrap_or(false),
+                web_socket_debugger_url: None,
+            })
         })
         .collect();
     let target = pick_best_page(pages).ok_or(BladeError::NoTarget)?;
@@ -75,17 +74,6 @@ async fn browser_session(ws_url: &str) -> Result<(CdpSession, CdpClient)> {
         .as_str()
         .ok_or_else(|| BladeError::Other("Target.attachToTarget returned no sessionId".into()))?;
     Ok((CdpSession::child(client.clone(), sid), client))
-}
-
-/// Real lane only: the browser ws path from the selected profile's
-/// `DevToolsActivePort`, when that file names the same port as `base`.
-fn lane_ws_path(base: &str) -> Option<String> {
-    if !crate::realbrowser::real_lane() {
-        return None;
-    }
-    let port = base.rsplit(':').next()?.parse::<u16>().ok()?;
-    let (_, profile) = crate::realbrowser::resolve_selection(&crate::realbrowser::config()).ok()?;
-    crate::realbrowser::devtools_browser_ws_path(&profile.root, port)
 }
 
 #[cfg(test)]
@@ -142,10 +130,19 @@ mod tests {
             }
         });
 
-        let (session, client) =
-            attach_session_with(&base, || Some("/devtools/browser/mock-id".into()))
+        for err in [
+            super::super::discovery::version(&base).await.unwrap_err(),
+            attach_session(&base, None)
                 .await
-                .expect("fallback attach");
+                .err()
+                .expect("missing endpoint"),
+        ] {
+            assert!(err.to_string().contains("404"), "{err}");
+        }
+        assert_eq!(conns.load(Ordering::SeqCst), 0);
+        let (session, client) = attach_session(&base, Some("/devtools/browser/mock-id"))
+            .await
+            .expect("fallback attach");
         assert!(client.is_some());
         assert_eq!(session.session_id(), Some("S-WEB"));
         assert_eq!(conns.load(Ordering::SeqCst), 1);
