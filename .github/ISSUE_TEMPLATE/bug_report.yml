@@ -14,13 +14,25 @@ body:
     id: reproduce
     attributes:
       label: Steps to reproduce
-      description: The exact sequence that triggers the bug.
+      description: Give the exact steps, what you expected and what you saw. Remove credentials, cookies and private URLs.
       placeholder: |
         1. Navigate to https://...
         2. Call `act click e3`
         3. Observe...
     validations:
       required: true
+  - type: input
+    id: driver
+    attributes:
+      label: Bladebro version
+      description: Paste the output of `bladebro --version` from the affected machine.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Where did the browser run?
+      placeholder: Laptop or remote server, desktop or virtual display, agent or real-browser mode
   - type: dropdown
     id: action
     attributes:
@@ -63,5 +75,5 @@ body:
     id: logs
     attributes:
       label: Error output
-      description: Stderr output or MCP error response. Paste raw — no screenshots.
+      description: Paste relevant stderr or the MCP error as text. Remove credentials and private data.
       render: shell

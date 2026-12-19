@@ -55,6 +55,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bladebro-units"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "reqwest",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

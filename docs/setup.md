@@ -100,6 +100,8 @@ Use the same `--profile` for setup and restore when choosing a named profile. `H
 
 ## From source
 
+**Working on the repository?** Start with the [development workflow](../CONTRIBUTING.md#development-workflow). In a server-backed checkout, run `just bin` and `just on target/gate/bladebro --version`. The release commands below are for a standalone installation on a machine that permits local builds.
+
 The crate declares Rust 1.86 as its minimum and the checkout pins the toolchain used by CI. Use the repository pin for development.
 
 ```sh
@@ -108,8 +110,6 @@ cd bladebro
 cargo build --release
 ./target/release/bladebro doctor
 ```
-
-See [Contributing](../CONTRIBUTING.md) for the edit and verification workflow.
 
 ## Updating
 

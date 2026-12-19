@@ -18,13 +18,36 @@ on:
     paths-ignore: *docs-ignore
 
 # A newer push to the same PR supersedes the older run. Never cancel
-# main/dispatch runs: a release reads the exact commit's result.
+# main/dispatch runs. A release checks its own tagged commit.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # release-prep pushes main and its exact tag atomically. The tag owns the
+  # same gate. Keep MSRV and Android here, including on release commits.
+  plan:
+    if: >-
+      github.event_name == 'push' && startsWith(github.event.head_commit.message, 'release: v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tagged: ${{ steps.release.outputs.tagged }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - id: release
+        run: |
+          version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          if git tag --points-at HEAD | grep -Fx "v$version"; then
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+          fi
+
   gate:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result != 'failure' && needs.plan.outputs.tagged != 'true' }}
     uses: ./.github/workflows/gate.yml
 
   msrv:

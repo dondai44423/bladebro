@@ -19,23 +19,35 @@ path = "src/main.rs"
 name = "hermes_cli"
 harness = false
 
+[workspace]
+members = ["tools/units"]
+default-members = ["."]
+
+[workspace.dependencies]
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "io-util", "io-std", "signal", "process"] }
+url = "2"
+
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "io-util", "io-std", "signal", "process"] }
+tokio.workspace = true
 # CDP transport — plain ws:// to localhost; no TLS feature needed (avoids any OpenSSL)
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
 # HTTP discovery of CDP targets (rustls — no system OpenSSL, portable binary)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest.workspace = true
 # Errors + logging
-thiserror = "2"
+thiserror.workspace = true
 tracing = "0.1"
-libc = "0.2"
+libc.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
+url.workspace = true
 # Decode Page.printToPDF output (base64) into PDF bytes for the artifact file.
 # Compile-time only, no transitive deps.
 base64 = "0.23"
@@ -52,18 +64,16 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
-# The gate profile: what `cargo test`, CI and release.sh compile the suite
-# with. Release codegen (opt-level 3, no debug info, stripped) without LTO.
-# Thin LTO + codegen-units=1 is worth it only for the shipped artifact
-# (measured 2026-11-13, i5-1145G7: 8.2 MB vs 11.9 MB binary, 4.8 vs 4.9 ms
-# startup) and it makes every one of the 21 test binaries re-run the LTO
-# pass — edit → all test binaries: 420 s at release vs 27 s here. The shipped
-# artifacts still build with `cargo build --release`.
+# Local edits, tests, Clippy and CI share the same artifacts. Keep release
+# assertion and overflow settings, but leave LLVM optimization to shipping.
 [profile.gate]
 inherits = "release"
+opt-level = 0
 lto = false
-codegen-units = 16
+codegen-units = 256
 incremental = true
-# Keep symbols in test binaries: a failing gate should name its frames, and
-# skipping the strip step is also marginally faster than doing it.
 strip = "none"
+
+# Limit per-crate overhead for dependencies that rarely change.
+[profile.gate.package."*"]
+codegen-units = 16

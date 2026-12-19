@@ -1,10 +1,8 @@
 name: Release
 
-# Tag-driven. `git push origin main --tags` (or scripts/release-prep.sh) is
-# the whole local action: every artifact is built on a native runner in
-# PARALLEL, the fast gate must pass, and the public order is fixed —
-# assets first, then npm (platforms before launcher), then Latest last.
-# Nothing is built on the developer machine.
+# The tag starts checks and four parallel build jobs. One Mac builds
+# both architectures. All five binaries must pass before publication.
+# Order: draft assets, platform packages, launcher, registry checks, Latest.
 on:
   push:
     tags: ["v*"]
@@ -35,8 +33,11 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
+      revision: ${{ steps.v.outputs.revision }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
       - id: v
         env:
           TAG_INPUT: ${{ github.event.inputs.tag }}
@@ -46,12 +47,16 @@ jobs:
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: bad tag '$tag'" >&2; exit 1; }
           v="${tag#v}"
           python3 scripts/check-release-tree.py "$v"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
   gate:
     needs: plan
     uses: ./.github/workflows/gate.yml
+    with:
+      release: true
+      revision: ${{ needs.plan.outputs.revision }}
 
   build:
     needs: plan
@@ -80,18 +85,15 @@ jobs:
             asset: windows-x64
             legacy: windows-x86_64
             bin: target/x86_64-pc-windows-msvc/release/bladebro.exe
+          # One Apple Silicon runner builds both Mach-O targets in one
+          # Cargo invocation. Share host tools and queue for a Mac only once.
           - os: macos-26
-            target: aarch64-apple-darwin
-            asset: darwin-arm64
-            legacy: macos-aarch64
-            bin: target/aarch64-apple-darwin/release/bladebro
-          - os: macos-26
-            target: x86_64-apple-darwin
-            asset: darwin-x64
-            legacy: macos-x86_64
-            bin: target/x86_64-apple-darwin/release/bladebro
+            target: aarch64-apple-darwin,x86_64-apple-darwin
+            asset: macos
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -110,28 +112,36 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${{ matrix.zig }}" == "true" ]]; then
-            cargo zigbuild --release --target ${{ matrix.zig_target }}
+            cargo zigbuild --locked --release --target ${{ matrix.zig_target }}
           elif [[ "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target ${{ matrix.target }}
+            RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release --target ${{ matrix.target }}
             "./${{ matrix.bin }}" --version
             product=$(powershell -NoProfile -Command "(Get-Item '${{ matrix.bin }}').VersionInfo.ProductName" | tr -d '\r\n')
             [[ "$product" == "Bladebro" ]] || { echo "ERROR: Windows PE ProductName is '$product', want 'Bladebro'" >&2; exit 1; }
           else
-            cargo build --release --target ${{ matrix.target }}
+            cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
+            ./target/aarch64-apple-darwin/release/bladebro --version
           fi
       - name: Package (binary, legacy name, checksums)
         shell: bash
         run: |
           set -euo pipefail
-          src="${{ matrix.bin }}"
-          test -s "$src" || { echo "ERROR: missing $src" >&2; exit 1; }
-          ext=""
-          [[ "$src" == *.exe ]] && ext=".exe"
           mkdir -p dist
-          cp "$src" "dist/bladebro-${{ matrix.asset }}$ext"
-          cp "$src" "dist/bladebro-${{ matrix.legacy }}$ext"
-          ( cd dist && sha256sum "bladebro-${{ matrix.asset }}$ext" | tr -d '\r' | sed 's/ \*/  /' > "bladebro-${{ matrix.asset }}$ext.sha256" )
-          ( cd dist && sha256sum "bladebro-${{ matrix.legacy }}$ext" | tr -d '\r' | sed 's/ \*/  /' > "bladebro-${{ matrix.legacy }}$ext.sha256" )
+          package() {
+            local src="$1" asset="$2" legacy="$3" ext="" name
+            test -s "$src" || { echo "ERROR: missing $src" >&2; exit 1; }
+            [[ "$src" == *.exe ]] && ext=".exe"
+            for name in "bladebro-$asset$ext" "bladebro-$legacy$ext"; do
+              cp "$src" "dist/$name"
+              ( cd dist && sha256sum "$name" | tr -d '\r' | sed 's/ \*/  /' > "$name.sha256" )
+            done
+          }
+          if [[ "${{ matrix.asset }}" == macos ]]; then
+            package target/aarch64-apple-darwin/release/bladebro darwin-arm64 macos-aarch64
+            package target/x86_64-apple-darwin/release/bladebro darwin-x64 macos-x86_64
+          else
+            package "${{ matrix.bin }}" "${{ matrix.asset }}" "${{ matrix.legacy }}"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: assets-${{ matrix.asset }}
@@ -146,6 +156,8 @@ jobs:
       tag: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -183,6 +195,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/setup-node@v7
         with:
           node-version: "24"

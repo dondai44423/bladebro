@@ -1,0 +1,22 @@
+[package]
+name = "bladebro-units"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.86"
+publish = false
+license = "Apache-2.0"
+
+# Only an explicit focused run selects this target. The suite always tests
+# the same modules in the product, including their real callers.
+[lib]
+path = "../../src/units.rs"
+test = false
+doctest = false
+
+[dev-dependencies]
+libc.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

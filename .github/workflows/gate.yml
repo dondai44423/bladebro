@@ -1,14 +1,16 @@
 name: Gate
 
-# The one blocking gate, callable from CI and from the tag-driven release.
-# Three jobs run in PARALLEL: the Linux lint+test suite, a compile/lint check
-# for every other published target, and a native macOS/Windows build+unit
-# check. All of it finishes in ~5–7 minutes of wall clock, and every job uses
-# the same pinned toolchain as the developer machine (rust-toolchain.toml) —
-# a drifting `stable` is how two releases failed on lints the local clippy
-# could not see.
+# The release matrix already links and inspects the shipping binaries.
+# Ordinary CI links the native CLI with the same profile as the tests.
 on:
   workflow_call:
+    inputs:
+      revision:
+        type: string
+        default: ""
+      release:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 env:
@@ -22,24 +24,25 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --check
+      - name: Format and workflow checks
+        run: |
+          cargo fmt --all --check
+          python3 tools/test_workflow.py
       - name: Oracle evidence parser
         run: python3 tools/diff_oracle/test_oracle.py
       - name: Clippy (host + all targets)
-        run: cargo clippy --release --all-targets -- -D warnings
+        run: cargo clippy --locked --profile gate --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --profile gate
+        run: python3 tools/workflow.py test
 
-  # Compile + lint the four non-host targets on one Linux runner. `check`
-  # needs no linker, so this is the cheap net for cfg-only breakage — the
-  # class that green local clippy misses (macOS/Windows clippy caught it in
-  # CI, two releases in a row) — without waiting on a native runner.
+  # Compile non-host cfg paths on four Linux runners without linking.
   cross:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -57,6 +60,8 @@ jobs:
             zig: aarch64-linux-gnu
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -87,18 +92,27 @@ jobs:
       - name: Check the target
         run: cargo check --locked --all-targets --target ${{ matrix.target }}
 
-  # Native compile, unit tests and a link of the shipped profile. The browser
-  # probes are NOT here: they are parallel jobs in probes.yml, so a slow or
-  # flaky browser step can never hold up a merge or a release gate.
+  # Link the CLI once per native platform. Tagged builds link in release.yml.
   native:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-latest]
+        include:
+          - os: macos-26
+            target: aarch64-apple-darwin
+            flags: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            flags: "-C target-feature=+crt-static"
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.revision || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
@@ -106,18 +120,19 @@ jobs:
         with:
           key: native-${{ matrix.os }}
       - name: Check (all targets)
-        run: cargo check --locked --all-targets
+        run: cargo check --locked --profile gate --all-targets
       - name: Unit tests
-        run: cargo test --profile gate --lib
-      - name: Release link
+        run: cargo test --locked --profile gate --lib
+      - name: Native CLI and version metadata
+        if: ${{ !inputs.release }}
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --locked --profile gate --bin bladebro
+          bin=target/${{ matrix.target }}/gate/bladebro
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build --release
-            ./target/release/bladebro.exe --version
-            product=$(powershell -NoProfile -Command "(Get-Item 'target/release/bladebro.exe').VersionInfo.ProductName" | tr -d '\r\n')
+            bin="$bin.exe"
+            product=$(powershell -NoProfile -Command "(Get-Item '$bin').VersionInfo.ProductName" | tr -d '\r\n')
             [[ "$product" == "Bladebro" ]] || { echo "ERROR: Windows PE ProductName is '$product', want 'Bladebro'" >&2; exit 1; }
-          else
-            cargo build --release
           fi
+          "$bin" --version

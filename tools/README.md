@@ -1,8 +1,14 @@
 # Verification Probes (`tools/`)
 
-Live verification instruments for Bladebro. Every probe isolates its own scratch `BLADE_HOME` and local fixtures (never touching a personal browser profile), resolves the binary from `BLADEBRO` (falling back to `target/release/bladebro`), and verifies live browser readback rather than exit codes.
+Follow the [development workflow](../CONTRIBUTING.md#development-workflow) from the repository root. Use the CLI built by `just ready` or `just bin`. Select only the probe covering the change and verify its browser readback. CI runs the core set in parallel.
 
-Point `BLADEBRO=$PWD/target/gate/bladebro` while iterating locally. Run **only** the probe covering your change; the core set executes in parallel in `.github/workflows/probes.yml` (nightly, tag, manual).
+**The table lists commands for the build host.** In a server-backed checkout, send each command through `just on`. Use `just on sh -ec '…'` for a command containing shell variables, assignments or `&&` so every step runs there. The shared builder sets `BLADEBRO` and provides a disposable `BLADE_HOME`. Keep personal profiles out of probes.
+
+```sh
+just on python3 tools/reliability_probe/agent_contract.py
+```
+
+On an independent machine without a runner, set `BLADEBRO=$PWD/target/gate/bladebro` in the environment and use a scratch browser profile.
 
 ## Core CI Probes (`probes.yml`)
 
@@ -32,4 +38,4 @@ Point `BLADEBRO=$PWD/target/gate/bladebro` while iterating locally. Run **only**
 | `python3 tools/reliability_probe/run.py` / `polish.py` / `live464.py` / `qol465.py` | Extended regression batteries for state fidelity, popups, markdown/log bounds, root waits, and explicit toggle fills (`POLISH_OUT` saves JSON-RPC receipts) |
 | `node tools/reliability_probe/pi-stdio.mjs` | Pi extension registration, 5-tool MCP handshake, and clean EOF teardown (Node ≥ 23) |
 | `node tools/dsh_probe/package.mjs` / `run.mjs` / `profile.mjs` / `stock-browser.mjs` | DeepSeek Harness Cordis bundle resolver (`package.mjs`), live MCP bridge + attachment store (`DSH_RUNTIME=...`, Node ≥ 22.19), and full Web profile lifecycle (`DSH_HOME=...`) |
-| `python3 tools/hermes_probe/run.py --hermes-root … --python … --output …` | Live `bladebro hermes on|off|status` against an installed Hermes CLI and dispatcher (`tests/hermes_cli.rs` covers the portable mock contract in `cargo test`) |
+| `python3 tools/hermes_probe/run.py --hermes-root … --python … --output …` | Live `bladebro hermes on|off|status` against an installed Hermes CLI and dispatcher (`tests/hermes_cli.rs` covers the portable mock contract in `just test`) |

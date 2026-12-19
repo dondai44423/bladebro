@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
-# ── release-prep.sh: the whole local half of a release, in under a second ──
 # Usage: scripts/release-prep.sh X.Y.Z [--push]
-#
-# It edits versions, promotes the CHANGELOG, commits and tags. It builds
-# NOTHING and runs NO test — the tag is the input to .github/workflows/
-# release.yml, which runs the gate and builds every artifact on native
-# runners in parallel. Long local verification is what this replaces.
+# Prepare the manifests, commit and tag locally. The tag workflow owns
+# compilation, verification and publication.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -60,16 +56,20 @@ for path in Path("npm").glob("*/package.json"):
 print(f"version {version} written to Cargo.toml, Cargo.lock, 6 npm manifests, CHANGELOG")
 PY
 
+python3 scripts/check-release-tree.py "$VERSION"
 git add Cargo.toml Cargo.lock CHANGELOG.md npm/*/package.json
 git commit -q -m "release: v$VERSION"
 git tag -a "v$VERSION" -m "v$VERSION"
 echo "committed and tagged v$VERSION"
 
 if [[ "$PUSH" == "--push" ]]; then
-    git push origin main
-    git push origin "v$VERSION"
-    echo "pushed — .github/workflows/release.yml is building all five artifacts in parallel"
+    git push --atomic origin main "refs/tags/v$VERSION" || {
+        echo "Push failed. The local commit and tag are ready. After fixing the cause, retry:" >&2
+        echo "git push --atomic origin main refs/tags/v$VERSION" >&2
+        exit 1
+    }
+    echo "Pushed v$VERSION. Check builds and publication with just runs."
 else
-    echo "push with:  git push origin main --tags"
-    echo "then watch: gh run watch --workflow Release"
+    echo "push with: git push --atomic origin main refs/tags/v$VERSION"
+    echo "check progress with just runs"
 fi

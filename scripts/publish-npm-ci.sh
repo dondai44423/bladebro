@@ -19,25 +19,35 @@ VERSION=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 [[ -n "$VERSION" ]] || { echo "ERROR: no version in Cargo.toml" >&2; exit 1; }
 echo "publishing bladebro v$VERSION from $DIST"
 
-for pkg in bladebro bladebro-linux-x64 bladebro-linux-arm64 bladebro-windows-x64 bladebro-darwin-x64 bladebro-darwin-arm64; do
+platforms=(bladebro-linux-x64 bladebro-linux-arm64 bladebro-windows-x64 bladebro-darwin-x64 bladebro-darwin-arm64)
+for pkg in bladebro "${platforms[@]}"; do
     want=$(python3 -c "import json;print(json.load(open('npm/$pkg/package.json'))['version'])")
     [[ "$want" == "$VERSION" ]] || { echo "ERROR: npm/$pkg is $want, Cargo.toml is $VERSION" >&2; exit 1; }
 done
 
 is_published() {
-    npm view "$1@$VERSION" version --prefer-online 2>/dev/null | grep -Fxq "$VERSION"
+    local reply
+    if reply=$(npm view "$1@$VERSION" version --prefer-online --fetch-retries=1 --fetch-timeout=8000 --fetch-retry-mintimeout=1000 2>&1); then
+        if grep -Fxq "$VERSION" <<< "$reply"; then return 0; fi
+    elif grep -q 'E404' <<< "$reply"; then
+        return 1
+    fi
+    echo "ERROR: cannot verify $1@$VERSION with npm" >&2
+    return 2
 }
 
 # Fail closed if the public launcher itself is already live at this version.
 if is_published "bladebro"; then
     echo "ERROR: bladebro@$VERSION is already published — never republish a release" >&2
     exit 1
+elif [[ $? != 1 ]]; then
+    exit 1
 fi
 
 copy() {
     [[ -f "$1" ]] || { echo "ERROR: missing $1" >&2; exit 1; }
     cp "$1" "$2"
-    chmod +x "$2" 2>/dev/null || true
+    chmod +x "$2"
 }
 copy "$DIST/bladebro-linux-x64"   npm/bladebro-linux-x64/bladebro
 copy "$DIST/bladebro-linux-arm64" npm/bladebro-linux-arm64/bladebro
@@ -56,6 +66,8 @@ publish_pkg() {
         fi
         echo "ERROR: $pkg@$VERSION is already published — never republish a version" >&2
         exit 1
+    elif [[ $? != 1 ]]; then
+        exit 1
     fi
 
     local attempt log
@@ -73,6 +85,9 @@ publish_pkg() {
             echo "  $pkg@$VERSION confirmed live on registry after transient error"
             rm -f "$log"
             return 0
+        elif [[ $? != 1 ]]; then
+            rm -f "$log"
+            exit 1
         fi
         if grep -qE 'TLOG_CREATE_ENTRY_ERROR|E5[0-9]{2}|E429|ETIMEDOUT|ECONNRESET|EAI_AGAIN' "$log"; then
             rm -f "$log"
@@ -92,23 +107,44 @@ publish_pkg() {
     exit 1
 }
 
-for pkg in bladebro-linux-x64 bladebro-linux-arm64 bladebro-windows-x64 bladebro-darwin-x64 bladebro-darwin-arm64; do
-    publish_pkg "$pkg" 1
+# The platform packages are independent. Wait for every publisher even if
+# one fails, and never start the launcher after a partial batch.
+pids=()
+for pkg in "${platforms[@]}"; do
+    publish_pkg "$pkg" 1 &
+    pids+=("$!")
 done
+failed=0
+for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then failed=1; fi
+done
+if (( failed )); then
+    echo "ERROR: a platform failed, launcher withheld" >&2
+    exit 1
+fi
 publish_pkg bladebro 0
 
-# Registry propagation: a bounded wait, not the old ten-minute window. Each
-# package must be visible at this version before the release goes Latest.
-echo "verifying the registry..."
-for _ in $(seq 1 30); do
-    ok=0
-    for pkg in bladebro bladebro-linux-x64 bladebro-linux-arm64 bladebro-windows-x64 bladebro-darwin-x64 bladebro-darwin-arm64; do
-        if is_published "$pkg"; then
-            ok=$((ok + 1))
-        fi
+# Check all six in parallel. Keep registry confirmation as the final
+# requirement for Latest and only retry versions still missing.
+pending=(bladebro "${platforms[@]}")
+deadline=$((SECONDS + 300))
+while (( SECONDS < deadline )); do
+    pids=()
+    for pkg in "${pending[@]}"; do
+        is_published "$pkg" &
+        pids+=("$!")
     done
-    [[ "$ok" == 6 ]] && { echo "all six packages live at v$VERSION"; exit 0; }
-    sleep 10
+    missing=()
+    for i in "${!pids[@]}"; do
+        if ! wait "${pids[i]}"; then missing+=("${pending[i]}"); fi
+    done
+    if (( ${#missing[@]} == 0 )); then
+        echo "all six packages live at v$VERSION"
+        exit 0
+    fi
+    pending=("${missing[@]}")
+    echo "waiting for npm: ${pending[*]}"
+    sleep 5
 done
-echo "ERROR: packages did not all appear within 300s — never republish; re-check, then expose Latest" >&2
+echo "ERROR: registry visibility not confirmed for ${pending[*]} — check before exposing Latest" >&2
 exit 1

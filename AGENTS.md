@@ -8,6 +8,20 @@ Bladebro is a single Rust binary (`bladebro`) providing an MCP stdio server (`bl
 - **Stable, self-healing refs (`e1`, `e2`, …)**: keyed by `framePath|role|name|rank` plus an FNV-1a structural fingerprint so refs survive React/Vue/Angular re-renders and retired refs heal through the ref graveyard.
 - **Two lanes**: the default `agent` lane launches an owned Chromium + seasoned profile with full stealth; the real-browser lane (`bladebro rb on`) drives a user's installed Chromium-family browser (`auto`/`clone`/`profile`/`attach`) with page injection completely disabled.
 
+## Edit loop
+
+**Run `just` before the first check.** Follow the [development workflow](CONTRIBUTING.md#development-workflow). On a machine that requires a build server, keep edits, formatting, review and Git operations here. Send every build, lint, test, benchmark, browser run and issue reproduction to the server through the recipes below. Use `just on <command> [args...]` for any other check, including direct Cargo, Node, Python and CLI commands shown elsewhere.
+
+If the expected runner is absent, changed or offline, stop and report the blocker. Never switch to a local build, change the runner settings, bypass the compiler guard or use a local target binary. Keep all code edits in the original checkout.
+
+1. Run **`just dev <file-or-module>`** after the edit. Examples are `just dev src/ui.rs`, `just dev cli::args` and `just dev tests/page_unit.rs`. Prefer file paths for UI, framing, artifacts and platform edits to use the smaller test build. If tests live in the parent or caller, select that module. Skip preliminary builds.
+2. Use **`just ready` once** before opening a PR. It checks formatting, workflow routing, Clippy and the full suite. Tests build the CLI too. Run `just bin` only when a probe needs a binary and the suite hasn't already built it.
+3. Use [the matching live probe](#targeted-verification) when behavior needs a live check. Stop after verification unless asked to ship. Leave release builds to CI. For an authorized release, the maintainer uses `just ship X.Y.Z` once. `just runs` reports this commit's workflows without polling.
+
+## Working an issue
+
+Read the thread in order and identify the behavior the maintainer wants. Reproduce on the build host using the affected version and a disposable browser profile, then add the smallest regression case and check an unaffected case. Run the matching probe against the new binary and read its output. If the report depends on another OS or a user's browser, state what the Linux run leaves open. See [the development workflow](CONTRIBUTING.md#development-workflow).
+
 ## Hard Invariants
 
 Violating any rule below is an automatic rejection:
@@ -50,29 +64,20 @@ Big modules follow **thin parent + focused children**: `src/foo.rs` holds the pu
 | OS process/signal/job abstractions, artifacts, UI | `src/platform.rs` + `src/platform/`, `src/artifacts.rs`, `src/ui.rs`, `src/error.rs` |
 | Integration tests & fixtures / live probes | `tests/`, `tools/` (see [tools/README.md](tools/README.md)) |
 
-## Build, Test & Targeted Verification
+## Targeted verification
 
-Toolchain is pinned in `rust-toolchain.toml` (`1.100.0`, matching CI; crate MSRV is `1.86`). Bump the pin only deliberately with the full gate green.
+The [development workflow](CONTRIBUTING.md#development-workflow) owns the commands. The pinned Rust toolchain is 1.100.0 and the minimum supported version is 1.86.
 
-```bash
-cargo check                                               # fast type-check (~3s)
-cargo fmt --check                                         # formatting check
-cargo clippy --release --all-targets -- -D warnings       # zero warnings across all targets
-cargo test --profile gate                                 # unit + integration suite (release codegen, no LTO)
-cargo build --profile gate                                # fast binary for probes → ./target/gate/bladebro
-cargo build --release                                     # shipped LTO binary → ./target/release/bladebro
-```
+Choose the single matching probe from the [probe guide](tools/README.md). Reproduce the issue before editing, then check live browser readback on the same host. Always run probes through `just on` in a server-backed checkout. The full matrix runs in [CI](.github/workflows/probes.yml).
 
-Run **only** the live instrument in [tools/README.md](tools/README.md) that covers what you changed (reproduce before fixing; verify from live readback, never exit code alone). The full probe matrix runs remotely in parallel via `.github/workflows/probes.yml`.
-
-| Touched area | Run locally (with `BLADEBRO=$PWD/target/gate/bladebro`) |
+| Touched area | Matching checks in the probe guide |
 |---|---|
-| Stealth / browser flags / injection | `BLADE_HOME=$(mktemp -d) $BLADEBRO audit` (0 `FAIL`, stable stamps) + `python3 tools/diff_oracle/oracle.py` (`divergent: 0`) + live check on sannysoft / incolumitas / creepjs |
-| Click / type / fill / select / reads / shadow DOM | `python3 tools/qol_probe/run.py` (122 assertions) |
-| Addressing, waits, dialogs, PDFs, proxy redaction | `python3 tools/gap44/probe.py 1 && python3 tools/gap44/probe.py 2` |
-| MCP schemas, preflight, `run`, control inspection | `python3 tools/reliability_probe/agent_contract.py` + `agent_ux.py` |
-| Shutdown storage flush, downloads, launch/lanes | `python3 tools/reliability_probe/persistence.py` / `download.py` / `python3 tools/lane_matrix.py all 5` |
-| Real-browser lane (`src/realbrowser*`) | `python3 tools/diff_oracle/oracle.py --lane real` (`0 expected, 0 divergent`) + `python3 tools/rb_live/attach_drift.py` |
+| Browser flags and injection | Audit and oracle checks in the contribution requirements |
+| Click, type, fill, select, reads and shadow DOM | QoL probe |
+| Addressing, waits, dialogs, PDFs and proxy redaction | Both gap44 phases |
+| MCP schemas, preflight, run and control inspection | Agent contract and UX |
+| Shutdown storage, downloads and launch | Persistence, download and lane matrix |
+| Real-browser mode | Real-lane oracle and attach drift |
 
 ## Conventions & Sharp Edges
 

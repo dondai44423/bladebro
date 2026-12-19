@@ -109,6 +109,10 @@ Start with the agent browser for a clean workspace. Use real-browser mode when a
 
 [Architecture and source map](docs/architecture.md) · [Platform and browser verification](SUPPORT-MATRIX.md) · [Recorded benchmark and methodology](STEALTH_BENCH.md)
 
+## Development
+
+**Run `just` first.** It shows where the checkout sends builds and tests. In a server-backed checkout, edit and review files here. Use the [development workflow](CONTRIBUTING.md#development-workflow) for all builds, tests, benchmarks and browser checks. [Coding agents](AGENTS.md) follow the same workflow.
+
 ## Docs
 
 | Guide | Go here for |
@@ -119,6 +123,7 @@ Start with the agent browser for a clean workspace. Use real-browser mode when a
 | [Configuration](docs/configuration.md) | Browser discovery, storage, proxy setup, Linux displays, and troubleshooting |
 | [Architecture](docs/architecture.md) | Live Page Model, stable refs, recovery, and source layout |
 | [Support matrix](SUPPORT-MATRIX.md) | What was tested and on which systems |
+| [Development workflow](CONTRIBUTING.md#development-workflow) | Build host, tests, issue reproduction, PRs and releases |
 | [Changelog](CHANGELOG.md) | Released behavior and fixes |
 
 ### Limits
