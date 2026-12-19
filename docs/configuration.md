@@ -57,7 +57,7 @@ Advanced compatibility settings include `BLADE_GPU`, `BLADE_WEBGL`, `BLADE_MEDIA
 |---|---|
 | No browser found | Run `bladebro doctor`, install a Chromium-family browser, or set `CHROME_PATH`. |
 | Browser launches on a headless server and immediately exits | Ensure Xvfb and a supported window manager such as `xfwm4` are installed. Doctor checks the display prerequisites. |
-| Flatpak browser has no access to uploads | Use a detected Flatpak export rather than a wrapper around it. On the agent lane, the driver stages uploads into a shared per-process directory and verifies delivery in-page. The desktop D-Bus and portal must be available. |
+| Flatpak browser has no access to uploads | Use a detected Flatpak export rather than a wrapper around it. On the agent lane, the driver stages uploads into a shared per-process directory and verifies delivery in-page. The desktop D-Bus and portal must be available. Flatpak keeps its own desktop search path so Chromium can find its launcher inside the sandbox. |
 | CLI still uses old flags or binary | Run `bladebro stop`, then start the command again. Restart an existing MCP host process separately. |
 | A browser you started stays open after the server exits | External attach leaves shutdown to the caller. |
 | Multiple idle `bladebro` processes exist with no Chrome running | Normal when multiple MCP client sessions are open after `BLADE_IDLE_TIMEOUT` has closed Chrome. Each `bladebro mcp` process lives until its client closes stdio (EOF); calling a browser tool (such as `state tabs`) will relaunch Chrome on demand. |

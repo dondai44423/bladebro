@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Chrome’s remote debugging switch now works with `rb mode attach` and `auto` when Chrome returns HTTP 404 for tab discovery. Click **Allow** in Chrome within 60 seconds. The CLI and MCP reuse that connection for tab operations and leave Chrome open on detach (#109, #111).
+- `rb status` and `rb on` show the display setting and warn when `visible off` launches headless Chrome. Attach leaves the existing window alone. `help act` explains the difference between pointer input and a synthetic DOM click (#108).
+- Flatpak Chromium can find its desktop file again. Bladebro keeps the sandbox’s search path while isolating desktop writes from temporary browser profiles (#107, #108).
+
 ## [4.9.2] - 2026-12-17
 
 ### Fixed
