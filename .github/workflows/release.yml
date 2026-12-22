@@ -12,6 +12,10 @@ on:
         description: "Tag to release (e.g. v4.6.9)"
         required: true
         type: string
+      intel_mac:
+        description: "Use an Intel Mac for both macOS binaries and the native tests"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -56,6 +60,7 @@ jobs:
     uses: ./.github/workflows/gate.yml
     with:
       release: true
+      intel_mac: ${{ inputs.intel_mac == true }}
       revision: ${{ needs.plan.outputs.revision }}
 
   build:
@@ -85,9 +90,9 @@ jobs:
             asset: windows-x64
             legacy: windows-x86_64
             bin: target/x86_64-pc-windows-msvc/release/bladebro.exe
-          # One Apple Silicon runner builds both Mach-O targets in one
-          # Cargo invocation. Share host tools and queue for a Mac only once.
-          - os: macos-26
+          # A single Mac builds both architectures. A manual release can
+          # use the Intel pool when Apple Silicon runners are unavailable.
+          - os: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
             target: aarch64-apple-darwin,x86_64-apple-darwin
             asset: macos
     steps:
@@ -120,7 +125,11 @@ jobs:
             [[ "$product" == "Bladebro" ]] || { echo "ERROR: Windows PE ProductName is '$product', want 'Bladebro'" >&2; exit 1; }
           else
             cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
-            ./target/aarch64-apple-darwin/release/bladebro --version
+            if [[ "${{ runner.arch }}" == "X64" ]]; then
+              ./target/x86_64-apple-darwin/release/bladebro --version
+            else
+              ./target/aarch64-apple-darwin/release/bladebro --version
+            fi
           fi
       - name: Package (binary, legacy name, checksums)
         shell: bash

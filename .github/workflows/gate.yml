@@ -11,6 +11,9 @@ on:
       release:
         type: boolean
         default: false
+      intel_mac:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 env:
@@ -100,8 +103,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
-            target: aarch64-apple-darwin
+          - os: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
+            target: ${{ inputs.intel_mac && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
             flags: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc

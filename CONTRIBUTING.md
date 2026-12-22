@@ -36,6 +36,8 @@ Choose the parent or caller when tests live elsewhere. A missing match fails. Th
 
 **Maintainers** use `just ship X.Y.Z` with committed release notes on clean `main`. It prepares the version and atomically pushes the branch and tag. The tag runs the full gate and builds five binaries. The branch still checks Android and the minimum Rust version. GitHub stages the assets before npm publishes platform packages, then the launcher. Latest waits for all six versions. Check `just runs` for this commit. For a transient runner failure, retry failed jobs with `gh run rerun <run-id> --failed`.
 
+If GitHub repeatedly cancels an Apple Silicon build before a runner starts, check that the release has stopped before publication. Run `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f intel_mac=true` to test and package the same tag on Intel. Both Mac binaries still ship. Never start another publication if the launcher is already live.
+
 Every bug fix requires a regression test in `src/` (`#[cfg(test)]`) or `tests/` (or the matching live probe in `tools/`). Use a disposable `BLADE_HOME` when running manual checks — never point development runs at a personal browser profile.
 
 ## Scope Rules
