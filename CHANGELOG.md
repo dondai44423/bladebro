@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.1] - 2026-12-22
+
 ### Fixed
 
 - Large Unicode file reads validate and count characters in parallel without splitting a character across pages. ASCII paging skips the extra scan, and invalid UTF-8 reports its byte offset.
@@ -2420,7 +2422,8 @@ Pre-release. Hardening pass complete, CLI update pending.
 - Fill only handled text fields (auto-detect type)
 - Multi-tab hang (5s timeout on Input events, 3s on Target.getTargets)
 
-[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.10.0...HEAD
+[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.10.1...HEAD
+[4.10.1]: https://github.com/dondai44423/bladebro/releases/tag/v4.10.1
 [4.10.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.10.0
 [4.9.3]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.3
 [4.9.2]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.2
