@@ -1,0 +1,73 @@
+name: Mac verification
+
+# Native runners may queue for a long time. Test the actual binaries after
+# Release finishes, independently of the publication and its concurrency lock.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  native:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            asset: darwin-arm64
+          - os: macos-26-intel
+            asset: darwin-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          name: release-source
+          path: ${{ runner.temp }}/source
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          name: assets-${{ matrix.asset }}
+          path: ${{ runner.temp }}/dist
+      - name: Verify and run the packaged binary
+        id: verify
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          BLADE_NO_UPDATE_CHECK: "1"
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          commit=$(cat "$RUNNER_TEMP/source/revision")
+          version=$(cat "$RUNNER_TEMP/source/version")
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          bin="./bladebro-$ASSET"
+          shasum -a 256 -c "$bin.sha256"
+          chmod +x "$bin"
+          if [[ "$ASSET" == darwin-arm64 ]]; then codesign --verify --strict "$bin"; fi
+          [[ "$("$bin" version)" == "bladebro $version" ]]
+          "$bin" --version
+          echo "revision=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.verify.outputs.revision }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mac-verification-${{ matrix.asset }}
+      - name: Native unit tests
+        run: cargo test --locked --profile gate --lib

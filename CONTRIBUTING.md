@@ -34,11 +34,13 @@ A source file selects its module by test name. For UI, framing, artifacts and pl
 
 Choose the parent or caller when tests live elsewhere. A missing match fails. The recipes isolate `BLADE_HOME`. On Linux the suite overlaps independent test binaries, runs browser cleanup alone and includes doctests. The release profile retains thin LTO and full optimization.
 
-Pushes and PRs target five minutes. Linux checks both Mac architectures in parallel with the rest of CI. Windows still runs native tests and checks the CLI. For native Mac tests, run `gh workflow run gate.yml --ref <branch>` on demand. Add `-f intel_mac=true` for Intel. Releases always include native Mac tests.
+Pushes and PRs target five minutes. Linux checks both Mac architectures in parallel with the rest of CI. Windows runs native tests and checks the CLI. For a native Mac check before shipping, run `gh workflow run gate.yml --ref <branch>`. Add `-f intel_mac=true` for Intel.
 
-**Maintainers** use `just ship X.Y.Z` with committed release notes on clean `main`. It prepares the version and atomically pushes the branch and tag. The tag runs the full gate and builds five binaries. The branch still checks Android and the minimum Rust version. GitHub stages the assets first. The launcher waits until npm serves all five native versions. GitHub Latest waits for the launcher. Check `just runs` for this commit. For a transient runner failure, retry failed jobs with `gh run rerun <run-id> --failed`.
+**Maintainers** can rehearse a release with `gh workflow run release.yml --ref main`. This builds and verifies all five binaries without publishing. The separate **Mac verification** workflow runs the packaged binaries and unit tests on both Mac architectures after a successful rehearsal or release.
 
-If GitHub repeatedly cancels an Apple Silicon build before a runner starts, check that the release has stopped before publication. Run `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f intel_mac=true` to test and package the same tag on Intel. Both Mac binaries still ship. Never start another publication if the launcher is already live.
+Use `just ship X.Y.Z` with committed release notes on clean `main`. The tag builds all five binaries in parallel on Linux and Windows. Publication waits for the tests, both Mac format checks, ABI checks and checksums. The branch still checks Android and the minimum Rust version. Check `just runs` for this commit.
+
+GitHub stages the assets first. The launcher waits until npm serves all five native versions. GitHub Latest waits for the launcher. For a runner failure before publication, retry failed jobs with `gh run rerun <run-id> --failed`. To publish an existing unpublished tag manually, use `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f publish=true`. Never republish a live launcher.
 
 Every bug fix requires a regression test in `src/` (`#[cfg(test)]`) or `tests/` (or the matching live probe in `tools/`). Use a disposable `BLADE_HOME` when running manual checks — never point development runs at a personal browser profile.
 

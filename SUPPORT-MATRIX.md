@@ -10,8 +10,8 @@ For development checks, use the [development workflow](CONTRIBUTING.md#developme
 |---|---|---|
 | Linux x86_64 | `fmt`, `clippy --profile gate --workspace --all-targets -- -D warnings`, full Rust suite, MSRV `1.86.0` check | glibc `2.28` `zigbuild` + ABI check + binary smoke in `release.yml`; parallel Chrome suite in `probes.yml`; Chrome approval and Flatpak startup on Ubuntu |
 | Linux ARM64 | Cross `cargo check --all-targets` (`zig cc`) | glibc `2.28` `zigbuild` + ABI check in `release.yml`; physical ARM64/Raspberry Pi browser runtime not run |
-| macOS Apple Silicon (`darwin-arm64`) | Linux cross-check on pushes and PRs | Native tests default to `macos-26` on releases and manual Gate runs. Both Mac binaries build together for release. |
-| macOS Intel (`darwin-x64`) | Linux cross-check on pushes and PRs | Manual Gate runs and releases can select `macos-26-intel` for native tests and CLI verification. |
+| macOS Apple Silicon (`darwin-arm64`) | Linux cross-check on pushes and PRs | Linux links for macOS 11 and verifies the ARM64 signature. A separate `macos-26` job runs the packaged binary and native unit tests. |
+| macOS Intel (`darwin-x64`) | Linux cross-check on pushes and PRs | Linux links for macOS 10.12. A separate `macos-26-intel` job runs the packaged binary and native unit tests. |
 | Windows x86_64 | Cross `cargo check --all-targets` + native check, unit tests (`--lib`), and CLI link (`+crt-static` + PE `VERSIONINFO`) on `windows-latest` | Native `windows-latest` MSVC release binary (`+crt-static`, PE `VERSIONINFO` + `asInvoker` manifest) + binary smoke in `release.yml` |
 | Android (`aarch64-linux-android`) | Source compile check (`ci.yml` NDK job) | Source-level `cfg` guard only; no binary published and no runtime claim |
 
@@ -48,7 +48,7 @@ See [tools/README.md](tools/README.md) for exact invocations and pass criteria.
 
 ## Unverified Gaps
 
-- **macOS and Windows browser coverage** includes native compilation, unit tests and release linking. The live browser suite runs on Linux only.
+- **macOS and Windows browser coverage** is limited to native tests and CLI checks. Live browser probes run on Linux. Native Mac results arrive after the release workflow finishes.
 - **Physical ARM64 / Raspberry Pi & SteamOS/Silverblue hosts**: covered by cross-builds, ABI checks, host-selector unit tests, and x86_64 Flatpak runs, not physical device runs.
 - **Commercial upstream proxies & non-stock fork GUIs**: proxy tests use local forward proxies; non-Chromium forks outside manual Helium runs are covered by discovery/ownership fixtures rather than full GUI suites.
 - **`SharedWorker` stealth scope & scanned PDFs**: `SharedWorker` globals remain native by design to avoid breaking module/shared workers; scanned image PDFs have no in-driver OCR (`act download` hands raw bytes to the caller).

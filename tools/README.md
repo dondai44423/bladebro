@@ -29,6 +29,7 @@ On an independent machine without a runner, set `BLADEBRO=$PWD/target/gate/blade
 | Command | Contract verified |
 |---|---|
 | `python3 tools/reliability_probe/release-preflight.py` | Disposable release fixture with fake Git. Checks refusal paths, synchronized versions and atomic push arguments. |
+| `python3 tools/reliability_probe/macos-abi.py <arm64> <x64>` | Verify Mach-O architectures, macOS deployment targets, system libraries and embedded code signatures. |
 | `python3 tools/reliability_probe/linux-abi.py <bins…>` | Release gate (`release.yml`): rejects Linux binaries requiring glibc symbols newer than `2.28` |
 | `python3 tools/rb_live/attach_drift.py` | Switching from attach to agent mode with a live or externally closed tab preserves the original browser. Invalid calls cannot disclose the previous page after a switch. |
 | `HELIUM_BINARY=/path/to/helium python3 tools/rb_live/helium.py` | End-to-end Helium discovery, clone immutability, profile/attach modes, and 5-tool dispatch |

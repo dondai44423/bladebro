@@ -1,7 +1,7 @@
 name: Gate
 
-# CI requests the quick path. Direct dispatch and releases include a
-# native Mac. The release matrix links and inspects its own binaries.
+# Only a direct manual Gate run allocates a Mac here. Release builds
+# run on Linux and Windows, with native Mac checks in a separate workflow.
 on:
   workflow_call:
     inputs:
@@ -12,9 +12,6 @@ on:
         type: string
         default: ""
       release:
-        type: boolean
-        default: false
-      intel_mac:
         type: boolean
         default: false
   workflow_dispatch:
@@ -113,7 +110,7 @@ jobs:
         # Filter before runner allocation. A step condition would still
         # queue the whole job behind a Mac runner on every push.
         os: >-
-          ${{ fromJSON(inputs.quick && '["windows-latest"]' ||
+          ${{ fromJSON((inputs.quick || inputs.release) && '["windows-latest"]' ||
                       inputs.intel_mac && '["windows-latest","macos-26-intel"]' ||
                       '["windows-latest","macos-26"]') }}
     env:

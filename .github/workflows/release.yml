@@ -1,31 +1,31 @@
 name: Release
 
-# The tag starts checks and four parallel build jobs. One Mac builds
-# both architectures. All five binaries must pass before publication.
-# Order: draft assets, confirm platform packages, confirm launcher, Latest.
+# Build all five targets in parallel on Linux and Windows. Native Mac
+# checks consume these exact assets in a separate run after completion.
+# Manual runs verify by default and require a tag plus opt-in to publish.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v4.6.9)"
-        required: true
+        description: "Optional tag (leave empty to test the selected revision)"
+        required: false
         type: string
-      intel_mac:
-        description: "Use an Intel Mac for both macOS binaries and the native tests"
+      publish:
+        description: "Publish the specified tag after verification"
         type: boolean
         default: false
 
 permissions:
-  contents: write
-  id-token: write # npm provenance
+  contents: read
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
+  BLADE_NO_UPDATE_CHECK: "1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 5
@@ -38,18 +38,26 @@ jobs:
       tag: ${{ steps.v.outputs.tag }}
       version: ${{ steps.v.outputs.version }}
       revision: ${{ steps.v.outputs.revision }}
+      publish: ${{ steps.v.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
       - id: v
         env:
-          TAG_INPUT: ${{ github.event.inputs.tag }}
+          TAG_INPUT: ${{ inputs.tag }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish == true }}
         run: |
           set -euo pipefail
-          tag="${TAG_INPUT:-${GITHUB_REF_NAME}}"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: bad tag '$tag'" >&2; exit 1; }
-          v="${tag#v}"
+          tag="$TAG_INPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [[ -n "$tag" || "$PUBLISH" == true ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: publication requires a vX.Y.Z tag" >&2; exit 1; }
+            v="${tag#v}"
+          else
+            v=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
+          fi
+          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           python3 scripts/check-release-tree.py "$v"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -60,7 +68,6 @@ jobs:
     uses: ./.github/workflows/gate.yml
     with:
       release: true
-      intel_mac: ${{ inputs.intel_mac == true }}
       revision: ${{ needs.plan.outputs.revision }}
 
   build:
@@ -90,11 +97,20 @@ jobs:
             asset: windows-x64
             legacy: windows-x86_64
             bin: target/x86_64-pc-windows-msvc/release/bladebro.exe
-          # A single Mac builds both architectures. A manual release can
-          # use the Intel pool when Apple Silicon runners are unavailable.
-          - os: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
-            target: aarch64-apple-darwin,x86_64-apple-darwin
-            asset: macos
+          - os: ubuntu-latest
+            target: aarch64-apple-darwin
+            asset: darwin-arm64
+            legacy: macos-aarch64
+            bin: target/aarch64-apple-darwin/release/bladebro
+            zig: true
+            macos_min: "11.0"
+          - os: ubuntu-latest
+            target: x86_64-apple-darwin
+            asset: darwin-x64
+            legacy: macos-x86_64
+            bin: target/x86_64-apple-darwin/release/bladebro
+            zig: true
+            macos_min: "10.12"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -110,13 +126,18 @@ jobs:
         if: matrix.zig
         with:
           version: 0.17.1
-      - uses: taiki-e/install-action@cargo-zigbuild
+      - uses: taiki-e/install-action@v2
         if: matrix.zig
+        with:
+          tool: cargo-zigbuild@0.25.1
       - name: Build
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ matrix.zig }}" == "true" ]]; then
+          if [[ -n "${{ matrix.macos_min }}" ]]; then
+            MACOSX_DEPLOYMENT_TARGET="${{ matrix.macos_min }}" RUSTC_WRAPPER= \
+              cargo zigbuild --locked --release --target ${{ matrix.target }}
+          elif [[ "${{ matrix.zig }}" == "true" ]]; then
             cargo zigbuild --locked --release --target ${{ matrix.zig_target }}
           elif [[ "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
             RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release --target ${{ matrix.target }}
@@ -124,51 +145,37 @@ jobs:
             product=$(powershell -NoProfile -Command "(Get-Item '${{ matrix.bin }}').VersionInfo.ProductName" | tr -d '\r\n')
             [[ "$product" == "Bladebro" ]] || { echo "ERROR: Windows PE ProductName is '$product', want 'Bladebro'" >&2; exit 1; }
           else
-            cargo build --locked --release --target aarch64-apple-darwin --target x86_64-apple-darwin
-            if [[ "${{ runner.arch }}" == "X64" ]]; then
-              ./target/x86_64-apple-darwin/release/bladebro --version
-            else
-              ./target/aarch64-apple-darwin/release/bladebro --version
-            fi
+            echo "ERROR: unsupported build target" >&2
+            exit 1
           fi
       - name: Package (binary, legacy name, checksums)
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          package() {
-            local src="$1" asset="$2" legacy="$3" ext="" name
-            test -s "$src" || { echo "ERROR: missing $src" >&2; exit 1; }
-            [[ "$src" == *.exe ]] && ext=".exe"
-            for name in "bladebro-$asset$ext" "bladebro-$legacy$ext"; do
-              cp "$src" "dist/$name"
-              ( cd dist && sha256sum "$name" | tr -d '\r' | sed 's/ \*/  /' > "$name.sha256" )
-            done
-          }
-          if [[ "${{ matrix.asset }}" == macos ]]; then
-            package target/aarch64-apple-darwin/release/bladebro darwin-arm64 macos-aarch64
-            package target/x86_64-apple-darwin/release/bladebro darwin-x64 macos-x86_64
-          else
-            package "${{ matrix.bin }}" "${{ matrix.asset }}" "${{ matrix.legacy }}"
-          fi
+          src="${{ matrix.bin }}"
+          test -s "$src"
+          ext=""
+          if [[ "$src" == *.exe ]]; then ext=".exe"; fi
+          for name in "bladebro-${{ matrix.asset }}$ext" "bladebro-${{ matrix.legacy }}$ext"; do
+            cp "$src" "dist/$name"
+            ( cd dist && sha256sum "$name" | tr -d '\r' | sed 's/ \*/  /' > "$name.sha256" )
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: assets-${{ matrix.asset }}
           path: dist/*
           retention-days: 7
 
-  publish:
+  verify:
     needs: [plan, gate, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    outputs:
-      tag: ${{ needs.plan.outputs.tag }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/download-artifact@v8
         with:
+          pattern: assets-*
           path: dist
           merge-multiple: true
       - name: Verify the asset set
@@ -178,19 +185,54 @@ jobs:
           sums=$(ls dist | grep -c '\.sha256$' || true)
           [[ "$bins" == "10" && "$sums" == "10" ]] || { echo "ERROR: $bins binaries, $sums checksums (want 10/10)" >&2; ls -l dist; exit 1; }
           ( cd dist && sha256sum -c --quiet ./*.sha256 )
+          for pair in linux-x64:linux-x86_64 linux-arm64:linux-aarch64 windows-x64.exe:windows-x86_64.exe darwin-arm64:macos-aarch64 darwin-x64:macos-x86_64; do
+            cmp "dist/bladebro-${pair%:*}" "dist/bladebro-${pair#*:}"
+          done
           python3 tools/reliability_probe/linux-abi.py dist/bladebro-linux-x64 dist/bladebro-linux-arm64
+          python3 tools/reliability_probe/macos-abi.py dist/bladebro-darwin-arm64 dist/bladebro-darwin-x64
       - name: Smoke the Linux artifact
         run: |
           set -euo pipefail
           chmod +x dist/bladebro-linux-x64
           ./dist/bladebro-linux-x64 --version
+      - name: Record the exact source for native Mac checks
+        run: |
+          echo "${{ needs.plan.outputs.revision }}" > revision
+          echo "${{ needs.plan.outputs.version }}" > version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-source
+          path: |
+            revision
+            version
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    needs: [plan, verify]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: assets-*
+          path: dist
+          merge-multiple: true
       - name: Create the draft release and upload the assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --draft --generate-notes
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            [[ "$draft" == true ]] || { echo "ERROR: $TAG is already public" >&2; exit 1; }
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --draft --generate-notes
+          fi
           gh release upload "$TAG" dist/* --clobber
           count=$(gh release view "$TAG" --json assets --jq '.assets | length')
           [[ "$count" == "20" ]] || { echo "ERROR: release has $count assets, want 20" >&2; exit 1; }
@@ -202,6 +244,9 @@ jobs:
     needs: [plan, build, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -211,6 +256,7 @@ jobs:
           node-version: "24"
       - uses: actions/download-artifact@v8
         with:
+          pattern: assets-*
           path: dist
           merge-multiple: true
       - name: Authenticate to npm
@@ -231,6 +277,8 @@ jobs:
     needs: [plan, npm]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
       - name: Expose the release as Latest, last
         env:
