@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.0] - 2026-12-22
+
 ### Added
 
 - Read saved results from the CLI or MCP without launching Chrome. Character paging counts Unicode characters. JSON paging keeps large numeric IDs intact.
@@ -2413,7 +2415,8 @@ Pre-release. Hardening pass complete, CLI update pending.
 - Fill only handled text fields (auto-detect type)
 - Multi-tab hang (5s timeout on Input events, 3s on Target.getTargets)
 
-[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.9.3...HEAD
+[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.10.0...HEAD
+[4.10.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.10.0
 [4.9.3]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.3
 [4.9.2]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.2
 [4.9.1]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.1
