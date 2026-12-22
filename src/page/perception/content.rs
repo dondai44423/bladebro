@@ -85,7 +85,7 @@ pub(super) fn markdown_expr(budget: usize, scoped: Option<(&str, &[usize])>) -> 
             ("(function(){const frame=__FRAME__;"
                 .to_string()
                 + &JS_PREAMBLE
-                + "const d=document;let doc=d;for(const idx of frame){const ifr=[...doc.querySelectorAll('iframe')][idx];if(!ifr)return null;try{doc=ifr.contentDocument;if(!doc)return null;}catch(e){return null;}}const all=deepAll(doc,sel);const fps=frame.join(',');const counts={};for(const n of all){const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===__SIG__)return n;}return null;})()")
+                + "const d=document;let doc=d;for(const idx of frame){const ifr=deepAll(doc,'iframe')[idx];if(!ifr)return null;try{doc=ifr.contentDocument;if(!doc)return null;}catch(e){return null;}}const all=deepAll(doc,sel);const fps=frame.join(',');const counts={};for(const n of all){const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===__SIG__)return n;}return null;})()")
                 .replace("__FRAME__", &frame_js)
                 .replace("__SIG__", &sig_js)
         }

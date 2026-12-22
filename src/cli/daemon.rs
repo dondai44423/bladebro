@@ -49,6 +49,46 @@ pub(super) async fn stop_daemon_for_clone_change() -> Result<()> {
     Ok(())
 }
 
+/// The same lock guards binding and stale-file cleanup. A shutting down
+/// daemon can already have dropped its listener while still saving state.
+#[cfg(unix)]
+fn try_daemon_lock(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    Ok(Some(lock))
+}
+
+#[cfg(unix)]
+fn remove_socket(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    match path.symlink_metadata() {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(BladeError::Other(format!(
+                "refusing to remove {}: not a daemon socket",
+                path.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 /// Start the CLI daemon: persistent Chrome + Unix socket server.
 /// Same lifecycle as MCP (lazy launch, self-healing, idle timeout, reaper).
 #[cfg(unix)]
@@ -82,41 +122,28 @@ pub async fn run_daemon() -> Result<()> {
                 .unwrap_or_default()
         )));
     }
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path.with_extension("lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            eprintln!(
-                "[bladebro] daemon already running or starting on {}",
-                path.display()
-            );
-            return Ok(());
-        }
-        return Err(error.into());
-    }
+    let Some(_lock) = try_daemon_lock(&path)? else {
+        eprintln!(
+            "[bladebro] daemon already running or starting on {}",
+            path.display()
+        );
+        return Ok(());
+    };
     // Never steal a LIVE daemon's socket: connect to check first. Without
     // this, a second `bladebro daemon` rebinds over the active one and
     // orphans it — a ghost that keeps its Chrome but that `stop` can no
     // longer reach (and whose death later unlinks the new daemon's socket).
-    if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-        eprintln!(
-            "[bladebro] daemon already running on {} — exiting",
-            path.display()
-        );
-        return Ok(());
-    }
-    // Remove stale socket (connect failed — nobody is listening).
-    let _ = std::fs::remove_file(&path);
-    // Create parent dir with secure permissions.
-    if let Some(parent) = path.parent() {
-        let _ = crate::platform::secure_create_dir_all(parent);
+    match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(_) => {
+            eprintln!(
+                "[bladebro] daemon already running on {} — exiting",
+                path.display()
+            );
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => remove_socket(&path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
 
     let listener = UnixListener::bind(&path)
@@ -125,15 +152,22 @@ pub async fn run_daemon() -> Result<()> {
     // SECURITY: Restrict socket to owner-only. Without this, the socket
     // inherits umask permissions (often 755), which on misconfigured systems
     // (umask 000) lets any local user connect and control the browser.
-    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .and_then(|_| {
+            crate::platform::secure_write_file(
+                &pid_path(),
+                std::process::id().to_string().as_bytes(),
+            )
+        })
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        drop(listener);
+        remove_socket(&path)?;
+        return Err(BladeError::Other(format!(
+            "cannot publish daemon state: {e}"
+        )));
     }
-
     eprintln!("[bladebro] daemon listening on {}", path.display());
-    let _ =
-        crate::platform::secure_write_file(&pid_path(), std::process::id().to_string().as_bytes());
 
     let mut browser: Option<crate::browser::Browser> = None;
     let mut page: Option<Page> = None;
@@ -201,7 +235,7 @@ pub async fn run_daemon() -> Result<()> {
                     => read,
                 };
                 match read {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) if input.ends_with(b"\n") => {}
                     _ => continue, // io error, or a silent client — drop it
                 }
                 let line = match std::str::from_utf8(&input) {
@@ -211,13 +245,14 @@ pub async fn run_daemon() -> Result<()> {
                 let line = line.trim();
                 if line.is_empty() { continue; }
 
-                let req: Value = match serde_json::from_str(line) {
+                let mut req: Value = match serde_json::from_str(line) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
 
+                let args = req.get_mut("args").map(Value::take).unwrap_or_else(|| json!({}));
                 let tool = req.get("tool").and_then(|t| t.as_str()).unwrap_or("");
-                let args = req.get("args").cloned().unwrap_or(json!({}));
+                let cwd = req.get("cwd").and_then(Value::as_str);
 
                 // Stop command.
                 if tool == "stop" {
@@ -251,19 +286,28 @@ pub async fn run_daemon() -> Result<()> {
                 // MCP server): a running browser belongs to the lane it was
                 // launched on, so `rb on|off` (or a hand-edited config) must
                 // relaunch it — otherwise the switch is silently ignored.
-                // A live session can also be ATTACHED (page alive, browser
-                // None): the same switch must DETACH it — a lane-flag flip
-                // alone would keep steering the user's browser, and a tab
-                // opened after it would get agent-lane page patches.
+                // An attach session retains the user's browser endpoint
+                // even if its tab closed. Check drift before recovering it.
                 let lane_switched = crate::realbrowser::refresh_lane();
-                let session_live = browser.is_some()
-                    || page.as_ref().map(|p| !p.is_closed()).unwrap_or(false);
                 let drifted = crate::realbrowser::session_drifted(
-                    session_live,
+                    browser.is_some() || page.is_some(),
                     lane_switched,
                     crate::realbrowser::launch_fingerprint(),
                     launched,
                 );
+                let mut replaced_tab = false;
+                if !drifted {
+                    if let Some(p) = page.as_mut() {
+                        if p.is_closed() && p.browser_reachable().await {
+                            if let Err(e) = p.replace_closed_tab().await {
+                                let resp = json!({"ok":false,"error":format!("Tab recovery failed: {e}. Command not sent.")});
+                                let _ = reader.get_mut().write_all(format!("{resp}\n").as_bytes()).await;
+                                continue;
+                            }
+                            replaced_tab = true;
+                        }
+                    }
+                }
                 let need_launch = drifted
                     || page.is_none()
                     || page.as_ref().map(|p| p.is_closed()).unwrap_or(true);
@@ -326,7 +370,7 @@ pub async fn run_daemon() -> Result<()> {
                 // Dispatch.
                 let result = {
                     let p = page.as_mut().unwrap();
-                    dispatch_or_shutdown(&mut signals, tool, &args, p).await
+                    dispatch_or_shutdown(&mut signals, tool, &args, cwd, p).await
                 };
                 let Some(result) = result else {
                     eprintln!("[bladebro] termination signal during a command \u{2014} cancelled it; shutting down Chrome gracefully");
@@ -358,6 +402,9 @@ pub async fn run_daemon() -> Result<()> {
                         (true, _, false) => "note: real-browser lane OFF — detached from the attached browser (left running, untouched) and relaunched as the isolated agent browser (page state reset)".into(),
                     });
                 }
+                if replaced_tab {
+                    advisories.push("note: the controlled tab closed. Opened about:blank and kept other tabs open.".into());
+                }
                 if !stale_warned && crate::platform::stale_binary() {
                     stale_warned = true;
                     advisories.push(
@@ -384,7 +431,7 @@ pub async fn run_daemon() -> Result<()> {
                         "image_path": r.image_path,
                         "is_error": r.is_error,
                     }),
-                    Err(BladeError::Closed) => {
+                    Err(BladeError::Closed) if !page.as_ref().unwrap().browser_reachable().await => {
                         // Self-heal: relaunch and retry.
                         eprintln!("[bladebro] browser closed during tool call, reconnecting...");
                         if let Some(b) = browser.take() {
@@ -407,7 +454,7 @@ pub async fn run_daemon() -> Result<()> {
                                 let p = page.as_mut().unwrap();
                                 if !crate::mcp::server::retry_safe(tool, &args) {
                                     json!({"ok":false,"error":"Browser connection lost mid-action; outcome UNKNOWN. Chrome restarted. Inspect the destination before repeating the action."})
-                                } else { match dispatch_or_shutdown(&mut signals, tool, &args, p).await {
+                                } else { match dispatch_or_shutdown(&mut signals, tool, &args, cwd, p).await {
                                     Some(Ok(r)) => json!({
                                         "ok": true,
                                         "text": with_notes(r.text),
@@ -426,20 +473,16 @@ pub async fn run_daemon() -> Result<()> {
                             Err(e) => json!({ "ok": false, "error": format!("reconnect failed: {e}") }),
                         }
                     }
-                    Err(e) if crate::mcp::server::is_dead_tab_error(&e) => {
+                    Err(e) if matches!(e, BladeError::Closed) || crate::mcp::server::is_dead_tab_error(&e) => {
                         eprintln!("[bladebro] attached tab died, opening a fresh tab...");
                         let p = page.as_mut().unwrap();
-                        let recovered = match p.open_tab_target("about:blank").await {
-                            Ok(new_id) => p.switch_tab(&new_id).await,
-                            Err(re) => Err(re),
-                        };
-                        match recovered {
+                        match p.replace_closed_tab().await {
                             Ok(()) if crate::mcp::server::retry_safe(tool, &args) => {
                                 advisories.push(
                                     "note: the attached tab closed externally; bladebro opened a fresh tab (about:blank) and retried."
                                         .into(),
                                 );
-                                match dispatch_or_shutdown(&mut signals, tool, &args, p).await {
+                                match dispatch_or_shutdown(&mut signals, tool, &args, cwd, p).await {
                                     Some(Ok(r)) => json!({
                                         "ok": true,
                                         "text": crate::mcp::server::append_notices(
@@ -575,8 +618,8 @@ pub async fn run_daemon() -> Result<()> {
     // delete the LIVE daemon's files and orphan it in turn — the
     // self-perpetuating ghost cycle. Ownership test: the pidfile says us.
     if read_pid_file() == Some(std::process::id() as i32) {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(pid_path());
+        remove_socket(&path)?;
+        std::fs::remove_file(pid_path())?;
     }
     eprintln!("[bladebro] daemon stopped");
     Ok(())
@@ -592,13 +635,15 @@ async fn dispatch_or_shutdown(
     signals: &mut crate::platform::ShutdownSignals,
     tool: &str,
     args: &Value,
+    cwd: Option<&str>,
     page: &mut Page,
 ) -> Option<Result<super::ToolResult>> {
     use futures_util::FutureExt;
+    let call = crate::platform::CLI_CWD.scope(cwd.map(Into::into), dispatch(tool, args, page));
     tokio::select! {
         biased;
         _ = signals.recv() => None,
-        outcome = std::panic::AssertUnwindSafe(dispatch(tool, args, page)).catch_unwind() => {
+        outcome = std::panic::AssertUnwindSafe(call).catch_unwind() => {
             Some(match outcome {
                 Ok(res) => res,
                 Err(panic_val) => {
@@ -729,12 +774,17 @@ pub(super) fn daemon_request(tool: &str, args: &Value) -> Value {
             Some((k.to_string(), Value::String(v)))
         })
         .collect();
-    json!({
+    let mut req = json!({
         "tool": tool,
         "args": args,
         "lane": lane_name(crate::realbrowser::real_lane()),
         "env": env,
-    })
+    });
+    if tool == "run" || matches!(args["action"].as_str(), Some("pdf" | "batch")) {
+        let cwd = std::env::current_dir().ok();
+        req["cwd"] = json!(cwd.as_deref().and_then(std::path::Path::to_str));
+    }
+    req
 }
 
 /// Why this daemon must not serve `req` (`None` = serve it): the command
@@ -866,12 +916,39 @@ pub async fn stop_daemon() -> Result<String> {
     use std::os::unix::net::UnixStream;
 
     let path = socket_path();
+    if !path.try_exists()? && !pid_path().try_exists()? {
+        return Ok("daemon not running".into());
+    }
+    if !socket_dir_trusted() {
+        return Err(BladeError::Other(
+            "refusing to stop a daemon in an untrusted directory — check BLADE_HOME ownership and permissions".into(),
+        ));
+    }
+    let owner = read_pid_file();
     let mut unanswered = false;
 
     // Graceful path: a live daemon answers the stop command itself
     // (it flushes logins + knowledge before acknowledging).
-    if let Ok(mut stream) = UnixStream::connect(&path) {
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(STOP_ANSWER_SECS)));
+    let connection = match UnixStream::connect(&path) {
+        Ok(stream) => Some(stream),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(mut stream) = connection {
+        use std::os::fd::AsRawFd;
+        if !peer_uid_matches_self(stream.as_raw_fd()) {
+            return Err(BladeError::Other(
+                "refusing to stop a daemon owned by another user".into(),
+            ));
+        }
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(STOP_ANSWER_SECS)))?;
         writeln!(stream, "{{\"tool\":\"stop\"}}")?;
         stream.flush()?;
         let mut resp = String::new();
@@ -883,20 +960,18 @@ pub async fn stop_daemon() -> Result<String> {
                         "daemon did not acknowledge shutdown".into(),
                     ));
                 }
-                // Wait for the daemon to finish teardown — it removes the socket
-                // file last. Without this, an immediate second `stop` could connect
-                // to the dying daemon's still-bound socket and report "stopped"
-                // again instead of "not running".
+                // Wait for the original daemon's teardown. A new daemon at
+                // the same path has its own pidfile and should be left alone.
                 // Browser close can use two 2s CDP deadlines, a 1s ownership check,
                 // and a 3s process grace; allow time for the profile copy as well.
-                for _ in 0..100 {
-                    if !path.exists() {
-                        break;
+                let start = std::time::Instant::now();
+                let mut delay = std::time::Duration::from_millis(2);
+                while path.try_exists()? && (owner.is_none() || read_pid_file() == owner) {
+                    if start.elapsed() >= std::time::Duration::from_secs(10) {
+                        return Err(BladeError::Other("daemon acknowledged stop but cleanup is still running; check again before restarting".into()));
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-                if path.exists() {
-                    return Err(BladeError::Other("daemon acknowledged stop but cleanup is still running; check again before restarting".into()));
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_millis(100));
                 }
                 return Ok("daemon stopped".into());
             }
@@ -914,51 +989,68 @@ pub async fn stop_daemon() -> Result<String> {
         }
     }
 
-    // No socket, or no answer: a daemon process may still linger — check
-    // the pid file.
-    if let Some(pid) = read_pid_file() {
-        if process_alive(pid) && looks_like_bladebro(pid) {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-            for _ in 0..100 {
-                if !process_alive(pid) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            if process_alive(pid) {
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-            let _ = std::fs::remove_file(pid_path());
-            let _ = std::fs::remove_file(&path);
-            if unanswered {
-                return Ok(format!("daemon (pid {pid}) did not answer within {STOP_ANSWER_SECS}s (busy or wedged) — terminated; any command it was running was cancelled, outcome unknown"));
-            }
-            return Ok(format!("daemon (pid {pid}) was unresponsive — terminated"));
+    // A stale pid can name another bladebro process (e.g. a live MCP
+    // server). If the lock is free there is no daemon to signal. Remove
+    // only stale files, under the lock that guards daemon startup.
+    if let Some(_lock) = try_daemon_lock(&path)? {
+        if unanswered {
+            return Err(BladeError::Other(
+                "daemon did not answer and no longer holds its lock — check before restarting"
+                    .into(),
+            ));
         }
-        if !unanswered {
-            let _ = std::fs::remove_file(pid_path());
-            let _ = std::fs::remove_file(&path);
-            return Ok("daemon not running".into());
-        }
+        clear_stale_state(&path, owner)?;
+        return Ok("daemon not running".into());
     }
 
-    // Something live holds the socket (it accepted our request) but no
-    // live bladebro is on record: never unlink a live socket or claim
-    // "not running".
-    if unanswered {
+    let Some(pid) = owner
+        .filter(|&pid| read_pid_file() == owner && process_alive(pid) && looks_like_bladebro(pid))
+    else {
         return Err(BladeError::Other(format!(
-            "the daemon on {} did not answer within {STOP_ANSWER_SECS}s and the pid file names no live bladebro process, so it was left running — find it with `pgrep -ax bladebro`, terminate it, then run `bladebro stop` again",
+            "cannot verify the daemon holding {} — left running; try 'bladebro stop' again",
             path.display()
         )));
+    };
+    // A second stop can race the first one's teardown. Wait on the
+    // lifetime lock, not only kill(pid, 0) which also reports zombies.
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        if read_pid_file() != owner || !process_alive(pid) || !looks_like_bladebro(pid) {
+            break;
+        }
+        if unsafe { libc::kill(pid, signal) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                return Err(e.into());
+            }
+        }
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let Some(_lock) = try_daemon_lock(&path)? {
+                clear_stale_state(&path, owner)?;
+                if unanswered {
+                    return Ok(format!("daemon (pid {pid}) did not answer within {STOP_ANSWER_SECS}s (busy or wedged) — terminated; any command it was running was cancelled, outcome unknown"));
+                }
+                return Ok(format!("daemon (pid {pid}) was unresponsive — terminated"));
+            }
+            if read_pid_file() != owner {
+                return Ok(format!("daemon (pid {pid}) terminated"));
+            }
+        }
     }
+    Err(BladeError::Other(format!(
+        "could not confirm shutdown of daemon (pid {pid}) — check before restarting"
+    )))
+}
 
-    let _ = std::fs::remove_file(&path);
-    Ok("daemon not running".into())
+#[cfg(unix)]
+fn clear_stale_state(path: &std::path::Path, owner: Option<i32>) -> Result<()> {
+    if read_pid_file() == owner {
+        remove_socket(path)?;
+        if owner.is_some() {
+            std::fs::remove_file(pid_path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]

@@ -544,3 +544,52 @@ eq(r && r.text, '  x', 'a value field is read back verbatim, not whitespace-norm
         &[("__CHECK__", sig("|textbox|Name field|1", "check", None))],
     );
 }
+
+#[test]
+fn bounded_control_reads_keep_unicode_and_use_live_values() {
+    run(
+        "bounded_read",
+        r#"
+const d = use(page({}, h('textarea', {id: 'field', 'aria-label': 'Notes', rect: [0, 0, 200, 30]}, 'old')));
+const field = d.getElementById('field');
+field.value = 'x'.repeat(4999) + '🌍';
+eq(__SCOPE__().text, field.value, 'exactly 5000 characters fit');
+field.value += 'Z';
+ok(__SCOPE__().text.endsWith('🌍\n[showing 5000 of 5001 characters]'), 'scope reports clipping');
+field.value = 'x'.repeat(1999999) + '🌍Z';
+const result = __INSPECT__().inspection;
+ok(result.value.endsWith('🌍') && result.value_truncated && result.value_total_chars === 2000001,
+   'value and total count whole Unicode characters');
+"#,
+        &[
+            ("__SCOPE__", sig("|textbox|Notes|1", "read", None)),
+            ("__INSPECT__", sig("|textbox|Notes|1", "inspect", None)),
+        ],
+    );
+}
+
+#[test]
+fn targeted_lookup_preserves_frame_role_name_and_duplicate_rank() {
+    use super::find::{find_selector_expr, find_text_expr};
+    run(
+        "target_rank",
+        r#"
+const d = use(page({},
+  h('input', {'aria-label':'A|B', rect:[0,0,120,20], style:{display:'none'}}),
+  h('button', {'aria-label':'A|B', rect:[0,22,120,20]}),
+  h('input', {'aria-label':'A|B', rect:[0,44,120,20]}),
+  h('input', {id:'third', 'aria-label':'A|B', rect:[0,66,120,20], value:'correct'})));
+eq(__SELECTOR__.matches.map(m => m.sig), ['|textbox|A|B|3'], 'hidden duplicate counts, other role does not');
+eq(__TEXT__.map(m => m.sig), ['|textbox|A|B|2', '|textbox|A|B|3'], 'text and selector rank agree');
+eq(__CHECK__().text, 'correct', 'literal pipes inside names survive ref resolution');
+"#,
+        &[
+            ("__SELECTOR__", find_selector_expr("#third").unwrap()),
+            (
+                "__TEXT__",
+                find_text_expr("A|B", Some("textbox"), false).unwrap(),
+            ),
+            ("__CHECK__", sig("|textbox|A|B|3", "check", None)),
+        ],
+    );
+}

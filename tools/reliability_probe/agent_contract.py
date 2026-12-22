@@ -133,6 +133,55 @@ try:
                     if tool=='act': args['action']='batch'
                     text,error=call(tool,args)
                     check('malformed later step prevents all effects '+tool, evaluate('window.toggles')==0 and 'text' in text)
+                for bad in [dict(action='batch'),dict(action='dialog',expect='alert',prompt_text='answer'),
+                            dict(action='batch',steps=[{'action':'wait','js':'false','else':[dict(action='eval',js='1')]}])]:
+                    text,error=call('run',dict(steps=[dict(action='eval',js='window.toggles++'),bad]))
+                    check('preflight prevents earlier mutation '+json.dumps(bad),error and 'step 2' in text and evaluate('window.toggles')==0)
+                text,error=call('run',dict(format='json',slim=True,steps=[
+                    dict(action='eval',js='window.toggles=1',save_as='count'),
+                    dict(action='while',js='{{count}} < 2',timeout=0,max=3,steps=[
+                        dict(action='eval',js='++window.toggles',save_as='count')]),
+                    dict(action='batch',steps=[dict(action='eval',js="window.batchValue='{{count}}'")]),
+                    dict(action='wait',js='true',save_as='receipt'),
+                    dict(action='eval',js="window.receipt='{{receipt}}'")]))
+                check('loop exit and batch use the latest saved value',not error and json.loads(text).get('status')=='completed'
+                      and evaluate('[window.toggles,window.batchValue]')==[2,'2'])
+                check('wait saves its inherited slim receipt',evaluate("window.receipt.includes('waited') && !window.receipt.includes('Page:')"))
+                for script in [
+                    "(()=>{window.toggles++;throw new SyntaxError('Illegal return statement')})()",
+                    "(()=>{window.toggles++;throw new EvalError('unsafe-eval')})()",
+                    "++window.toggles;eval('return 4')",
+                ]:
+                    evaluate('window.toggles=0')
+                    text,error=call('act',dict(action='eval',js=script))
+                    check('runtime exception never retries '+script,error and evaluate('window.toggles')==1)
+                check('explicit return with a trailing comment',evaluate("const n=2; return n+1 // result")==3)
+                check('statement completion with keywords inside strings',evaluate("const word='await return'; word")=='await return')
+                check('top-level await with explicit return',evaluate("const n=await Promise.resolve(4); return n")==4)
+                check('plain eval preserves object keys used by bound eval',evaluate('({__blade_not_found:true})')=={'__blade_not_found':True})
+                check('numeric literals do not become undefined',all(evaluate(js).get('data')==js for js in ['7n','Infinity','NaN']))
+                text,error=call('run',dict(format='json',steps=[
+                    dict(action='eval',js="'z'.repeat(9000)",save_as='large'),
+                    dict(action='eval',js='JSON.stringify([123])',format='json',save_as='small'),
+                    dict(action='eval',js="window.bound=['{{large}}'.length,'{{small}}']; 1")]))
+                check('save_as uses raw eval values across artifact and note boundaries',
+                      not error and 'artifact' in text and evaluate('window.bound')==[9000,'[123]'])
+                previous=evaluate('location.href')
+                text,error=call('run',dict(format='json',slim=True,steps=[
+                    dict(action='open-tab',url='about:blank',save_as='newTab'),
+                    dict(action='state',op='switch-tab',target_id='{{newTab}}',save_as='selected'),
+                    dict(action='close-tab',target_id='{{selected}}')]))
+                check('saved tab IDs work directly in switch and close steps',
+                      not error and json.loads(text).get('status')=='completed' and evaluate('location.href')==previous)
+                fresh()
+                evaluate("""(()=>{const input=document.querySelector('#name');input.value='';
+                    window.entered=false;document.addEventListener('keydown',e=>{if(e.key==='Enter')window.entered=true});
+                    input.oninput=()=>document.querySelector('#switch').focus()})()""")
+                text,error=call('run',dict(format='json',steps=[
+                    dict(action='type',selector='#name',text='x',press='Enter'),
+                    dict(action='eval',js='window.toggles++')]))
+                check('focus loss prevents wrong-target Enter and stops the plan',not error and json.loads(text).get('stopped_at')==1
+                      and evaluate('[window.entered,window.toggles]')==[False,0])
                 fresh()
                 text,error=call('run',dict(steps=[dict(action='if',condition='js',js='true',then=[dict(action='click',selector='#missing',optional=True),dict(action='eval',js='window.toggles++')])]))
                 check('nested optional failure continues branch', 'continued' in text and evaluate('window.toggles')==1)

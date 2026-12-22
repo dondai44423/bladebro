@@ -16,9 +16,9 @@ use crate::error::{BladeError, Result};
 /// out of both.
 const INSTRUCTIONS: &str = "\
 Bladebro CLI — drive a real, stealthy browser from shell commands.
-SETUP: none. The first command auto-starts a background daemon (one Chrome for all later commands). --no-daemon forces isolated one-shot runs; 'bladebro stop' cleans up.
+SETUP: On Linux and macOS, browser commands share a daemon. Use --no-daemon for a single command or 'bladebro stop' to close it. Windows CLI commands run separately. Use MCP to keep tabs between calls on Windows.
 DISCOVERY: 'bladebro help' (human) — 'bladebro help --json' (this document) — 'bladebro help <command>' for one command in depth.
-OUTPUT CONTRACT: --json on any command gives ONE JSON object on stdout: {\"ok\":bool,\"is_error\":bool,\"text\":string} (+ \"image_path\" for vision — the PNG is saved to a file, never inlined base64). Exit codes: 0 = success; 1 = the command ran but failed (read 'text' — it carries current page state so you can recover without an extra call); 2 = usage error (bad command/flag/argument — fix the command).
+OUTPUT CONTRACT: --json on any command gives ONE JSON object on stdout: {\"ok\":bool,\"is_error\":bool,\"text\":string} (+ \"image_path\" for vision — the image is saved to a file, never inlined base64). Exit codes: 0 = success; 1 = the command ran but failed (read 'text' — it carries current page state so you can recover without an extra call); 2 = usage error (bad command/flag/argument — fix the command).
 WORKFLOW: 1) Read-only URL? 'see content <url>' or 'see extract auto <url> --format json --block images,fonts' navigates and reads in ONE call. 2) Interactive flow? 'nav <url>' gives refs + a content preview; act by ref/text/label/selector ('act click \"Sign in\"' needs no see; refs self-heal within a page). 3) On list/search/product/profile pages, 'see extract auto' FIRST: one call returns structured items (site adapters cover Reddit/X/GitHub/HN/products; on Reddit POST pages it returns the full comment tree). 4) Collapse round-trips: 'act fill' for whole forms (supports nth/role per field); 'act batch' for linear sequences; 'run' for if/while branching or --format json step receipts. 5) Big JSON payloads: @file or - (stdin) — no shell-quoting games. 6) Keep budgets default; large outputs offload to artifact files read back via 'see --artifact <path>'.
 RELIABILITY: real Chromium with the full stealth stack and human-like input; per-domain knowledge (settle timing, block config, bot risk) compounds across runs. Errors are loud, never silent: unknown flags and missing values fail with exit 2; navigation errors report exact HTTP status codes (e.g. HTTP 429 + Retry-After); failed actions return current page state for recovery. Vision is the last resort — refs and deltas are cheaper.
 ";
@@ -34,9 +34,9 @@ USAGE
   bladebro <command> [args] [--json] [--no-daemon]
   bladebro help [command]      this manual (start here)
 
-The first command auto-starts a background daemon: ONE Chrome instance for
-all later commands (no startup delay after the first launch). `bladebro stop`
-shuts it down. `--no-daemon` forces isolated one-shot runs.
+Linux and macOS browser commands share a daemon. Use `bladebro stop` to
+close it or `--no-daemon` for one command. Windows CLI commands run
+separately. Use MCP to keep tabs between calls on Windows.
 
 COMMANDS
   nav <url> [--block <classes>]   navigate (refs + content preview; usually enough to act)
@@ -88,7 +88,7 @@ EXIT CODES
 
 ENVIRONMENT
   BLADE_HOME           isolate everything (daemon, Chrome, sessions, knowledge) in a directory
-  BLADE_CMD_TIMEOUT    client wait for a daemon response, seconds (default 300)
+  BLADE_CMD_TIMEOUT    daemon write and response timeout in seconds (default 300)
   BLADE_IDLE_TIMEOUT   idle seconds before owned Chrome closes (default 600; keeps daemon/MCP alive)
   BLADE_NO_COMPRESS=1  disable response compression
   BLADE_NO_ACTIVATE=1  never raise the browser window on input, navigation, or tab ops
@@ -218,7 +218,9 @@ fn command_help_json(cmd: &str) -> Option<Value> {
                 "--logs": "console | network | xhr (all support --format json)",
                 "--sort": "Reddit post auto-extract: confidence|top|new|controversial|old|qa",
                 "--template": "JSON or @file — for extract=json",
-                "--artifact": "read offloaded text chunks (concatenate data then parse); --items pages JSON rows; offset/limit count chars or rows",
+                "--artifact": "read a saved result without starting Chrome. Join data chunks before parsing",
+                "--offset": "start at this character or row (zero-based). Follow next_offset until null",
+                "--items": "count complete JSON rows for --offset and --limit (default 50 rows)",
                 "--preview": "auto-extract container/schema without rows",
                 "--changes": "model delta since last capture; --format json for structured fields",
                 "--clear": "read then clear the selected log",
@@ -331,12 +333,12 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             "notes": ["stops on first error with the step number + page state", "while+see reads across pages in ONE call", "save_as:'x' binds a step's result (eval/read/see/etc.) and {{x}} interpolates it into later string fields", "--format json: status, results per top-level step, stopped_at/error/page/note on failure; nested observations remain output text; step formats are explicit; large results offload"]
         }),
         "vision" => json!({
-            "usage": "bladebro vision [--marks] [--format png|jpeg|webp] [--quality 1-100] [--full-page] [--ref eN | --selector css]",
+            "usage": "bladebro vision [--marks] [--format png|jpeg|webp] [--quality 1-100] [--full-page | --ref eN | --selector css]",
             "tool": "vision",
             "flags": {
                 "--marks": "numbered ref badges (Set-of-Marks)",
                 "--format": "image encoding: png (default) | jpeg | webp",
-                "--quality": "compression quality 1-100 for jpeg/webp (default 80)",
+                "--quality": "compression quality 1-100 for jpeg/webp",
                 "--full-page": "capture the full scrollable document height",
                 "--ref": "crop screenshot to a single element ref",
                 "--selector": "crop screenshot to a single CSS selector"
@@ -348,7 +350,7 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             "usage": "bladebro daemon",
             "tool": null,
             "examples": [],
-            "notes": ["auto-starts on the first command; run manually only to watch startup errors"]
+            "notes": ["Unix only. Starts automatically with the first browser command"]
         }),
         "stop" => json!({
             "usage": "bladebro stop",
@@ -532,7 +534,7 @@ pub fn help_json(cmd: Option<&str>) -> Result<String> {
         },
         "env": {
             "BLADE_HOME": "isolate daemon/Chrome/sessions/knowledge in a directory",
-            "BLADE_CMD_TIMEOUT": "client wait for a daemon response, seconds (default 300)",
+            "BLADE_CMD_TIMEOUT": "daemon write and response timeout in seconds (default 300)",
             "BLADE_IDLE_TIMEOUT": "idle seconds before owned Chrome closes (default 600; 0 disables; daemon/MCP process stays alive until stop/EOF)",
             "BLADE_NO_COMPRESS": "set 1 to disable response compression",
             "BLADE_NO_ACTIVATE": "set 1 to keep Bladebro from raising the browser window on input, navigation, or tab ops (open-tab opens in the background)",
@@ -559,8 +561,8 @@ USAGE
 
 Returns the page title/URL, interactive element refs, and a content preview —
 usually enough to act without a separate see call. Bare domains work:
-`bladebro nav example.com` → https://example.com. The first command
-auto-starts the daemon (one Chrome shared by all later commands).
+`bladebro nav example.com` → https://example.com. On Linux and macOS,
+the daemon keeps the tab open. Use MCP for persistent tabs on Windows.
 
 --block <classes>   block inert resources for this load AND remember the
                     choice for the domain: images,fonts,media,trackers
@@ -748,9 +750,12 @@ EXAMPLES
             r#"bladebro vision — screenshot
 
 USAGE
-  bladebro vision [--marks]
+  bladebro vision [--marks] [--format png|jpeg|webp] [--quality 1-100]
+                  [--full-page | --ref eN | --selector CSS]
 
-Always saves a PNG to a file and prints the path (--json: "image_path").
+Saves the image and prints the path (--json: "image_path"). PNG is the
+default. Use --quality for JPEG or WebP. Capture the full page or crop
+to one control by ref or selector.
 --marks overlays numbered ref badges (Set-of-Marks) so you can click by ref
 after looking at the image. Vision is the LAST RESORT: the structural model
 (see/act with refs) is cheaper and gives actionable refs.
@@ -766,8 +771,8 @@ EXAMPLES
 USAGE
   bladebro daemon
 
-Auto-starts on the first command — run it manually only to watch startup
-errors. One Chrome instance serves every later command (Unix socket under the
+Unix only. Starts automatically on the first browser command.
+Run it manually to watch startup errors. One Chrome instance serves every later command (Unix socket under the
 data dir; socket + pid file are 0600). Idle timeout: BLADE_IDLE_TIMEOUT
 seconds (default 600), then Chrome shuts down; the next command relaunches it.
 "#

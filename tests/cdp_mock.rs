@@ -371,7 +371,16 @@ async fn scripted_page_with(
             };
             let method = request["method"].as_str().unwrap_or("").to_string();
             let expression = request["params"]["expression"].as_str().unwrap_or("");
-            let mut response = respond(&request);
+            let mut response = if method == "Runtime.evaluate" && expression.contains(",\"guard\",")
+            {
+                json!({"result":{"result":{"type":"object","subtype":"node","objectId":"focused-input"}}})
+            } else if method == "Runtime.callFunctionOn"
+                && request["params"]["objectId"] == "focused-input"
+            {
+                json!({"result":{"result":{"type":"boolean","value":true}}})
+            } else {
+                respond(&request)
+            };
             response["id"] = request["id"].clone();
             // find-by-sig calls are logged with their mode ("find:select").
             let entry = match FIND_MODES
@@ -614,7 +623,7 @@ async fn select_on_a_text_combobox_types_instead_of_assigning() {
     // "selected". It now goes through the trusted typing path.
     let respond: Responder = Box::new(|method, expression| {
         if method == "Runtime.evaluate" && expression.contains(",\"prepare\",null,") {
-            json!({"result":{"result":{"type":"object","value":{"ok":true,"box":[10,10,80,30],"disabled":false,"text":"","hostKind":"input","hostIsTgt":true,"sel":0,"tgtMissing":false}}}})
+            json!({"result":{"result":{"type":"object","value":{"ok":true,"box":[10,10,80,30],"disabled":false,"focused":true,"text":"","hostKind":"input","hostIsTgt":true,"sel":0,"tgtMissing":false}}}})
         } else if method == "Runtime.evaluate" && expression.starts_with("((sig,mode,text,frame)=>")
         {
             json!({"result":{"result":{"type":"object","value":{"ok":true,"text":"Paris","hostKind":"input","hostIsTgt":true,"sel":0,"tgtMissing":false}}}})
@@ -753,7 +762,7 @@ async fn a_field_that_trims_its_value_is_typed_once() {
             } else if expression.contains(",\"type\",") {
                 *v = "x".into();
             }
-            return json!({"result":{"result":{"type":"object","value":{"ok":true,"box":[10,10,80,30],"disabled":false,"text":v.clone(),"hostKind":"input","hostIsTgt":true,"sel":0,"tgtMissing":false}}}});
+            return json!({"result":{"result":{"type":"object","value":{"ok":true,"box":[10,10,80,30],"disabled":false,"focused":true,"text":v.clone(),"hostKind":"input","hostIsTgt":true,"sel":0,"tgtMissing":false}}}});
         }
         if method == "Runtime.evaluate" {
             return page_basics(expression);

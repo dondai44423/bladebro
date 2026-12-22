@@ -204,6 +204,56 @@ fn partial_request_cannot_delay_termination() {
 }
 
 #[test]
+fn incomplete_frame_never_dispatches_even_when_the_json_is_valid() {
+    let home = tmp_home("partial-line");
+    let mut daemon = start_daemon(&home);
+    let mut stream = std::os::unix::net::UnixStream::connect(home.join("cli.sock")).unwrap();
+    stream.write_all(br#"{"tool":"stop"}"#).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let alive = daemon.try_wait().unwrap().is_none();
+    if alive {
+        term(&daemon);
+        wait_exit(&mut daemon, 2).unwrap();
+    }
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(alive && response.is_empty(), "{response}");
+}
+
+#[test]
+fn stale_pid_for_another_daemon_never_authorizes_a_signal() {
+    let stale = tmp_home("stale-pid");
+    let live = tmp_home("other");
+    let mut daemon = start_daemon(&live);
+    std::fs::write(stale.join("cli.pid"), daemon.id().to_string()).unwrap();
+    let (status, result, _) = client_json(&stale, &[], &["stop"]);
+    let alive = daemon.try_wait().unwrap().is_none();
+    if alive {
+        term(&daemon);
+        wait_exit(&mut daemon, 2).unwrap();
+    }
+    std::fs::remove_dir_all(stale).unwrap();
+    std::fs::remove_dir_all(live).unwrap();
+    assert!(alive, "a stale PID stopped a different daemon");
+    assert!(status.success(), "{result}");
+    assert_eq!(result["text"], "daemon not running");
+}
+
+#[test]
+fn socket_name_collision_preserves_regular_files() {
+    let home = tmp_home("not-socket");
+    let path = home.join("cli.sock");
+    std::fs::write(&path, "unrelated").unwrap();
+    for args in [&["stop"][..], &["state", "tabs"]] {
+        let (status, result, _) = client_json(&home, &[], args);
+        assert!(!status.success(), "{result}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "unrelated");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn concurrent_cold_starts_have_one_owner() {
     let home = tmp_home("race");
     let mut children: Vec<_> = (0..8)
@@ -451,6 +501,53 @@ fn daemon_closing_without_a_reply_reports_an_unknown_outcome() {
     );
     assert!(!stderr.contains("one-shot"), "{stderr}");
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn broken_json_response_keeps_the_unknown_outcome_warning() {
+    let home = tmp_home("truncated");
+    let fake = fake_daemon(&home, r#"{"ok":true,"text":"part"#);
+    let (status, value, _) = client_json(&home, &[], &["act", "click", "e1"]);
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(status.code(), Some(1));
+    assert!(value["text"].as_str().unwrap().contains("before repeating"));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn command_timeout_also_bounds_a_blocked_write() {
+    let home = tmp_home("blocked-write");
+    let _listener = std::os::unix::net::UnixListener::bind(home.join("cli.sock")).unwrap();
+    let payload = home.join("plan.json");
+    let pad = "x".repeat(4 * 1024 * 1024);
+    std::fs::write(&payload, format!(r#"[{{"action":"see","pad":"{pad}"}}]"#)).unwrap();
+    let mut child = agent_cmd(&home)
+        .args(["--json", "run"])
+        .arg(format!("@{}", payload.display()))
+        .env("BLADE_CMD_TIMEOUT", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = wait_exit(&mut child, 6);
+    if status.is_none() {
+        child.kill().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(
+        status.is_some(),
+        "a blocked request write ignored the timeout"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        value["text"]
+            .as_str()
+            .unwrap()
+            .contains("BLADE_CMD_TIMEOUT"),
+        "{value}"
+    );
 }
 
 #[test]

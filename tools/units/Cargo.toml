@@ -16,6 +16,7 @@ doctest = false
 [dev-dependencies]
 libc.workspace = true
 reqwest.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

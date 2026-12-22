@@ -19,7 +19,7 @@ use super::find::*;
 use super::input::*;
 use super::verdict::*;
 
-use super::Action;
+use super::{Action, KeyTarget};
 
 /// Perform an action against the page, then recapture and return the delta.
 ///
@@ -65,10 +65,13 @@ pub const MUT_WATCH: &str = "(function(){var K=Symbol.for('m'),O=Symbol.for('n')
 /// synchronous alert() during a click dispatch) are silently missed.
 /// Create the subscription with `cdp.subscribe()` BEFORE dispatching,
 /// then poll it with this.
-async fn sub_fires(sub: &mut crate::cdp::SessionSubscription, method: &str) -> bool {
+async fn sub_fires(
+    sub: &mut crate::cdp::SessionSubscription,
+    method: &str,
+) -> Arc<serde_json::Value> {
     loop {
         match sub.recv().await {
-            Ok(ev) if ev.method == method => return true,
+            Ok(ev) if ev.method == method => return ev.params,
             Ok(_) => continue,
             // A closed bus (browser gone) never fires. Park instead of
             // returning, so a select over two subscriptions can't read the
@@ -89,6 +92,18 @@ pub async fn perform_with_network(
     in_flight: Option<&AtomicUsize>,
     route: Option<&crate::page::RouteEpoch>,
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+) -> Result<(PageDelta, String)> {
+    perform_targeted(cdp, lpm, action, in_flight, route, last_mouse, None).await
+}
+
+pub(crate) async fn perform_targeted(
+    cdp: &CdpSession,
+    lpm: &mut LivePageModel,
+    action: &Action,
+    in_flight: Option<&AtomicUsize>,
+    route: Option<&crate::page::RouteEpoch>,
+    last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+    key_target: Option<KeyTarget<'_>>,
 ) -> Result<(PageDelta, String)> {
     // L6: a text-input combobox (an autocomplete <input role=combobox>) has
     // no options to pick. `select`/`fill` on it type the text through the
@@ -130,6 +145,7 @@ pub async fn perform_with_network(
 
     // Upload: why the readback could not prove the page holds the file.
     let mut upload_unverified: Option<String> = None;
+    let mut upload_cleanup_error = None;
 
     // Start listening for navigation before dispatching. Eager
     // subscribe — a lazy wait_for would miss events fired synchronously
@@ -447,7 +463,14 @@ pub async fn perform_with_network(
                 cdp, lpm, &click_act, in_flight, route, last_mouse,
             ))
             .await?;
-            let after = read_checked(cdp, lpm, ref_id).await?;
+            // The click already happened. A removed or replaced toggle
+            // cannot be safely healed and clicked a second time.
+            let after = read_checked(cdp, lpm, ref_id).await.map_err(|err| match err {
+                BladeError::StaleRef(_) | BladeError::ElementNotFound(_) => BladeError::Other(format!(
+                    "{ref_id}: click dispatched, checked state unverified because the control disappeared; inspect before retrying"
+                )),
+                other => other,
+            })?;
             let label = if *checked { "checked" } else { "unchecked" };
             let verdict = if after == *checked {
                 format!("outcome: {label} {ref_id}")
@@ -482,58 +505,6 @@ pub async fn perform_with_network(
                     "{ref_id} is a {}, not a typeable input",
                     el.raw.role
                 )));
-            }
-            // Native value-only inputs (range slider, color picker, date/time)
-            // reject per-char keyboard typing or use locale-dependent masks;
-            // set via native value setter + input/change events + readback.
-            let is_direct_value_input =
-                matches!(el.raw.role.as_str(), "slider" | "color" | "date" | "time")
-                    || matches!(
-                        el.raw.element_type.as_deref(),
-                        Some(
-                            "range"
-                                | "color"
-                                | "date"
-                                | "time"
-                                | "datetime-local"
-                                | "month"
-                                | "week"
-                        )
-                    );
-            if is_direct_value_input {
-                let prep = find_by_sig(cdp, sig, frame, "prepare", None).await?;
-                if !prep.ok {
-                    return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
-                }
-                if prep.disabled == Some(true) {
-                    return Err(BladeError::NotInteractable(format!("{ref_id} is disabled")));
-                }
-                if prep.readonly == Some(true) {
-                    return Err(BladeError::NotInteractable(format!("{ref_id} is readonly")));
-                }
-                let set = find_by_sig(cdp, sig, frame, "type", Some(text)).await?;
-                if !set.ok {
-                    return Err(BladeError::Other(format!(
-                        "could not set value on {ref_id}: {}",
-                        set.reason.unwrap_or_else(|| "rejected".into())
-                    )));
-                }
-                let got = set.text.unwrap_or_default();
-                let cap = capture(cdp).await?;
-                let delta = lpm.ingest(cap);
-                let verdict = if got == *text {
-                    format!(
-                        "outcome: set {ref_id} \u{2192} value=\"{}\"",
-                        clip(&got, 40)
-                    )
-                } else {
-                    format!(
-                        "outcome: set {ref_id} \"{}\" \u{2192} value=\"{}\"",
-                        clip(text, 40),
-                        clip(&got, 40)
-                    )
-                };
-                return Ok((delta, verdict));
             }
             // Hard cap: a multi-MB text into the per-char path would hang
             // the daemon for hours; even insertText serializes MBs of JSON
@@ -631,87 +602,137 @@ pub async fn perform_with_network(
                     "{ref_id} did not take focus ({other} holds it); no keys typed - the field may be inert or covered"
                 )));
             }
-            // Reuse `focus.text` returned by `prepare` instead of running a
-            // redundant immediate `check_editor` full-DOM walk.
-            let pre_read = focus.text.clone().unwrap_or_default();
-            // Replace semantics (unless `append: true`): clear existing content
-            // first, VERIFIED. When appending, compute expected final value as
-            // `pre_read + text` and leave existing content intact.
+            if focus.focused != Some(true) {
+                return Err(BladeError::NotInteractable(format!(
+                    "{ref_id} did not take focus; no keys typed"
+                )));
+            }
+            // Native value-only inputs (range slider, color picker, date/time)
+            // reject per-char keyboard typing or use locale-dependent masks;
+            // set via native value setter + input/change events + readback.
+            let is_direct_value_input =
+                matches!(el.raw.role.as_str(), "slider" | "color" | "date" | "time")
+                    || matches!(
+                        focus.input_type.as_deref(),
+                        Some(
+                            "range"
+                                | "color"
+                                | "date"
+                                | "time"
+                                | "datetime-local"
+                                | "month"
+                                | "week"
+                        )
+                    );
+            if is_direct_value_input {
+                if append {
+                    return Err(BladeError::Usage(format!(
+                        "{ref_id} requires a complete value; omit append"
+                    )));
+                }
+                let set = find_by_sig(cdp, sig, frame, "type", Some(text)).await?;
+                if !set.ok {
+                    return Err(BladeError::Other(format!(
+                        "could not set value on {ref_id}: {}",
+                        set.reason.unwrap_or_else(|| "rejected".into())
+                    )));
+                }
+                wait_for_settle_with_network(cdp, Duration::from_millis(800), in_flight).await?;
+                let got = check_editor(cdp, sig, frame)
+                    .await?
+                    .text
+                    .unwrap_or_default();
+                if set.text.as_deref() != Some(got.as_str()) {
+                    return Err(BladeError::Other(format!(
+                        "{ref_id} value changed after input; inspect before retrying"
+                    )));
+                }
+                let cap = capture(cdp).await?;
+                let delta = lpm.ingest(cap);
+                let verdict = if got == *text {
+                    format!(
+                        "outcome: set {ref_id} \u{2192} value=\"{}\"",
+                        clip(&got, 40)
+                    )
+                } else {
+                    format!(
+                        "outcome: set {ref_id} \"{}\" \u{2192} value=\"{}\"",
+                        clip(text, 40),
+                        clip(&got, 40)
+                    )
+                };
+                return Ok((delta, verdict));
+            }
+            let pre_read = focus.text.unwrap_or_default();
+            let sensitive = focus.input_type.as_deref() == Some("password")
+                || el.raw.element_type.as_deref() == Some("password");
             let expected_text = if append {
                 format!("{pre_read}{text}")
             } else {
                 text.clone()
             };
-            let mut pre_cleared = append || pre_read.is_empty();
-            if !append && !pre_read.is_empty() {
-                let cl = clear_editable(cdp, sig, frame).await?;
-                if let Some(why) = cl.blocked {
+            if let Some(limit) = focus.max_length.filter(|&n| n >= 0) {
+                if expected_text.encode_utf16().count() > limit as usize {
                     return Err(BladeError::NotInteractable(format!(
-                        "{ref_id} {why}; no keys typed"
+                        "{ref_id} exceeds maxlength={limit} UTF-16 units; field unchanged"
                     )));
                 }
-                pre_cleared = cl.ok;
             }
-            let _ = type_text(cdp, text).await;
-            let kind_of = |c: &Option<FoundElement>| {
-                c.as_ref()
-                    .and_then(|c| c.host_kind.clone())
-                    .unwrap_or_default()
+            let mode = if append {
+                TypeMode::Append
+            } else if pre_read.is_empty() {
+                TypeMode::Fresh
+            } else {
+                TypeMode::Replace
             };
-            let mut last = check_editor(cdp, sig, frame).await;
-            let mut branch_text = last
-                .as_ref()
-                .and_then(|c| c.text.clone())
-                .unwrap_or_default();
-            let settled = |c: &Option<FoundElement>, got: &str| {
-                readback_matches(&kind_of(c), got, &expected_text)
-                    || page_reformatted(&kind_of(c), got, &expected_text)
+            type_text(cdp, sig, frame, text, mode).await?;
+            let mut host = check_editor(cdp, sig, frame).await?;
+            let settled = |c: &FoundElement| {
+                let kind = c.host_kind.as_deref().unwrap_or_default();
+                let got = c.text.as_deref().unwrap_or_default();
+                readback_matches(kind, got, &expected_text)
+                    || page_reformatted(kind, got, &expected_text)
             };
-            if !settled(&last, &branch_text) {
-                for _ in 0..6u8 {
-                    tokio::time::sleep(Duration::from_millis(120)).await;
-                    last = check_editor(cdp, sig, frame).await;
-                    branch_text = last
-                        .as_ref()
-                        .and_then(|c| c.text.clone())
-                        .unwrap_or_default();
-                    if settled(&last, &branch_text) {
-                        break;
-                    }
+            for _ in 0..6 {
+                if settled(&host) || host.focused == Some(false) {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                host = check_editor(cdp, sig, frame).await?;
             }
             let mut set_via_js = false;
-            if !settled(&last, &branch_text) {
-                let kind = kind_of(&last);
-                if (kind == "input" || kind == "textarea")
-                    && norm_text(&branch_text) == norm_text(&pre_read)
-                {
-                    let js = find_by_sig(cdp, sig, frame, "type", Some(&expected_text)).await?;
-                    if js.ok {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        last = check_editor(cdp, sig, frame).await;
-                        branch_text = last
-                            .as_ref()
-                            .and_then(|c| c.text.clone())
-                            .unwrap_or_default();
-                        set_via_js =
-                            readback_matches(&kind_of(&last), &branch_text, &expected_text);
-                    }
+            if !append
+                && !sensitive
+                && !settled(&host)
+                && matches!(host.host_kind.as_deref(), Some("input" | "textarea"))
+                && host.text.as_deref() == Some(&pre_read)
+                && host.focused == Some(true)
+            {
+                let js = find_by_sig(cdp, sig, frame, "type", Some(&expected_text)).await?;
+                if js.ok {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    host = check_editor(cdp, sig, frame).await?;
+                    set_via_js = true;
                 }
             }
-            let host = last.as_ref();
-            let verified = readback_matches(&kind_of(&last), &branch_text, &expected_text);
+            let branch_text = host.text.unwrap_or_default();
+            let host_kind = host.host_kind.unwrap_or_default();
             edit_report = Some(EditReport {
-                kind: EditKind::Type,
+                kind: if append {
+                    EditKind::Append
+                } else {
+                    EditKind::Type
+                },
+                sensitive: sensitive || host.input_type.as_deref() == Some("password"),
+                verified: readback_matches(&host_kind, &branch_text, &expected_text),
                 text: expected_text,
                 final_text: branch_text.clone(),
                 branch_text,
-                host_kind: host.and_then(|c| c.host_kind.clone()).unwrap_or_default(),
-                host_is_tgt: host.and_then(|c| c.host_is_tgt).unwrap_or(false),
-                tgt_missing: host.and_then(|c| c.tgt_missing).unwrap_or(false),
+                host_kind,
+                host_is_tgt: host.host_is_tgt.unwrap_or(false),
+                tgt_missing: host.tgt_missing.unwrap_or(false),
                 pre_text_len: pre_read.chars().count(),
-                pre_cleared,
-                verified,
+                pre_cleared: true,
                 set_via_js,
                 corrected: false,
             });
@@ -732,9 +753,6 @@ pub async fn perform_with_network(
             // the verdict - a clear that did not empty the field never
             // reads "cleared".
             let cl = clear_editable(cdp, sig, frame).await?;
-            if cl.missing {
-                return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
-            }
             // Same rule as type: the ladder's keys go wherever focus is, so
             // a target that cannot take it is refused before any write.
             if let Some(why) = cl.blocked {
@@ -747,16 +765,20 @@ pub async fn perform_with_network(
                     "{ref_id} {why}; nothing cleared{hint}"
                 )));
             }
-            let cur = check_editor(cdp, sig, frame).await;
-            let host = cur.as_ref();
+            let host = check_editor(cdp, sig, frame).await?;
             edit_report = Some(EditReport {
                 kind: EditKind::Clear,
+                sensitive: host.input_type.as_deref() == Some("password")
+                    || lpm
+                        .element(ref_id)
+                        .and_then(|e| e.raw.element_type.as_deref())
+                        == Some("password"),
                 text: String::new(),
                 final_text: cl.text.clone(),
                 branch_text: cl.text,
-                host_kind: host.and_then(|c| c.host_kind.clone()).unwrap_or_default(),
-                host_is_tgt: host.and_then(|c| c.host_is_tgt).unwrap_or(false),
-                tgt_missing: host.and_then(|c| c.tgt_missing).unwrap_or(false),
+                host_kind: host.host_kind.unwrap_or_default(),
+                host_is_tgt: host.host_is_tgt.unwrap_or(false),
+                tgt_missing: host.tgt_missing.unwrap_or(false),
                 pre_text_len: 0,
                 pre_cleared: cl.was_empty,
                 verified: cl.ok,
@@ -852,6 +874,27 @@ pub async fn perform_with_network(
             let _ = cdp
                 .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
                 .await;
+            match key_target {
+                None => {}
+                Some(KeyTarget::Focus(ref_id)) => focus(cdp, lpm, ref_id).await?,
+                Some(KeyTarget::RequireFocused(ref_id)) => {
+                    let (sig, frame) = resolve_ref(lpm, ref_id)?;
+                    let target = find_by_sig(cdp, &sig, &frame, "check", None).await?;
+                    // An unnamed editor's content may change its own name.
+                    // A readback can report that drift, but must not authorize
+                    // a follow-up key to the newly focused element.
+                    if !target.ok
+                        || target.focused != Some(true)
+                        || target.tgt_missing != Some(false)
+                        || target.disabled == Some(true)
+                        || target.readonly == Some(true)
+                    {
+                        return Err(BladeError::NotInteractable(format!(
+                            "{ref_id}: the editor disappeared, lost focus or became locked; no follow-up key dispatched"
+                        )));
+                    }
+                }
+            }
             dispatch_key(cdp, key).await?;
         }
         Action::ScrollTarget { ref_id, dx, dy } => {
@@ -1179,21 +1222,23 @@ pub async fn perform_with_network(
             }
             // Enable DOM domain lazily only when an upload actually runs
             // (Page::attach no longer enables DOM eagerly on every tab).
-            let _ = cdp.enable("DOM").await;
+            cdp.enable("DOM").await?;
             // Locate the <input type="file"> directly (allowing hidden file
             // inputs, which 80%+ of modern upload UIs hide behind styled labels)
             // and reject disabled inputs.
             let sig_js = serde_json::to_string(sig)?;
             let frame_js = serde_json::to_string(frame)?;
-            let expr = "((sig,frame)=>{".to_string()
+            let expr = "((sig,frame,count)=>{".to_string()
                 + "const d=document;if(!d||!d.body)return null;"
                 + &JS_PREAMBLE
-                + "let doc=d;for(let i=0;i<frame.length;i++){const ifs=deepAll(doc,'iframe');const f=ifs[frame[i]];if(!f)return null;try{doc=f.contentDocument;if(!doc)return null;}catch(e){return null;}}"
+                + "let doc=d;for(let i=0;i<frame.length;i++){const ifs=deepAll(doc,'iframe');const f=ifs[frame[i]];if(!f)return null;try{if(!vis(f))return null;doc=f.contentDocument;if(!doc)return null;}catch(e){return null;}}"
                 + "const all=deepAll(doc,sel);const fps=frame.join(',');const counts={};"
-                + "for(let i=0;i<all.length;i++){const n=all[i];const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===sig){if(n.disabled)return 'DISABLED';return n;}}return null;})("
+                + "for(let i=0;i<all.length;i++){const n=all[i];const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===sig){if(n.matches(':disabled')||n.getAttribute('aria-disabled')==='true')return 'DISABLED';if(!n.multiple&&count>1)return 'SINGLE';return n;}}return null;})("
                 + &sig_js
                 + ","
                 + &frame_js
+                + ","
+                + &paths.len().to_string()
                 + ")";
             let res = cdp
                 .send(
@@ -1213,6 +1258,15 @@ pub async fn perform_with_network(
                     "file input {ref_id} is disabled"
                 )));
             }
+            if res
+                .pointer("/result/value")
+                .and_then(serde_json::Value::as_str)
+                == Some("SINGLE")
+            {
+                return Err(BladeError::NotInteractable(format!(
+                    "file input {ref_id} accepts only one file"
+                )));
+            }
             let object_id = match res
                 .get("result")
                 .and_then(|r| r.get("objectId"))
@@ -1223,42 +1277,17 @@ pub async fn perform_with_network(
                     return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
                 }
             };
-            let mut handed_files = Vec::with_capacity(paths.len());
-            let mut canon_sources = Vec::with_capacity(paths.len());
-            for p in &paths {
-                let raw = std::path::Path::new(p.as_str());
-                let canon = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-                let handed = crate::browser::upload_path(&canon)?;
-                handed_files.push(handed.to_string_lossy().into_owned());
-                canon_sources.push(canon);
-            }
-            let set_res = cdp
-                .send(
-                    "DOM.setFileInputFiles",
-                    Some(serde_json::json!({
-                        "objectId": object_id,
-                        "files": handed_files,
-                    })),
-                )
-                .await;
-            if let Err(e) = set_res {
-                let _ = cdp
-                    .send(
-                        "Runtime.releaseObject",
-                        Some(json!({ "objectId": object_id })),
-                    )
-                    .await;
-                return Err(e);
-            }
-            // Verify delivery for the first file (and check count on multi-file).
-            let check = super::upload::readback(cdp, &object_id, &canon_sources[0]).await;
-            let _ = cdp
+            let result = super::upload::deliver(cdp, &object_id, &paths).await;
+            let released = cdp
                 .send(
                     "Runtime.releaseObject",
                     Some(json!({ "objectId": object_id })),
                 )
                 .await;
-            match check {
+            // Navigation can dispose of the handle after a successful
+            // dispatch. Never turn cleanup into a reason to resend a file.
+            upload_cleanup_error = released.err();
+            match result? {
                 super::upload::UploadCheck::Delivered => {}
                 super::upload::UploadCheck::Unverified(why) => upload_unverified = Some(why),
                 super::upload::UploadCheck::Undelivered(what) => {
@@ -1287,14 +1316,19 @@ pub async fn perform_with_network(
         _ => (120, 1800),
     };
 
-    // Check if navigation was triggered (with a short timeout).
+    // A top-level navigation can replace the form as an immediate
+    // consequence of selection or upload. A child frame loading cannot
+    // excuse a rejected selection on the same page.
+    let mut document_changed = false;
     if nav_check_ms > 0 {
         let nav_result = tokio::time::timeout(
             Duration::from_millis(nav_check_ms),
             sub_fires(&mut nav_sub, "Page.frameNavigated"),
         )
         .await;
-        if let Ok(true) = nav_result {
+        if let Ok(event) = nav_result {
+            document_changed =
+                event.get("frame").is_some() && event.pointer("/frame/parentId").is_none();
             crate::page::wait_for_load(cdp, Duration::from_secs(10)).await?;
         }
     }
@@ -1311,21 +1345,46 @@ pub async fn perform_with_network(
         wait_for_settle_with_network(cdp, Duration::from_millis(settle_ms), in_flight).await?;
     }
 
+    if let (Action::Select { ref_id, option }, Some((sig, frame)), false) =
+        (action, sig_frame.as_ref(), document_changed)
+    {
+        let selected = find_by_sig(cdp, sig, frame, "selected", Some(option)).await.map_err(|e| {
+            BladeError::Other(format!("{ref_id}: selection dispatched, readback unverified ({e}); inspect before retrying"))
+        })?;
+        if !selected.ok {
+            return Err(BladeError::Other(match selected.text {
+                Some(shown) => format!(
+                    "{ref_id}: selection reverted; the select shows \"{}\"",
+                    clip(&shown, 40)
+                ),
+                None => format!("{ref_id}: selection readback unverified; inspect before retrying"),
+            }));
+        }
+    }
+
     // Final readback for editor actions (+ at most one bounded corrective
     // pass) before the verdict: catches late draft hydration and clears
     // whose content was restored after the action returned.
     if let (Some(mut rep), Some((sig, frame))) = (edit_report.take(), sig_frame.as_ref()) {
         finalize_edit(&mut rep, cdp, sig, frame).await?;
-        // S1: a JS-setter fallback is an untrusted input path, not a typed
-        // result - surface it as an error so no caller mistakes it for
-        // keystroke input (event-trust detectors can see the difference).
-        // Exception: a corrective pass that replaced the value via trusted
-        // keys (corrected + verified) - the final value is key-typed then.
-        if rep.set_via_js && !(rep.corrected && rep.verified) {
-            return Err(crate::error::BladeError::Other(format!(
-                "typed via JS setter on {}: key events did not register (untrusted input; trusted:false, degraded:true). The value \"{}\" was set programmatically - no keystrokes fired for it. Retry the type, or restart the browser for a fresh input path.",
-                action.ref_id().unwrap_or(""),
-                clip(&rep.final_text, 40)
+        if rep.set_via_js {
+            return Err(BladeError::Other(format!(
+                "typed via JS setter on {}: key events did not register (trusted:false, degraded:true). Inspect the value before retrying.",
+                action.ref_id().unwrap_or("")
+            )));
+        }
+        let reformatted = !rep.sensitive
+            && rep.kind != EditKind::Clear
+            && page_reformatted(&rep.host_kind, &rep.final_text, &rep.text);
+        if !rep.verified && !reformatted {
+            let target = action.ref_id().unwrap_or("");
+            return Err(BladeError::Other(format!(
+                "{target} readback mismatch after {}; inspect before retrying",
+                if rep.kind == EditKind::Clear {
+                    "clear"
+                } else {
+                    "typing"
+                }
             )));
         }
         edit_report = Some(rep);
@@ -1364,9 +1423,37 @@ pub async fn perform_with_network(
         edit_report.as_ref(),
         scroll_report.as_ref(),
     );
-    let verdict = match upload_unverified {
-        Some(why) => format!("{verdict} - readback unverified: {why}"),
-        None => verdict,
+    // An unanswered capture keeps the previous URL in the model.
+    let destination = || {
+        if delta.unanswered {
+            "(destination unverified)".to_owned()
+        } else {
+            shorten_url(&delta.url)
+        }
+    };
+    let verdict = match action {
+        Action::Select { .. } if document_changed => {
+            format!(
+                "outcome: selection dispatched → navigated → {} (selection readback unverified)",
+                destination()
+            )
+        }
+        Action::Upload { .. } | Action::UploadMany { .. } => {
+            let mut receipt = match upload_unverified {
+                Some(_) if document_changed => {
+                    "outcome: upload dispatched - readback unverified".to_owned()
+                }
+                Some(why) => format!("outcome: upload dispatched - readback unverified: {why}"),
+                None => verdict,
+            };
+            if document_changed {
+                receipt.push_str(&format!(" → navigated → {}", destination()));
+            } else if let Some(error) = upload_cleanup_error {
+                receipt.push_str(&format!(" (browser handle cleanup failed: {error})"));
+            }
+            receipt
+        }
+        _ => verdict,
     };
     Ok((delta, verdict))
 }

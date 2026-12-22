@@ -77,6 +77,13 @@ pub fn home_dir() -> PathBuf {
 /// `~/.blade` already holds Bladebro state, the legacy dir wins. An
 /// upgraded install must never silently split its state in two.
 pub fn blade_dir() -> PathBuf {
+    // Isolated sessions (and most agent hosts) set an explicit root. Don't
+    // walk the user's home for legacy files on every request in that case.
+    if let Ok(root) = std::env::var("BLADE_HOME") {
+        if !root.trim().is_empty() {
+            return PathBuf::from(root);
+        }
+    }
     let home = home_dir();
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let legacy = home.join(".blade");
@@ -163,45 +170,65 @@ fn dir_has_state(legacy: &std::path::Path) -> bool {
 /// SECURITY: Session files, fingerprints, and backups contain sensitive
 /// data (cookies, auth tokens). Without explicit permissions, they get
 /// the process umask (often 755/644), making them world-readable.
-/// Every component this call CREATES is chmodded 0700 — ancestors that
-/// already exist (e.g. $HOME) are never touched.
+/// Apply the mode at mkdir time. Walking back to chmod a newly-created
+/// tree also changed pre-existing directories reached through `..`.
 pub fn secure_create_dir_all(path: &std::path::Path) -> std::io::Result<()> {
-    if path.exists() {
+    if path.is_dir() {
         return Ok(());
     }
-    // Deepest existing ancestor — creation (and chmodding) starts below it.
-    let mut first_missing = path.to_path_buf();
-    while !first_missing.exists() {
-        match first_missing.parent() {
-            Some(p) if p != first_missing => first_missing = p.to_path_buf(),
-            _ => break,
-        }
-    }
-    std::fs::create_dir_all(path)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(tail) = path.strip_prefix(first_missing.as_path()) {
-            let mut cur = first_missing;
-            for comp in tail.components() {
-                cur.push(comp.as_os_str());
-                let _ = std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700));
-            }
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+tokio::task_local! {
+    // The caller of a daemon can change directories between requests.
+    // Scope it to dispatch so nested plans resolve paths after interpolation
+    // without mutating the process cwd or redirecting the browser profile.
+    pub(crate) static CLI_CWD: Option<PathBuf>;
+}
+
+pub(crate) fn output_path(path: &str) -> std::io::Result<PathBuf> {
+    let path = std::path::Path::new(path);
+    if path.is_relative() {
+        if let Ok(cwd) = CLI_CWD.try_with(Clone::clone) {
+            let cwd = cwd.filter(|p| p.is_absolute()).ok_or_else(|| {
+                std::io::Error::other(
+                    "cannot resolve the CLI working directory — use an absolute output path",
+                )
+            })?;
+            return Ok(cwd.join(path));
         }
     }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    Ok(path.to_path_buf())
 }
 
 /// Write a file with restrictive permissions (0600 on Unix).
 /// SECURITY: Session files contain cookies and localStorage — world-readable
 /// by default (644). This ensures only the owner can read them.
 pub fn secure_write_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    write_private_file(path, data, true)
+}
+
+/// Create a private export exclusively, including when two writers passed
+/// their preflight checks before either finished rendering.
+pub(crate) fn secure_create_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    write_private_file(path, data, false)
+}
+
+fn write_private_file(path: &std::path::Path, data: &[u8], replace: bool) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().unwrap_or(std::path::Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?
@@ -219,20 +246,24 @@ pub fn secure_write_file(path: &std::path::Path, data: &[u8]) -> std::io::Result
         options.mode(0o600);
     }
     // A create collision is not our file to remove on the failure path.
-    let mut file = options.open(&tmp)?;
-    let result = (|| {
+    let output = if replace { &tmp } else { path };
+    let mut file = options.open(output)?;
+    let result: std::io::Result<()> = (|| {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
+        if replace {
+            std::fs::rename(&tmp, path)?;
+        }
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(output);
     }
-    result
+    result?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 /// Spell a path the way the write-path checks compare it: strip Windows
@@ -2415,6 +2446,12 @@ mod persistence_reliability_tests {
         let path = dir.join("snapshot.json");
         secure_write_file(&path, b"old").unwrap();
         secure_write_file(&path, b"new-complete").unwrap();
+        assert_eq!(
+            secure_create_file(&path, b"other export")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"new-complete");
         #[cfg(unix)]
         {
@@ -2433,6 +2470,34 @@ mod persistence_reliability_tests {
         assert!(secure_write_file(&dir, b"cannot replace directory").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"new-complete");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_exports_use_the_request_directory_only_during_dispatch() {
+        let caller = std::env::temp_dir().join("a different directory");
+        let relative = "work/report.pdf";
+        CLI_CWD.sync_scope(Some(caller.clone()), || {
+            assert_eq!(output_path(relative).unwrap(), caller.join(relative));
+            let absolute = std::env::temp_dir().join("explicit.pdf");
+            assert_eq!(output_path(absolute.to_str().unwrap()).unwrap(), absolute);
+        });
+        CLI_CWD.sync_scope(None, || assert!(output_path(relative).is_err()));
+        assert_eq!(output_path(relative).unwrap(), PathBuf::from(relative));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directories_never_change_existing_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("blade-private-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        secure_create_dir_all(&root.join("new/../other")).unwrap();
+        let mode = |p| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(root.clone()), 0o755);
+        assert_eq!(mode(root.join("new")), 0o700);
+        assert_eq!(mode(root.join("other")), 0o700);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

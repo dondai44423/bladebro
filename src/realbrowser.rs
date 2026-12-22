@@ -64,6 +64,7 @@ pub use self::config::{
 pub use self::controls::{
     hum_enabled, input_paused, pause_path, paused_error, set_paused, should_idle_shutdown,
 };
+pub(crate) use self::profiles::devtools_address_live;
 pub use self::profiles::{
     devtools_browser_ws_path, devtools_port, devtools_port_live, list_profiles,
     parse_devtools_active_port, parse_remote_debugging_port_arg, parse_singleton_owner,
@@ -316,6 +317,50 @@ mod tests {
         assert_eq!(parse_singleton_owner("myhost-4242"), Some(4242));
         assert_eq!(parse_singleton_owner("host-with-dashes-7"), Some(7));
         assert_eq!(parse_singleton_owner("nopid"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_browser_fixed_address_survives_a_stale_port_file() {
+        use std::net::TcpListener;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        // Transfer a real loopback listener to the stand-in browser. It
+        // stays open until we close stdin. IPv6 is optional on CI hosts.
+        let root = std::env::temp_dir().join(format!("blade-rb-fixed-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for host in ["127.0.0.1", "::1"] {
+            let listener = match TcpListener::bind((host, 0)) {
+                Ok(listener) => listener,
+                Err(_) if host == "::1" => continue,
+                Err(e) => panic!("loopback bind: {e}"),
+            };
+            let address = listener.local_addr().unwrap();
+            let mut holder = Command::new("sh")
+                .arg0("chromium")
+                .args(["-c", "read -r _"])
+                .arg(format!("--remote-debugging-port={}", address.port()))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(OwnedFd::from(listener)))
+                .spawn()
+                .unwrap();
+            let lock = root.join("SingletonLock");
+            std::os::unix::fs::symlink(format!("host-{}", holder.id()), &lock).unwrap();
+            std::fs::write(
+                root.join("DevToolsActivePort"),
+                "1\n/devtools/browser/stale\n",
+            )
+            .unwrap();
+            let live = devtools_address_live(&root);
+            drop(holder.stdin.take());
+            holder.wait().unwrap();
+            std::fs::remove_file(lock).unwrap();
+            assert_eq!(live, Some(address));
+            assert!(devtools_browser_ws_path(&root, address.port()).is_none());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

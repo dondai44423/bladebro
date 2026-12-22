@@ -6,11 +6,11 @@ use serde_json::Value;
 use crate::error::{BladeError, Result};
 
 pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
-    if !args.is_object() {
+    let Some(map) = args.as_object() else {
         return Err(BladeError::Usage(format!(
             "{tool} arguments must be an object"
         )));
-    }
+    };
     let strings: &[&str] = match tool {
         "see" => &[
             "mode", "filter", "find", "extract", "logs", "scope", "artifact", "format", "sort",
@@ -49,76 +49,37 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
             "save_as",
         ],
     };
-    for key in strings {
-        if args.get(key).is_some_and(|v| !v.is_string()) {
-            return Err(BladeError::Usage(format!("{tool} {key} must be a string")));
-        }
-    }
-    for key in [
-        "optional",
-        "slim",
-        "accept",
-        "content",
-        "landscape",
-        "printBackground",
-        "clear",
-        "preview",
-        "items",
-        "changes",
-        "body",
-        "double",
-        "append",
-        "full_page",
-    ] {
-        if args.get(key).is_some_and(|v| !v.is_boolean()) {
-            return Err(BladeError::Usage(format!("{tool} {key} must be a boolean")));
-        }
-    }
-    for key in [
-        "nth",
-        "budget",
-        "limit",
-        "offset",
-        "max",
-        "click_count",
-        "quality",
-    ] {
-        if let Some(value) = args.get(key) {
-            let valid = value.as_u64().is_some_and(|n| match key {
-                "nth" => n > 0,
-                "click_count" => (1..=3).contains(&n),
-                "quality" => (1..=100).contains(&n),
-                _ => true,
-            });
-            if !valid {
-                return Err(BladeError::Usage(format!(
-                    "{tool} {key} must be {}",
-                    match key {
-                        "nth" => "a positive (1-based) integer",
-                        "click_count" => "an integer 1-3",
-                        "quality" => "an integer 1-100",
-                        _ => "a non-negative integer",
-                    }
-                )));
+    // Most steps supply only two or three keys. Inspect those once, instead
+    // of looking up every possible option for each step of a large plan.
+    for (key, value) in map {
+        let expected = match key.as_str() {
+            "optional" | "slim" | "accept" | "content" | "landscape" | "printBackground"
+            | "clear" | "preview" | "items" | "changes" | "body" | "double" | "append"
+            | "full_page"
+                if !value.is_boolean() =>
+            {
+                "a boolean"
             }
-        }
-    }
-    for key in ["dx", "dy"] {
-        if args.get(key).is_some_and(|v| v.as_i64().is_none()) {
-            return Err(BladeError::Usage(format!(
-                "{tool} {key} must be an integer"
-            )));
-        }
-    }
-    for key in ["x", "y", "to_x", "to_y", "scale"] {
-        if args
-            .get(key)
-            .is_some_and(|v| v.as_f64().is_none_or(|n| !n.is_finite()))
-        {
-            return Err(BladeError::Usage(format!(
-                "{tool} {key} must be a finite number"
-            )));
-        }
+            "nth" if !matches!(value.as_u64(), Some(1..)) => "a positive (1-based) integer",
+            "click_count" if !matches!(value.as_u64(), Some(1..=3)) => "an integer 1-3",
+            "quality" if !matches!(value.as_u64(), Some(1..=100)) => "an integer 1-100",
+            "budget" | "limit" | "offset" | "max" if value.as_u64().is_none() => {
+                "a non-negative integer"
+            }
+            "dx" | "dy" if value.as_i64().is_none() => "an integer",
+            "x" | "y" | "to_x" | "to_y" | "scale"
+                if value.as_f64().is_none_or(|n| !n.is_finite()) =>
+            {
+                "a finite number"
+            }
+            "steps" | "then" | "else" if !value.is_array() => "an array of steps",
+            "template" if !value.is_object() => "an object",
+            key if !value.is_string() && strings.contains(&key) => "a string",
+            _ => continue,
+        };
+        return Err(BladeError::Usage(format!(
+            "{tool} {key} must be {expected}"
+        )));
     }
     if args.get("x").is_some() != args.get("y").is_some() {
         return Err(BladeError::Usage(
@@ -173,40 +134,54 @@ pub(super) fn fields(args: &Value, tool: &str) -> Result<()> {
         crate::page::intercept::InterceptState::parse_classes_strict(block)
             .map_err(BladeError::Usage)?;
     }
-    for key in ["steps", "then", "else"] {
-        if args.get(key).is_some_and(|v| !v.is_array()) {
-            return Err(BladeError::Usage(format!(
-                "{tool} {key} must be an array of steps"
-            )));
-        }
-    }
-    if args.get("template").is_some_and(|v| !v.is_object()) {
-        return Err(BladeError::Usage(format!(
-            "{tool} template must be an object"
-        )));
-    }
     if args.get("timeout").is_some() {
         super::run::resolve_wait_timeout(args, 10)?;
     }
     Ok(())
 }
 
-pub(crate) fn act(args: &Value) -> Result<()> {
-    if args.get("then").is_some() || args.get("else").is_some() {
+/// Only validate branches that the corresponding executor actually runs.
+/// Some callers send unused empty steps arrays, which have no effects.
+fn step_structure(args: &Value, action: &str, in_run: bool) -> Result<()> {
+    if (args.get("then").is_some() && (!in_run || action != "if"))
+        || (args.get("else").is_some() && (!in_run || !matches!(action, "if" | "wait")))
+    {
         return Err(BladeError::Usage(
-            "then/else branching is only supported in run (if / wait+else), not standalone act"
-                .into(),
+            "then/else requires run if or wait+else outside a batch".into(),
         ));
     }
-    act_fields(args)?;
+    if matches!(action, "batch" | "while") {
+        if args.get("steps").is_none() {
+            return Err(BladeError::Usage(format!("{action} requires steps array")));
+        }
+    } else if args
+        .get("steps")
+        .and_then(Value::as_array)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(BladeError::Usage(format!(
+            "{action} cannot run steps; use batch, while or if with then/else"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn act(args: &Value) -> Result<()> {
+    fields(args, "act")?;
+    step_structure(
+        args,
+        args.get("action").and_then(Value::as_str).unwrap_or(""),
+        false,
+    )?;
+    act_fields(args, false)?;
     if args.get("action").and_then(Value::as_str) == Some("batch") {
         sequence(args, "steps", true, 0, &mut 0)?;
     }
     Ok(())
 }
 
-fn act_fields(args: &Value) -> Result<()> {
-    fields(args, "act")?;
+// Both standalone actions and plan steps have passed fields + step_structure.
+fn act_fields(args: &Value, allow_vars: bool) -> Result<()> {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     if !crate::action::ACT_ACTIONS.contains(&action)
         && !matches!(action, "state" | "cookies" | "set-cookie")
@@ -226,10 +201,10 @@ fn act_fields(args: &Value) -> Result<()> {
         if args
             .get("next")
             .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+            .is_none_or(empty_target)
         {
             return Err(BladeError::Usage(
-                "paginate requires next=CSS or text=Next".into(),
+                "paginate requires a non-empty next target (CSS, text=, label= or ref=)".into(),
             ));
         }
         if args
@@ -281,16 +256,6 @@ fn act_fields(args: &Value) -> Result<()> {
             crate::action::validate_key(key)?;
         }
     }
-    if args.get("then").is_some() {
-        return Err(BladeError::Usage(format!(
-            "then is only supported on action=\"if\" in run, not on action=\"{action}\""
-        )));
-    }
-    if args.get("else").is_some() && action != "wait" {
-        return Err(BladeError::Usage(format!(
-            "else is only supported on action=\"if\" or \"wait\" in run, not on action=\"{action}\""
-        )));
-    }
     if let Some(button) = args
         .get("button")
         .and_then(Value::as_str)
@@ -335,6 +300,18 @@ fn act_fields(args: &Value) -> Result<()> {
         }
         "eval" => require_nonempty(args, "js", "eval")?,
         "navigate" => require_nonempty(args, "url", "navigate")?,
+        "dialog" => dialog(args)?,
+        "download" if args.get("body").and_then(Value::as_bool) == Some(true) => {
+            if args.get("path").is_some() {
+                return Err(BladeError::Usage(
+                    "body downloads return an artifact; omit path".into(),
+                ));
+            }
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            if !allow_vars || !url.contains("{{") {
+                super::files::body_download_url(url)?;
+            }
+        }
         "upload" => {
             if !nonempty(args, "text") && args.get("paths").is_none() {
                 return Err(BladeError::Usage(
@@ -357,7 +334,12 @@ fn act_fields(args: &Value) -> Result<()> {
         "state" | "open-tab" | "close-tab" | "switch-tab" | "save" | "load" | "cookies"
         | "set-cookie" => {
             let mut op = args.clone();
-            if action != "state" && op.get("op").is_none() {
+            if action != "state" {
+                if op.get("op").is_some_and(|v| v != action) {
+                    return Err(BladeError::Usage(format!(
+                        "action={action} conflicts with op; use action=state with one op"
+                    )));
+                }
                 op["op"] = serde_json::json!(action);
             }
             state(&op)?;
@@ -421,18 +403,6 @@ fn act_fields(args: &Value) -> Result<()> {
             }
         )));
     }
-    if action == "dialog"
-        && args.get("expect").and_then(Value::as_str).is_some_and(|s| {
-            !matches!(
-                s,
-                "" | "alert" | "confirm" | "prompt" | "beforeunload" | "any" | "clear"
-            )
-        })
-    {
-        return Err(BladeError::Usage(
-            "dialog expect must be alert|confirm|prompt|beforeunload|any|clear".into(),
-        ));
-    }
     if args
         .get("format")
         .and_then(Value::as_str)
@@ -443,8 +413,67 @@ fn act_fields(args: &Value) -> Result<()> {
     Ok(())
 }
 
+fn dialog(args: &Value) -> Result<()> {
+    let expect = args.get("expect").and_then(Value::as_str).unwrap_or("");
+    if expect == "clear" {
+        return Ok(());
+    }
+    if !matches!(
+        expect,
+        "alert" | "confirm" | "prompt" | "beforeunload" | "any"
+    ) {
+        return Err(BladeError::Usage(
+            "dialog expect must be alert|confirm|prompt|beforeunload|any|clear".into(),
+        ));
+    }
+    if args
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.chars().count() > 200)
+    {
+        return Err(BladeError::Usage(
+            "act dialog: message matcher too long (max 200 chars)".into(),
+        ));
+    }
+    if !matches!(expect, "prompt" | "any")
+        && args
+            .get("prompt_text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(BladeError::Usage(
+            "act dialog: prompt_text only applies to expect=prompt (or any)".into(),
+        ));
+    }
+    if args
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > 300)
+    {
+        return Err(BladeError::Usage("act dialog: timeout max is 300s".into()));
+    }
+    Ok(())
+}
+
+fn empty_target(s: &str) -> bool {
+    let value = s
+        .split_once('=')
+        .filter(|(kind, _)| matches!(*kind, "selector" | "ref" | "text" | "label"))
+        .map_or(s, |(_, value)| value);
+    value.trim().is_empty()
+}
+
 pub(super) fn fill(args: &Value) -> Result<()> {
     fields(args, "fill")?;
+    if args
+        .get("submit")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty() && empty_target(s))
+    {
+        return Err(BladeError::Usage(
+            "fill submit needs a target after selector=, ref=, text= or label=".into(),
+        ));
+    }
     let fields = args
         .get("fields")
         .and_then(Value::as_array)
@@ -484,6 +513,13 @@ pub(super) fn fill(args: &Value) -> Result<()> {
 
 pub(crate) fn see(args: &Value) -> Result<()> {
     fields(args, "see")?;
+    // The handlers distinguish a supplied string from an omitted read.
+    // A whitespace-only selector must not fall through to a different read.
+    for key in ["find", "scope", "url", "block"] {
+        if args.get(key).is_some() {
+            require_nonempty(args, key, "see")?;
+        }
+    }
     if args.get("preview").and_then(Value::as_bool) == Some(true)
         && args.get("extract").and_then(Value::as_str) != Some("auto")
     {
@@ -496,51 +532,38 @@ pub(crate) fn see(args: &Value) -> Result<()> {
             "items=true requires artifact=path".into(),
         ));
     }
-    if args.get("changes").and_then(Value::as_bool) == Some(true)
-        && ["extract", "logs", "artifact", "scope", "find"]
-            .iter()
-            .any(|k| nonempty(args, k))
-    {
+    // A read is exclusive. Reject conflicts before url= can navigate or
+    // clear=true can drain a log. Scoped Markdown is a single read.
+    let mode = args["mode"].as_str().unwrap_or("");
+    let mut reads = [
+        "artifact", "extract", "logs", "find", "scope", "mode", "changes",
+    ]
+    .into_iter()
+    .filter(|key| match *key {
+        "changes" => args["changes"] == true,
+        "mode" => !matches!(mode, "" | "extract"),
+        "scope" if mode == "content" => false,
+        _ => nonempty(args, key),
+    });
+    if let (Some(first), Some(second)) = (reads.next(), reads.next()) {
+        return Err(BladeError::Usage(format!(
+            "{first}= and {second}= are separate reads; split into two see calls"
+        )));
+    }
+    if args.get("artifact").is_some() {
+        require_nonempty(args, "artifact", "see")?;
+        if nonempty(args, "url") || nonempty(args, "block") {
+            return Err(BladeError::Usage(
+                "artifact= cannot be combined with url= or block=; split into two see calls".into(),
+            ));
+        }
+    } else if args.get("offset").is_some() {
+        return Err(BladeError::Usage("offset requires artifact=path".into()));
+    }
+    if args["clear"] == true && !nonempty(args, "logs") {
         return Err(BladeError::Usage(
-            "changes=true is a model delta read; omit extract/logs/artifact/scope/find".into(),
+            "clear=true requires logs=console|network|xhr".into(),
         ));
-    }
-    // handle_see answers mode/logs BEFORE extract and extract before
-    // find/scope, so these pairs silently dropped one side (format=json then
-    // came back as markdown/log text). One read per call; say which.
-    if nonempty(args, "artifact") {
-        if let Some(key) = ["url", "extract", "logs", "find", "scope"]
-            .into_iter()
-            .find(|k| nonempty(args, k))
-        {
-            return Err(BladeError::Usage(format!(
-                "artifact= cannot be combined with {key}=; split into two see calls"
-            )));
-        }
-    }
-    let mode_val = args.get("mode").and_then(Value::as_str).unwrap_or("");
-    if matches!(mode_val, "content" | "outline") {
-        if let Some(key) = ["logs", "find"].into_iter().find(|k| nonempty(args, k)) {
-            return Err(BladeError::Usage(format!(
-                "mode={mode_val} and {key}= are separate reads; split into two see calls"
-            )));
-        }
-    }
-    if nonempty(args, "extract") {
-        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("");
-        if matches!(mode, "model" | "content" | "outline") {
-            return Err(BladeError::Usage(format!(
-                "extract= and mode={mode} are separate reads; drop mode for the extract, or split into two see calls"
-            )));
-        }
-        if let Some(key) = ["logs", "find", "scope"]
-            .into_iter()
-            .find(|k| nonempty(args, k))
-        {
-            return Err(BladeError::Usage(format!(
-                "extract= and {key}= are separate reads and one would be ignored; split into two see calls"
-            )));
-        }
     }
     if args.get("format").and_then(Value::as_str) == Some("json")
         && !nonempty(args, "extract")
@@ -716,9 +739,17 @@ pub(crate) fn vision(args: &Value) -> Result<()> {
             )));
         }
     }
-    if args.get("full_page").and_then(Value::as_bool) == Some(true)
-        && (nonempty(args, "ref") || nonempty(args, "selector"))
-    {
+    for key in ["ref", "selector"] {
+        if args.get(key).is_some() {
+            require_nonempty(args, key, "vision")?;
+        }
+    }
+    if nonempty(args, "ref") && nonempty(args, "selector") {
+        return Err(BladeError::Usage(
+            "vision crop takes either ref or selector".into(),
+        ));
+    }
+    if args["full_page"] == true && (nonempty(args, "ref") || nonempty(args, "selector")) {
         return Err(BladeError::Usage(
             "vision full_page=true cannot be combined with ref/selector crop".into(),
         ));
@@ -759,6 +790,7 @@ fn sequence(args: &Value, key: &str, batch: bool, depth: usize, count: &mut usiz
         let check = || -> Result<()> {
             fields(step, "step")?;
             let action = step.get("action").and_then(Value::as_str).unwrap_or("");
+            step_structure(step, action, !batch)?;
             match action {
                 "if" | "while" if !batch => {
                     if action == "while" {
@@ -774,9 +806,6 @@ fn sequence(args: &Value, key: &str, batch: bool, depth: usize, count: &mut usiz
                     {
                         return Err(BladeError::Usage("while max must be 0-100".into()));
                     }
-                    if action == "while" && step.get("steps").is_none() {
-                        return Err(BladeError::Usage("while requires steps array".into()));
-                    }
                     Ok(())
                 }
                 "see" => see(step),
@@ -786,12 +815,14 @@ fn sequence(args: &Value, key: &str, batch: bool, depth: usize, count: &mut usiz
                     if eval.get("js").is_none() {
                         eval["js"] = step.get("text").cloned().unwrap_or(Value::Null);
                     }
-                    act_fields(&eval)
+                    act_fields(&eval, true)
                 }
                 "batch" if batch => Err(BladeError::Usage(
                     "batch steps cannot nest batch; use run".into(),
                 )),
-                _ => act_fields(step),
+                // Batches cannot nest. A batch below depth 0 is part of a
+                // run and may refer to a value saved by an earlier step.
+                _ => act_fields(step, !batch || depth > 0),
             }
         };
         check().map_err(|e| BladeError::Usage(format!("step {}: {e}", i + 1)))?;
@@ -812,16 +843,14 @@ fn sequence(args: &Value, key: &str, batch: bool, depth: usize, count: &mut usiz
 }
 
 pub(super) fn tool_call(params: &Value) -> Result<()> {
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
+    let empty = serde_json::json!({});
+    let args = params.get("arguments").unwrap_or(&empty);
     match params.get("name").and_then(Value::as_str).unwrap_or("") {
-        "act" => act(&args),
-        "see" => see(&args),
-        "state" => state(&args),
-        "run" => run(&args),
-        "vision" => vision(&args),
+        "act" => act(args),
+        "see" => see(args),
+        "state" => state(args),
+        "run" => run(args),
+        "vision" => vision(args),
         name => Err(BladeError::Usage(format!(
             "unknown tool: {name}; use act|see|state|run|vision"
         ))),
@@ -843,6 +872,21 @@ mod tests {
             json!({"action":"if","condition":"js","js":"true","then":[{"action":"clik"}]}),
             json!({"action":"while","condition":"js","js":"true","max":101,"steps":[]}),
             json!({"action":"state","op":"set-ls","name":"key"}),
+            json!({"action":"open-tab","op":"tabs"}),
+            json!({"action":"batch"}),
+            json!({"action":"batch","steps":[{"action":"wait","js":"false","else":[effect]}]}),
+            json!({"action":"if","js":"false","steps":[effect]}),
+            json!({"action":"while","js":"false","steps":[],"else":[effect]}),
+            json!({"action":"see","then":[effect]}),
+            json!({"action":"dialog"}),
+            json!({"action":"dialog","expect":"alert","prompt_text":"answer"}),
+            json!({"action":"dialog","expect":"any","message":"🙂".repeat(201)}),
+            json!({"action":"dialog","expect":"any","timeout":301}),
+            json!({"action":"download","body":true}),
+            json!({"action":"download","body":true,"url":"file:///bad"}),
+            json!({"action":"download","body":true,"url":"https://example.org","path":"out"}),
+            json!({"action":"paginate","next":"text="}),
+            json!({"action":"fill","fields":[{"selector":"input","text":"new"}],"submit":"selector= "}),
             json!({"action":"extract","extract":"json","template":{"items":{"container":"li","fields":[]}}}),
             json!({"action":"extract","extract":"json","template":{"items":{"container":"li","fields":{"name":{"sel":"","raw":"false"}}}}}),
         ] {
@@ -853,6 +897,12 @@ mod tests {
         )
         .is_err());
         assert!(run(&json!({"steps":[{"action":"batch","steps":[effect]}]})).is_ok());
+        assert!(run(&json!({"steps":[
+            {"action":"dialog","expect":"prompt","prompt_text":"answer","message":"🙂".repeat(200),"timeout":300},
+            {"action":"wait","js":"true","else":[effect]},
+            {"action":"eval","js":"location.href","save_as":"url"},
+            {"action":"batch","steps":[{"action":"download","body":true,"url":"{{url}}"}]}
+        ]})).is_ok());
     }
 
     #[test]
@@ -894,6 +944,8 @@ mod tests {
         );
         assert!(state(&json!({"op":"set-cookie","name":"session","value":false})).is_err());
         assert!(vision(&json!({"marks":"false"})).is_err());
+        assert!(vision(&json!({"ref":"e1","selector":"#wrong"})).is_err());
+        assert!(vision(&json!({"selector":" ","full_page":true})).is_err());
         assert!(tool_call(&json!({"name":"unknown"})).is_err());
         assert!(tool_call(&json!({"name":"see","arguments":null})).is_err());
     }
@@ -907,6 +959,12 @@ mod tests {
             json!({"action":"click","nth":0}),
             json!({"action":"click","x":1}),
             json!({"action":"click","x":"1","y":2}),
+            json!({"action":"click","click_count":4}),
+            json!({"action":"scroll","dy":0.5}),
+            json!({"action":"scroll","dx":u64::MAX}),
+            json!({"action":"pdf","scale":"1.5"}),
+            json!({"action":"pdf","printBackground":"yes"}),
+            json!({"action":"batch","steps":{}}),
             json!({"action":"press","key":""}),
             json!({"action":"type","ref":"e1","text":"query","press":"Control+"}),
             json!({"action":"clik","url":"https://example.com"}),

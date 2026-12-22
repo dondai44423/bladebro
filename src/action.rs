@@ -39,7 +39,16 @@ pub use self::find::{
     read_checked, read_text, LabelRoute, MissDiag, MissExample, SelectorDiag, SelectorLookup,
     TextLocation, TextMatch,
 };
+pub(crate) use self::perform::perform_targeted;
 pub use self::perform::{perform, perform_with_network, MUT_WATCH};
+
+/// An explicit press may focus its target. After typing, only the editor
+/// that still holds focus may receive a follow-up key.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyTarget<'a> {
+    Focus(&'a str),
+    RequireFocused(&'a str),
+}
 #[cfg(test)]
 pub(crate) use self::verdict::{element_condition_expr, text_condition_expr};
 pub use self::verdict::{eval_condition, CondOutcome};
@@ -973,6 +982,7 @@ mod action_tests {
         assert!(readback_matches("ce", "a b", "a\u{a0} b"));
         let rep = EditReport {
             kind: EditKind::Type,
+            sensitive: false,
             text: "  x".into(),
             final_text: "x".into(),
             branch_text: "x".into(),
@@ -996,6 +1006,7 @@ mod action_tests {
         let lpm = crate::page::LivePageModel::new();
         let base = EditReport {
             kind: EditKind::Type,
+            sensitive: false,
             text: "hi".into(),
             final_text: "hi".into(),
             branch_text: "hi".into(),

@@ -90,8 +90,29 @@ pub async fn handle_see_tool(args: &Value, page: &mut Page) -> Result<String> {
     handle_see(args, page).await
 }
 
+/// File reads have no page dependency. Called only after see validation,
+/// including for nested plan steps that already have a live page.
+pub(crate) fn see_artifact(args: &Value) -> Option<Result<String>> {
+    let path = args.get("artifact")?.as_str().filter(|p| !p.is_empty())?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    Some(if args["items"] == true {
+        crate::artifacts::read_artifact_items(path, offset, limit.unwrap_or(50))
+    } else if args["format"] == "json" {
+        crate::artifacts::read_artifact_json(path, offset, limit.unwrap_or(20_000))
+    } else {
+        crate::artifacts::read_artifact(path, offset, limit.unwrap_or(20_000))
+    })
+}
+
 pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
     super::validate::see(args)?;
+    if let Some(result) = see_artifact(args) {
+        return result;
+    }
     // NOTE (4.4.0): `see` deliberately does NOT reset the act-loop counter.
     // It used to, which kept the dominant act→see→act→see loop permanently
     // fresh: every post-read act got the full budget and re-sent a delta the
@@ -126,26 +147,6 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
     let limit_explicit = args.get("limit").is_some();
     let mode = args.get("mode").and_then(|m| m.as_str()).unwrap_or("");
 
-    // Artifact read-back: paged access to an offloaded payload for clients
-    // without filesystem access. Paths are restricted to the artifacts dir;
-    // binary artifacts (png/pdf) are refused with a pointer instead.
-    let artifact = args.get("artifact").and_then(|a| a.as_str()).unwrap_or("");
-    if !artifact.is_empty() {
-        let offset = args.get("offset").and_then(|o| o.as_u64()).unwrap_or(0) as usize;
-        let limit = args.get("limit").and_then(|l| l.as_u64()).unwrap_or(20000) as usize;
-        if args.get("items").and_then(Value::as_bool).unwrap_or(false) {
-            return crate::artifacts::read_artifact_items(
-                artifact,
-                offset,
-                args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize,
-            );
-        }
-        return if json_out {
-            crate::artifacts::read_artifact_json(artifact, offset, limit)
-        } else {
-            crate::artifacts::read_artifact(artifact, offset, limit)
-        };
-    }
     if args
         .get("changes")
         .and_then(Value::as_bool)
@@ -181,7 +182,7 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
         // page); it is honored now and errors loudly when the scope is
         // not a ref.
         if !scope.is_empty() {
-            let _ = page.ensure_ref(scope).await;
+            page.ensure_ref(scope).await?;
             match page.model().element(scope).cloned() {
                 Some(e) => {
                     let md = page
@@ -792,6 +793,25 @@ mod xhr_log_tests {
         let json_rows = serde_json::to_string(&xhr_entries_json(&entries)).unwrap();
         assert!(!json_rows.contains("SECRET_TOKEN_DO_NOT_LEAK"));
         assert!(json_rows.contains("\"header_names\":[\"authorization\",\"x-csrf-token\"]"));
+    }
+
+    #[test]
+    fn mixed_reads_cannot_silently_discard_a_request_or_clear_the_wrong_log() {
+        for args in [
+            json!({"mode":"outline","scope":"e1"}),
+            json!({"changes":true,"mode":"content"}),
+            json!({"logs":"network","find":"Confirm","clear":true}),
+            json!({"logs":"console","scope":"e2"}),
+            json!({"scope":"e1","find":"Confirm"}),
+            json!({"artifact":"file","mode":"outline"}),
+            json!({"artifact":"  ","url":"https://example.org"}),
+            json!({"artifact":"file","url":" "}),
+            json!({"find":"  ","logs":"console","clear":true}),
+            json!({"find":"x","offset":2}),
+            json!({"clear":true}),
+        ] {
+            assert!(crate::mcp::server::validate::see(&args).is_err(), "{args}");
+        }
     }
 
     #[test]

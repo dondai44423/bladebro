@@ -1,21 +1,96 @@
-// Template extraction traversal + read contract (G06).
-// __LISTS__ is substituted with the per-list code built from the template.
-// Bounds: 20k-node walk budget, 48-frame cap; cross-origin/unloaded frames
-// are counted (st.cross) and reported, never silently skipped.
+// Rendered template reads. Search the document and open shadow roots in
+// model order, then same-origin frames. Reuse that inventory across lists.
 (()=>{
-const NODE_BUDGET=20000;
-// Rendered check over the COMPOSED tree (crosses shadow hosts): an element
-// hidden by display:none / visibility:hidden anywhere on its chain is not
-// rendered. Same semantics the content readers use.
-const rv=n=>{try{for(let c=n;c;c=(c.parentElement||(c.getRootNode&&c.getRootNode().host))){if(c.nodeType!==1)break;const w=(c.ownerDocument&&c.ownerDocument.defaultView)||window;const s=w.getComputedStyle(c);if(s.display==='none'||s.visibility==='hidden')return false;}return true;}catch(e){return true;}};
-// Light DOM + open shadow roots, same order as the model's walker.
-const walk=(root,sel,st)=>{const out=[];const visit=c=>{if(st.hit)return;const m=c.querySelectorAll(sel);for(let i=0;i<m.length;i++)out.push(m[i]);const all=c.querySelectorAll('*');for(let i=0;i<all.length;i++){st.n++;if(st.n>=NODE_BUDGET){st.hit=true;break;}const sr=all[i].shadowRoot;if(sr)visit(sr);}};visit(root);return out;};
-// Documents: this one + same-origin frames (bounded). contentDocument is
-// null for cross-origin/unloaded frames - counted, never guessed at.
-const collect=(d,sel,st)=>{const out=walk(d,sel,st);if(st.hit)return out;try{const ifs=d.querySelectorAll('iframe');for(let i=0;i<ifs.length;i++){if(st.f>=48)break;let fd=null;try{fd=ifs[i].contentDocument;}catch(e){}if(!fd){st.cross++;continue;}st.f++;const sub=collect(fd,sel,st);for(let j=0;j<sub.length;j++)out.push(sub[j]);if(st.hit)break;}}catch(e){}return out;};
-// One field value. States stay distinct: omitted (rendered read of a hidden
-// element) -> {om:true}; selector missed -> {v:null}; empty -> {v:""}.
-const read=(c,sel,raw)=>{let s=sel,attr=null;const am=sel.match(/^(.*)@([\w:-]+)$/);if(am){attr=am[2];s=am[1];}let el=null;if(s){try{el=c.querySelector(s);}catch(e){}if(!el&&!st.hit){const hits=walk(c,s,st);el=hits.length?hits[0]:null;}}else{el=c;}if(!el)return {v:null};if(attr)return {v:el.getAttribute(attr)};if(raw)return {v:String(el.innerText||el.textContent||'').trim()};if(!rv(el))return {om:true};const t=el.innerText;return {v:(t==null?'':String(t)).trim()};};
-const st={n:0,f:0,cross:0,hit:false,om:0};
+const NODE_BUDGET = 20000, FRAME_BUDGET = 48;
+const st = {n:0, f:0, cross:0, hit:false, frames:false, om:0, limited:false};
+const roots = [];
+function scan(root, into, frames) {
+  into.push(root);
+  const all = root.querySelectorAll('*');
+  for (let i = 0; i < all.length; i++) {
+    if (st.n >= NODE_BUDGET) { st.hit = true; return; }
+    st.n++;
+    const node = all[i];
+    if (frames && node.tagName === 'IFRAME') frames.push(node);
+    if (node.shadowRoot) scan(node.shadowRoot, into, frames);
+    if (st.hit) return;
+  }
+}
+function collect(doc) {
+  const frames = [];
+  scan(doc, roots, frames);
+  for (const frame of frames) {
+    if (st.f >= FRAME_BUDGET) { st.frames = true; break; }
+    const child = frame.contentDocument;
+    if (!child) { st.cross++; continue; }
+    st.f++;
+    collect(child);
+    if (st.hit) break;
+  }
+}
+collect(document);
+function containers(selector, limit) {
+  const out = [];
+  for (const root of roots) {
+    const matches = root.querySelectorAll(selector);
+    for (let i = 0; i < matches.length; i++) {
+      if (out.length >= limit) { st.limited = true; return out; }
+      out.push(matches[i]);
+    }
+  }
+  return out;
+}
+function rendered(node) {
+  for (let el = node; el;) {
+    const win = el.ownerDocument.defaultView;
+    const style = win.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' ||
+        style.visibility === 'collapse' || style.opacity === '0' || el.hidden) return false;
+    // A hidden iframe can have a laid-out child document with visible styles.
+    el = el === el.ownerDocument.documentElement
+      ? win.frameElement
+      : el.parentElement || el.getRootNode().host;
+  }
+  return true;
+}
+const subtrees = new WeakMap();
+function field(container, selector) {
+  // Check the light DOM first. Do not traverse it on every missing field.
+  const el = container.querySelector(selector);
+  if (el) return el;
+  let sub = subtrees.get(container);
+  if (!sub) {
+    sub = [];
+    subtrees.set(container, sub);
+    if (!st.hit && container.shadowRoot) scan(container.shadowRoot, sub, null);
+    if (!st.hit) {
+      const roots = [];
+      scan(container, roots, null);
+      sub.push(...roots.slice(1));
+    }
+  }
+  for (const root of sub) {
+    const hit = root.querySelector(selector);
+    if (hit) return hit;
+  }
+  return null;
+}
+function read(c, sel, raw) {
+  const attr = sel.match(/^(.*)@([\w:-]+)$/);
+  const selector = attr ? attr[1] : sel;
+  const el = selector ? field(c, selector) : c;
+  if (!el) return {v:null};
+  if (attr) return {v:el.getAttribute(attr[2])};
+  if (raw) return {v:String(el.textContent || '').trim()};
+  if (!rendered(el)) return {om:true};
+  return {v:String(el.innerText ?? '').trim()};
+}
+function meta() {
+  const m = {cross:st.cross, budget:st.hit, omitted:st.om};
+  if (st.frames) m.frame_limit = FRAME_BUDGET;
+  if (st.limited) m.item_limit = __LIMIT__;
+  if (st.hit || st.frames || st.limited || st.cross || st.om) m.complete = false;
+  return m;
+}
 return {__LISTS__};
 })()

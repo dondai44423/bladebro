@@ -2,6 +2,7 @@
 //! DevToolsActivePort, SingletonLock/pid owners, path identity.
 
 use crate::platform;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 /// One profile inside a browser's profile root.
@@ -226,49 +227,43 @@ pub fn devtools_port(root: &Path) -> Option<u16> {
     None
 }
 
-/// True when `127.0.0.1:<port>` (or `[::1]:<port>`) accepts a loopback TCP
-/// connection within a tight local budget — catches stale `DevToolsActivePort`
-/// files left behind by crashed browsers on macOS/Windows too.
-fn loopback_port_reachable(port: u16) -> bool {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+/// Preserve the verified address through discovery and attachment. Some
+/// installations only listen on ::1, so a port alone is insufficient.
+fn live_address(port: u16) -> Option<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
     use std::time::Duration;
     let timeout = Duration::from_millis(80);
-    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    if TcpStream::connect_timeout(&v4, timeout).is_ok() {
-        return true;
-    }
-    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-    TcpStream::connect_timeout(&v6, timeout).is_ok()
+    [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ]
+    .into_iter()
+    .find(|&addr| {
+        crate::browser::endpoint_owned_by_own_browser(addr)
+            && TcpStream::connect_timeout(&addr, timeout).is_ok()
+    })
 }
 
 /// Live debug port owned by a real browser of this user on `root`. Filters
-/// out stale `DevToolsActivePort` files on every OS (Linux verifies process
-/// ownership and falls back to the live owner's `--remote-debugging-port`
-/// cmdline flag when `DevToolsActivePort` is stale; macOS/Windows verify the
-/// loopback port is actually listening).
+/// out stale `DevToolsActivePort` files on every OS. Linux verifies process
+/// ownership and prefers the live owner's fixed port when set.
 pub fn devtools_port_live(root: &Path) -> Option<u16> {
-    let is_live = |port: u16| {
-        crate::browser::endpoint_owned_by_own_browser(port) && loopback_port_reachable(port)
-    };
-    if let Some(port) = std::fs::read_to_string(root.join("DevToolsActivePort"))
-        .ok()
-        .and_then(|b| parse_devtools_active_port(&b))
-    {
-        if is_live(port) {
-            return Some(port);
-        }
-    }
+    devtools_address_live(root).map(|address| address.port())
+}
+
+pub(crate) fn devtools_address_live(root: &Path) -> Option<SocketAddr> {
+    // A fixed port selected by the running browser takes precedence over
+    // an old file, even if a different browser has since reused its port.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(pid) = profile_owner_pid(root) {
         if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
             if let Some(port) = parse_remote_debugging_port_arg(&cmdline) {
-                if is_live(port) {
-                    return Some(port);
-                }
+                return live_address(port);
             }
         }
     }
-    None
+    let body = std::fs::read_to_string(root.join("DevToolsActivePort")).ok()?;
+    live_address(parse_devtools_active_port(&body)?)
 }
 
 /// Parse a Chrome `SingletonLock` symlink target (`<hostname>-<pid>`).

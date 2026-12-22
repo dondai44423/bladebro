@@ -4,6 +4,7 @@
 //! executor resolves addressing exactly like `act`, waits for settle after
 //! navigations, and annotates errors with the step path and page state.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::Value;
@@ -12,17 +13,16 @@ use crate::action::Action;
 use crate::error::{BladeError, Result};
 use crate::page::Page;
 
-use super::act::handle_act;
+use super::act::{handle_act, handle_act_with_eval};
 use super::see::handle_see_tool;
-use super::state::handle_state;
+use super::state::handle_state_step;
+
+const MAX_SAVED_BYTES: usize = 8 * 1024 * 1024;
 
 pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
     super::validate::run(args)?;
     let json_out = args.get("format").and_then(Value::as_str) == Some("json");
     let slim = args.get("slim").and_then(Value::as_bool).unwrap_or(false);
-    let mut inherited = args.clone();
-    inherit_slim(&mut inherited, slim);
-    let args = &inherited;
     let steps = args
         .get("steps")
         .and_then(|s| s.as_array())
@@ -41,6 +41,10 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
     let mut prev_url = page.model().url().to_string();
     let mut last_nav: Option<(usize, String)> = None;
     for (i, step) in steps.iter().enumerate() {
+        // JSON receipts already own the output of earlier steps.
+        if json_out {
+            observations.clear();
+        }
         let step_num = i + 1; // 1-based for human-readable error messages
         let optional = step
             .get("optional")
@@ -53,6 +57,7 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
             &step_num.to_string(),
             &mut observations,
             &mut vars,
+            slim,
         )
         .await
         {
@@ -125,22 +130,10 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
     }
 }
 
-// Inherit through branches; a step can explicitly opt back into full output.
-fn inherit_slim(value: &mut Value, inherited: bool) {
-    let own = value
-        .get("slim")
-        .and_then(Value::as_bool)
-        .unwrap_or(inherited);
-    if let Some(obj) = value.as_object_mut() {
-        obj.entry("slim").or_insert(Value::Bool(own));
-        for key in ["steps", "then", "else"] {
-            if let Some(Value::Array(steps)) = obj.get_mut(key) {
-                for step in steps {
-                    inherit_slim(step, own);
-                }
-            }
-        }
-    }
+fn children<'a>(step: &'a Value, key: &str) -> &'a [Value] {
+    step.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Unified wait/condition field resolution (G02): ONE expression contract for
@@ -296,72 +289,88 @@ pub(super) fn resolve_wait_timeout(step: &Value, default_secs: u64) -> Result<st
 
 /// Substitute `{{var}}` placeholders in a step's own string fields in a single
 /// pass (deterministic and immune to second-order expansion when a saved value
-/// itself contains `{{other}}`), leaving nested branch/loop arrays untouched so
-/// they interpolate lazily right before they run.
-fn substitute_vars(value: &Value, vars: &HashMap<String, String>) -> Value {
+/// itself contains `{{other}}`). Branches and loops execute directly from
+/// the original plan so we never copy or eagerly interpolate their bodies.
+/// Batch children run in act instead and need the current substitutions.
+fn substitute_vars<'a>(value: &'a Value, vars: &HashMap<String, String>) -> Result<Cow<'a, Value>> {
     if vars.is_empty() {
-        return value.clone();
+        return Ok(Cow::Borrowed(value));
     }
-    fn replace_str(s: &str, vars: &HashMap<String, String>) -> String {
-        if !s.contains("{{") {
-            return s.to_string();
-        }
+    fn replace_str(s: &str, vars: &HashMap<String, String>, left: &mut usize) -> Result<String> {
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
-        while let Some(open) = rest.find("{{") {
-            out.push_str(&rest[..open]);
-            let after_open = &rest[open + 2..];
-            if let Some(close) = after_open.find("}}") {
-                let key = &after_open[..close];
-                if let Some(val) = vars.get(key) {
+        while let Some(close) = rest.find("}}") {
+            if let Some(open) = rest[..close].rfind("{{") {
+                if let Some(val) = vars.get(&rest[open + 2..close]) {
+                    *left = left.checked_sub(val.len()).ok_or_else(|| BladeError::Usage(
+                        "saved values exceed 8 MiB of substitutions in one step; use smaller reads".into()
+                    ))?;
+                    out.push_str(&rest[..open]);
                     out.push_str(val);
-                    rest = &after_open[close + 2..];
+                    rest = &rest[close + 2..];
                     continue;
                 }
             }
-            out.push_str("{{");
-            rest = after_open;
+            out.push_str(&rest[..close + 2]);
+            rest = &rest[close + 2..];
         }
         out.push_str(rest);
-        out
+        Ok(out)
     }
-    fn walk(v: &Value, vars: &HashMap<String, String>, top: bool) -> Value {
-        match v {
-            Value::String(s) => Value::String(replace_str(s, vars)),
-            Value::Array(arr) => Value::Array(arr.iter().map(|x| walk(x, vars, false)).collect()),
+    fn walk(
+        v: &Value,
+        vars: &HashMap<String, String>,
+        top: bool,
+        left: &mut usize,
+    ) -> Result<Value> {
+        Ok(match v {
+            Value::String(s) => Value::String(replace_str(s, vars, left)?),
+            Value::Array(arr) => Value::Array(
+                arr.iter()
+                    .map(|x| walk(x, vars, false, left))
+                    .collect::<Result<_>>()?,
+            ),
             Value::Object(map) => {
                 let mut out = serde_json::Map::with_capacity(map.len());
                 for (k, val) in map {
-                    if top && matches!(k.as_str(), "save_as" | "steps" | "then" | "else") {
+                    if top
+                        && (matches!(k.as_str(), "then" | "else")
+                            || (k == "steps" && v["action"] != "batch"))
+                    {
+                        continue;
+                    }
+                    if top && k == "save_as" {
                         out.insert(k.clone(), val.clone());
                     } else {
-                        out.insert(k.clone(), walk(val, vars, false));
+                        out.insert(k.clone(), walk(val, vars, false, left)?);
                     }
                 }
                 Value::Object(out)
             }
             other => other.clone(),
-        }
+        })
     }
-    walk(value, vars, true)
+    // Bound repeated references to a large read before allocating the
+    // expanded string. Use the same size as one MCP input frame.
+    let mut left = MAX_SAVED_BYTES;
+    walk(value, vars, true, &mut left).map(Cow::Owned)
 }
 
-/// Extract a clean value to store under `save_as`: unwraps `result: "..."`
-/// from text-mode `eval`, otherwise stores the trimmed output.
-fn extract_saved_value(action: &str, output: &str) -> String {
-    let trimmed = output.trim();
-    if matches!(action, "js" | "eval") {
-        let first = trimmed.lines().next().unwrap_or(trimmed);
-        let body = first
-            .strip_prefix("result:")
-            .map(str::trim)
-            .unwrap_or(first);
-        if let Ok(Value::String(s)) = serde_json::from_str::<Value>(body) {
-            return s;
-        }
-        return body.to_string();
+/// Rebinding a loop variable replaces its previous allocation. Keep the
+/// completed step's receipt even if its value cannot fit in the plan.
+fn save(vars: &mut HashMap<String, String>, name: &str, value: String) -> Result<()> {
+    let used: usize = vars
+        .iter()
+        .filter(|(k, _)| k.as_str() != name)
+        .map(|(_, v)| v.len())
+        .sum();
+    if used + value.len() > MAX_SAVED_BYTES {
+        return Err(BladeError::Other(
+            "step completed but save_as would exceed 8 MiB of saved values; use a smaller read or page the artifact".into()
+        ));
     }
-    trimmed.to_string()
+    vars.insert(name.to_string(), value);
+    Ok(())
 }
 
 // Optional failures are scoped to their own step, including branch/loop bodies.
@@ -371,8 +380,9 @@ async fn execute_nested_step(
     path: &str,
     observations: &mut Vec<String>,
     vars: &mut HashMap<String, String>,
+    slim: bool,
 ) -> Result<()> {
-    match Box::pin(execute_step(page, step, path, observations, vars)).await {
+    match Box::pin(execute_step(page, step, path, observations, vars, slim)).await {
         Err(BladeError::Closed) => Err(BladeError::Closed),
         Err(e) if super::is_dead_tab_error(&e) => Err(e),
         Err(e) if step.get("optional").and_then(Value::as_bool) == Some(true) => {
@@ -383,64 +393,68 @@ async fn execute_nested_step(
     }
 }
 
+// Conditions navigate only once, after validating the interpolated test.
+async fn open_condition_url(page: &mut Page, step: &Value) -> Result<()> {
+    if let Some(url) = step
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if crate::realbrowser::input_paused() {
+            return Err(crate::realbrowser::paused_error());
+        }
+        if let Some(block) = step
+            .get("block")
+            .and_then(Value::as_str)
+            .filter(|b| !b.is_empty())
+        {
+            let mask = page.set_block_classes(block).await?;
+            page.remember_block_choice(url, block, mask != 0);
+        }
+        page.navigate(url).await?;
+    }
+    Ok(())
+}
+
 /// Execute a branch/read/state step or delegate to the shared act dispatcher.
 /// Recursion supports nested conditions without duplicating input mechanics.
 ///
-/// `path` is a display label for the step (e.g. "0" for top-level, "0.1" for
-/// the first sub-step inside step 0's branch).
+/// Paths keep the wire format: top-level steps start at 1, children at 0.
 async fn execute_step(
     page: &mut Page,
     raw_step: &Value,
     path: &str,
     observations: &mut Vec<String>,
     vars: &mut HashMap<String, String>,
+    inherited_slim: bool,
 ) -> Result<()> {
-    let substituted = substitute_vars(raw_step, vars);
-    let step = &substituted;
-    super::validate::fields(step, "run step")?;
-    let action_str = step.get("action").and_then(|a| a.as_str()).unwrap_or("");
+    let before = observations.len();
+    let mut substituted = substitute_vars(raw_step, vars)?;
+    let action_str = raw_step.get("action").and_then(Value::as_str).unwrap_or("");
+    let control = matches!(action_str, "if" | "while" | "wait");
+    let slim = raw_step
+        .get("slim")
+        .and_then(Value::as_bool)
+        .unwrap_or(inherited_slim);
+    if slim && !control && raw_step.get("slim").is_none() {
+        substituted.to_mut()["slim"] = Value::Bool(true);
+    }
+    let step = substituted.as_ref();
+    // The plan already passed static validation. Action, read and state
+    // handlers revalidate their own arguments after interpolation.
+    if control && !vars.is_empty() {
+        super::validate::fields(step, "run step")?;
+    }
     let save_as = step
         .get("save_as")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
 
-    // Ordinary actions delegate their pre-navigation to act. Conditions and
-    // waits have their own executor, so must honor url (and block) before evaluating too.
-    if matches!(action_str, "if" | "while" | "wait") {
-        if let Some(url) = step
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            if crate::realbrowser::input_paused() {
-                return Err(crate::realbrowser::paused_error());
-            }
-            if let Some(block) = step
-                .get("block")
-                .and_then(Value::as_str)
-                .filter(|b| !b.is_empty())
-            {
-                let mask = page.set_block_classes(block).await?;
-                page.remember_block_choice(url, block, mask != 0);
-            }
-            page.navigate(url).await?;
-        }
-    }
-
     match action_str {
         "if" => {
             let timeout = resolve_wait_timeout(step, 5)?;
-            let (condition, match_text) = super::run::condition_from_args(step, "settle")?;
-            let then_steps = step
-                .get("then")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let else_steps = step
-                .get("else")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let (condition, match_text) = condition_from_args(step, "settle")?;
+            open_condition_url(page, step).await?;
 
             // Evaluate the condition (waits up to timeout). A deterministic
             // evaluation failure (a js syntax error) fails the STEP with the
@@ -463,11 +477,8 @@ async fn execute_step(
                 }
             };
 
-            let (branch, label) = if met {
-                (&then_steps, "then")
-            } else {
-                (&else_steps, "else")
-            };
+            let label = if met { "then" } else { "else" };
+            let branch = children(raw_step, label);
 
             if branch.is_empty() {
                 if met {
@@ -504,6 +515,7 @@ async fn execute_step(
                         &sub_path,
                         observations,
                         vars,
+                        slim,
                     ))
                     .await?;
                 }
@@ -511,14 +523,16 @@ async fn execute_step(
         }
         "while" => {
             let timeout = resolve_wait_timeout(step, 5)?;
-            let (condition, match_text) = while_condition(step)?;
+            let (mut condition, mut match_text) = while_condition(step)?;
             let max = step.get("max").and_then(|m| m.as_u64()).unwrap_or(10) as usize;
-            let body = step
-                .get("steps")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let body = children(raw_step, "steps");
+            open_condition_url(page, step).await?;
             for i in 0..max {
+                if i > 0 && !vars.is_empty() {
+                    // The body can save a new value used by the exit test.
+                    (condition, match_text) =
+                        while_condition(substitute_vars(raw_step, vars)?.as_ref())?;
+                }
                 let met = match crate::action::eval_condition(
                     page.cdp_ref(),
                     &condition,
@@ -552,6 +566,7 @@ async fn execute_step(
                         &sub_path,
                         observations,
                         vars,
+                        slim,
                     ))
                     .await?;
                 }
@@ -574,17 +589,21 @@ async fn execute_step(
                     "js step requires 'js' field".into(),
                 ));
             }
-            let mut eval_args = step.clone();
-            eval_args["action"] = serde_json::json!("eval");
-            eval_args["js"] = serde_json::json!(js_code);
-            match Box::pin(handle_act(&eval_args, page)).await {
+            let mut eval_args = Cow::Borrowed(step);
+            if action_str == "js" {
+                eval_args.to_mut()["action"] = serde_json::json!("eval");
+                eval_args.to_mut()["js"] = serde_json::json!(js_code);
+            }
+            let mut saved = String::new();
+            let capture = save_as.map(|_| &mut saved);
+            match Box::pin(handle_act_with_eval(&eval_args, page, capture)).await {
                 Ok(result) => {
-                    if let Some(var) = save_as {
-                        vars.insert(var.to_string(), extract_saved_value(action_str, &result));
-                    }
                     // handle_eval already offloads large data. A second cap
                     // destroys usable JSON and forces a repeat tool call.
                     observations.push(format!("step {path}: js → {result}"));
+                    if let Some(var) = save_as {
+                        save(vars, var, saved)?;
+                    }
                 }
                 // Closed and dead-tab errors propagate unwrapped so serve() self-heals.
                 Err(BladeError::Closed) => return Err(BladeError::Closed),
@@ -619,11 +638,11 @@ async fn execute_step(
             // url= and block= navigate first via handle_see_tool (no duplicate
             // settle wait after page.navigate).
             let out = handle_see_tool(&see_args, page).await?;
-            if let Some(var) = save_as {
-                vars.insert(var.to_string(), extract_saved_value(action_str, &out));
-            }
             let chars = out.chars().count();
             observations.push(format!("step {path}: {action_str} ({chars} chars):\n{out}"));
+            if let Some(var) = save_as {
+                save(vars, var, out.trim().to_string())?;
+            }
         }
         "state" | "open-tab" | "close-tab" | "switch-tab" | "save" | "load" | "cookies"
         | "set-cookie" => {
@@ -638,17 +657,21 @@ async fn execute_step(
                     }
                 }
             }
-            match handle_state(&state_args, page).await {
-                Ok(result) => {
-                    if let Some(var) = save_as {
-                        vars.insert(var.to_string(), extract_saved_value(action_str, &result));
-                    }
+            match handle_state_step(&state_args, page).await {
+                Ok((result, tab_id)) => {
                     if result.len() > 12000 {
                         let artifact = crate::artifacts::write_artifact(&result, "txt")?;
                         observations
                             .push(format!("step {path}: {}", super::artifact_hint(&artifact)));
                     } else {
                         observations.push(format!("step {path}: {result}"));
+                    }
+                    if let Some(var) = save_as {
+                        save(
+                            vars,
+                            var,
+                            tab_id.unwrap_or_else(|| result.trim().to_string()),
+                        )?;
                     }
                 }
                 Err(BladeError::Closed) => return Err(BladeError::Closed),
@@ -664,12 +687,14 @@ async fn execute_step(
         }
         "wait" => {
             let timeout = resolve_wait_timeout(step, 10)?;
-            let (condition, match_text) = super::run::condition_from_args(step, "settle")?;
-            let else_steps = step
-                .get("else")
-                .and_then(|s| s.as_array())
-                .cloned()
-                .unwrap_or_default();
+            let (condition, match_text) = condition_from_args(step, "settle")?;
+            let else_steps = children(raw_step, "else");
+            if !else_steps.is_empty() && condition == "settle" {
+                return Err(BladeError::Usage(
+                    "wait else needs a real condition; settle always succeeds".into(),
+                ));
+            }
+            open_condition_url(page, step).await?;
             if else_steps.is_empty() {
                 // Gate semantics (unchanged): a timeout is a real error that
                 // carries the page state, so the agent can recover.
@@ -682,7 +707,7 @@ async fn execute_step(
                     Ok((delta, verdict)) => {
                         observations.push(format!(
                             "step {path}: {verdict}\n{}",
-                            if step.get("slim").and_then(Value::as_bool).unwrap_or(false) {
+                            if slim {
                                 String::new()
                             } else {
                                 page.delta_view(&delta, 4000)
@@ -705,11 +730,6 @@ async fn execute_step(
                 // which path was taken. Honor the caller's full timeout (only
                 // pass in_flight for network/network-idle; confirmed-absence
                 // fast-exit belongs to `if`/`while`, not `wait`).
-                if condition == "settle" {
-                    return Err(crate::error::BladeError::Other(
-                        "wait else: 'else' needs a real condition (element/text/title/url/js) — 'settle' always succeeds; use an 'if' step for plain branching".into(),
-                    ));
-                }
                 let probe = if matches!(condition.as_str(), "network" | "network-idle") {
                     Some(page.in_flight_ref())
                 } else {
@@ -757,6 +777,7 @@ async fn execute_step(
                             &sub_path,
                             observations,
                             vars,
+                            slim,
                         ))
                         .await?;
                     }
@@ -773,15 +794,24 @@ async fn execute_step(
                     return Err(BladeError::Other(result));
                 }
                 Ok(result) => {
-                    if let Some(var) = save_as {
-                        vars.insert(var.to_string(), extract_saved_value(action_str, &result));
-                    }
                     observations.push(format!("step {path}: {result}"));
+                    if let Some(var) = save_as {
+                        save(vars, var, result.trim().to_string())?;
+                    }
                 }
                 Err(BladeError::Closed) => return Err(BladeError::Closed),
                 Err(e) if super::is_dead_tab_error(&e) => return Err(e),
                 Err(e) => return Err(BladeError::Other(format!("step {path} failed: {e}"))),
             }
+        }
+    }
+    if control {
+        if let Some(var) = save_as {
+            save(
+                vars,
+                var,
+                observations[before..].join("\n").trim_end().to_string(),
+            )?;
         }
     }
     Ok(())
@@ -875,19 +905,11 @@ mod condition_contract_tests {
     }
 
     #[test]
-    fn save_as_interpolation_and_extraction_round_trip() {
+    fn save_as_interpolation_round_trip() {
         use std::collections::HashMap;
         let mut vars = HashMap::new();
-        vars.insert(
-            "token".to_string(),
-            super::extract_saved_value("eval", "result: \"abc-123\""),
-        );
-        vars.insert(
-            "count".to_string(),
-            super::extract_saved_value("eval", "result: 42"),
-        );
-        assert_eq!(vars["token"], "abc-123");
-        assert_eq!(vars["count"], "42");
+        super::save(&mut vars, "token", "abc-123".into()).unwrap();
+        super::save(&mut vars, "count", "42".into()).unwrap();
         let step = json!({
             "action": "type",
             "ref": "e1",
@@ -895,12 +917,15 @@ mod condition_contract_tests {
             "text": "tok={{token}}&n={{count}}&missing={{unknown}}",
             "then": [{"action": "navigate", "url": "https://example.com/{{token}}"}]
         });
-        let resolved = super::substitute_vars(&step, &vars);
+        let resolved = super::substitute_vars(&step, &vars).unwrap();
         assert_eq!(resolved["text"], "tok=abc-123&n=42&missing={{unknown}}");
         assert_eq!(resolved["url"], "https://example.com/abc-123");
         // Nested branch steps keep placeholders until that branch executes so
         // earlier steps inside the branch can bind/override vars.
-        assert_eq!(resolved["then"][0]["url"], "https://example.com/{{token}}");
+        assert!(resolved.get("then").is_none());
+        vars.insert("token".into(), "next".into());
+        let child = super::substitute_vars(&super::children(&step, "then")[0], &vars).unwrap();
+        assert_eq!(child["url"], "https://example.com/next");
 
         // Single-pass guarantee: a saved value containing `{{other}}` must
         // never trigger second-order interpolation of another variable.
@@ -911,8 +936,28 @@ mod condition_contract_tests {
         );
         tricky.insert("secret".to_string(), "TOP_SECRET".to_string());
         let step2 = json!({"action": "type", "text": "{{page_text}} / {{secret}}"});
-        let resolved2 = super::substitute_vars(&step2, &tricky);
+        let resolved2 = super::substitute_vars(&step2, &tricky).unwrap();
         assert_eq!(resolved2["text"], "literal {{secret}} here / TOP_SECRET");
+    }
+
+    #[test]
+    fn batch_expands_once_and_even_nested_fields_share_the_size_limit() {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("text".into(), "literal {{other}}".into());
+        vars.insert("other".into(), "wrong".into());
+        let step = json!({"action":"batch","steps":[
+            {"action":"fill","fields":[{"label":"Name","text":"{{text}}"}]},
+            {"action":"eval","js":"{{text}}"}
+        ]});
+        let out = super::substitute_vars(&step, &vars).unwrap();
+        assert_eq!(out["steps"][0]["fields"][0]["text"], "literal {{other}}");
+        assert_eq!(out["steps"][1]["js"], "literal {{other}}");
+        let large = || "x".repeat(4 * 1024 * 1024 + 1);
+        super::save(&mut vars, "text", large()).unwrap();
+        super::save(&mut vars, "text", large()).unwrap();
+        assert!(super::save(&mut vars, "other", large()).is_err());
+        let err = super::substitute_vars(&step, &vars).unwrap_err();
+        assert!(err.to_string().contains("8 MiB"));
     }
 
     #[test]

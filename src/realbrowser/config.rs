@@ -24,6 +24,15 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// Resolve auto from the same endpoint the caller will use.
+    pub(crate) fn resolve(self, live: bool) -> Self {
+        match self {
+            Mode::Auto if live => Mode::Attach,
+            Mode::Auto => Mode::Clone,
+            explicit => explicit,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Auto => "auto",

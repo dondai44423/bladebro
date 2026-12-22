@@ -38,7 +38,8 @@ pub async fn handle_pdf(page: &mut Page, args: &Value) -> Result<String> {
         .get("path")
         .and_then(|p| p.as_str())
         .filter(|p| !p.is_empty())
-        .map(std::path::PathBuf::from);
+        .map(crate::platform::output_path)
+        .transpose()?;
     if let Some(pb) = &explicit {
         if let Err(e) = crate::platform::validate_write_path(pb) {
             return Err(BladeError::Other(e));
@@ -81,12 +82,10 @@ pub async fn handle_pdf(page: &mut Page, args: &Value) -> Result<String> {
 
     let path = match explicit {
         Some(pb) => {
-            // Re-check before the write: the target must not have appeared
-            // between validation and render.
-            ensure_new_output(&pb).map_err(BladeError::Other)?;
-            // 0600 — consistent with every other bladebro-written file.
-            crate::platform::secure_write_file(&pb, &bytes)
-                .map_err(|e| BladeError::Other(format!("pdf write: {e}")))?;
+            // Reserve the name atomically. Another export can finish between
+            // the preflight check and Chrome returning the bytes.
+            crate::platform::secure_create_file(&pb, &bytes)
+                .map_err(|e| BladeError::Other(format!("pdf write {}: {e}", pb.display())))?;
             pb.display().to_string()
         }
         None => crate::artifacts::write_artifact_bytes(&bytes, "pdf")?,
@@ -99,13 +98,14 @@ pub async fn handle_pdf(page: &mut Page, args: &Value) -> Result<String> {
 /// a dangling link must not be silently replaced either — an export target
 /// the operator did not create is not ours to overwrite.
 fn ensure_new_output(pb: &std::path::Path) -> std::result::Result<(), String> {
-    if pb.symlink_metadata().is_ok() {
-        return Err(format!(
+    match pb.symlink_metadata() {
+        Ok(_) => Err(format!(
             "refusing to overwrite existing path: {} — save to a new path instead",
             pb.display()
-        ));
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot check PDF path {}: {e}", pb.display())),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -253,7 +253,7 @@ fn describe_download(d: &DownloadInfo) -> std::result::Result<String, String> {
         Ok(m) if m.is_file() => {
             if let Some(dir) = actual_path.parent() {
                 if dir == crate::platform::blade_dir().join("downloads") {
-                    crate::artifacts::rotate_downloads(dir);
+                    crate::artifacts::rotate_downloads_except(dir, &actual_path);
                 }
             }
             Ok(format!(
@@ -677,10 +677,7 @@ mod download_correlation_tests {
     }
 }
 
-/// Explicit curl-like body fetch. Browser cookies/JS are intentionally absent;
-/// callers needing authenticated browser downloads keep the ordinary path.
-pub(super) async fn handle_body_download(args: &Value) -> Result<String> {
-    let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+pub(super) fn body_download_url(url: &str) -> Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(url).map_err(|_| {
         BladeError::Usage("download body=true requires an absolute http(s) url".into())
     })?;
@@ -689,11 +686,13 @@ pub(super) async fn handle_body_download(args: &Value) -> Result<String> {
             "body download supports http(s) only".into(),
         ));
     }
-    if args.get("path").is_some() {
-        return Err(BladeError::Usage(
-            "body downloads return an artifact; omit path".into(),
-        ));
-    }
+    Ok(parsed)
+}
+
+/// Explicit curl-like body fetch. Browser cookies/JS are intentionally absent;
+/// callers needing authenticated browser downloads keep the ordinary path.
+pub(super) async fn handle_body_download(args: &Value) -> Result<String> {
+    let parsed = body_download_url(args.get("url").and_then(Value::as_str).unwrap_or(""))?;
     let timeout_secs = args.get("timeout").and_then(|t| t.as_u64()).unwrap_or(30);
     let proxy = crate::browser::proxy::env_blade_proxy()
         .map_err(|e| BladeError::Usage(format!("body download proxy: {e}")))?;

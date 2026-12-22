@@ -10,18 +10,46 @@ use crate::page::Page;
 use crate::state::StateOp;
 
 pub async fn handle_state(args: &Value, page: &mut Page) -> Result<String> {
+    Ok(handle_state_step(args, page).await?.0)
+}
+
+/// A run can reuse the target ID without parsing the tab's display text.
+pub(super) async fn handle_state_step(
+    args: &Value,
+    page: &mut Page,
+) -> Result<(String, Option<String>)> {
     super::validate::state(args)?;
-    let out = handle_state_inner(args, page).await?;
-    // Tab IDs are essential readback; their model is optional in a quiet run.
-    if args.get("slim").and_then(Value::as_bool).unwrap_or(false)
-        && matches!(
-            args.get("op").and_then(Value::as_str),
-            Some("open-tab" | "close-tab" | "switch-tab")
-        )
-    {
-        return Ok(out.lines().next().unwrap_or_default().to_string());
+    let op = args["op"].as_str().unwrap_or("");
+    if !matches!(op, "open-tab" | "switch-tab") {
+        return Ok((handle_state_inner(args, page).await?, None));
     }
-    Ok(out)
+    if crate::realbrowser::input_paused() {
+        return Err(crate::realbrowser::paused_error());
+    }
+    let open = op == "open-tab";
+    let target = if open {
+        page.open_tab_target(args["url"].as_str().unwrap_or(""))
+            .await?
+    } else {
+        args["target_id"].as_str().unwrap_or("").to_string()
+    };
+    page.switch_tab(&target).await?;
+    let prefix = if open { "opened + " } else { "" };
+    let note = match (crate::page::no_activate_enabled(), open) {
+        (true, true) => " (opened in background; input into it is suppressed by BLADE_NO_ACTIVATE)",
+        (true, false) => " (window activation suppressed by BLADE_NO_ACTIVATE)",
+        _ => "",
+    };
+    let out = format!("\u{2713} {prefix}switched to tab {target}{note}");
+    Ok((tab_receipt(args, page, out), Some(target)))
+}
+
+fn tab_receipt(args: &Value, page: &Page, mut line: String) -> String {
+    if args["slim"] != true {
+        line.push('\n');
+        line.push_str(&page.view(1500));
+    }
+    line
 }
 
 async fn handle_state_inner(args: &Value, page: &mut Page) -> Result<String> {
@@ -60,45 +88,6 @@ async fn handle_state_inner(args: &Value, page: &mut Page) -> Result<String> {
                 )),
             };
         }
-        "open-tab" => {
-            // Manual-control pause: opening + focusing a tab changes what
-            // the person is looking at — the same class as navigation.
-            if crate::realbrowser::input_paused() {
-                return Err(crate::realbrowser::paused_error());
-            }
-            // Create + auto-focus. Every agent that opens a tab
-            // wants to act in it — a separate switch-tab call
-            // would be pure waste. Browser-level create (works in
-            // both transports; the page session is not always valid).
-            let new_id = page.open_tab_target(url).await?;
-            page.switch_tab(&new_id).await?;
-            let view = page.view(1500);
-            let note = if crate::page::no_activate_enabled() {
-                " (opened in background; input into it is suppressed by BLADE_NO_ACTIVATE)"
-            } else {
-                ""
-            };
-            return Ok(format!(
-                "\u{2713} opened + switched to tab {new_id}{note}\n{view}"
-            ));
-        }
-        "switch-tab" => {
-            // Manual-control pause: switching focuses a different tab —
-            // the person's view jumps.
-            if crate::realbrowser::input_paused() {
-                return Err(crate::realbrowser::paused_error());
-            }
-            page.switch_tab(target_id).await?;
-            let view = page.view(1500);
-            let note = if crate::page::no_activate_enabled() {
-                " (window activation suppressed by BLADE_NO_ACTIVATE)"
-            } else {
-                ""
-            };
-            return Ok(format!(
-                "\u{2713} switched to tab {target_id}{note}\n{view}"
-            ));
-        }
         "close-tab" => {
             // Manual-control pause: the tab could be one the person is using.
             if crate::realbrowser::input_paused() {
@@ -120,15 +109,18 @@ async fn handle_state_inner(args: &Value, page: &mut Page) -> Result<String> {
                 let tabs = page.tab_targets().await;
                 if let Some(first) = tabs.first() {
                     page.switch_tab(&first.id).await?;
-                    let view = page.view(1500);
                     let note = if crate::page::no_activate_enabled() {
                         "; window activation suppressed by BLADE_NO_ACTIVATE"
                     } else {
                         ""
                     };
-                    return Ok(format!(
-                        "\u{2713} closed tab {target_id} (was current; switched to {}{note})\n{view}",
-                        first.id
+                    return Ok(tab_receipt(
+                        args,
+                        page,
+                        format!(
+                            "\u{2713} closed tab {target_id} (was current; switched to {}{note})",
+                            first.id
+                        ),
                     ));
                 }
                 return Ok(format!(

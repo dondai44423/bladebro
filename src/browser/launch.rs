@@ -683,14 +683,29 @@ pub(crate) async fn launch_endpoint() -> Result<(Option<Browser>, String, Option
 
     let cfg = crate::realbrowser::config();
     let (spec, profile) = crate::realbrowser::resolve_selection(&cfg)?;
-    let mode = crate::realbrowser::effective_mode(&cfg, &profile.root);
+    let address = match cfg.mode {
+        crate::realbrowser::Mode::Attach | crate::realbrowser::Mode::Auto => {
+            crate::realbrowser::devtools_address_live(&profile.root)
+        }
+        _ => None,
+    };
+    let mode = cfg.mode.resolve(address.is_some());
 
     let profile_dir_arg =
         (!profile.key.is_empty() && profile.key != ".").then_some(profile.key.as_str());
 
     match mode {
         crate::realbrowser::Mode::Attach => {
-            let port = crate::realbrowser::devtools_port(&profile.root).ok_or_else(|| {
+            let address = address.ok_or_else(|| {
+                if let Some(port) = crate::realbrowser::devtools_port(&profile.root) {
+                    return BladeError::Other(format!(
+                        "the debug endpoint on port {port} (for {}) is not reachable or not \
+                         served by a live browser of this user — the DevToolsActivePort file \
+                         may be stale. Start the browser with `--remote-debugging-port=<N>`, \
+                         or use `rb mode clone`.",
+                        profile.root.display()
+                    ));
+                }
                 BladeError::Other(format!(
                     "no live debug endpoint found for `{}`. Auto-discovery reads Chrome's \
                      DevToolsActivePort file (written for `--remote-debugging-port=0` or \
@@ -702,26 +717,14 @@ pub(crate) async fn launch_endpoint() -> Result<(Option<Browser>, String, Option
                     profile.path.display()
                 ))
             })?;
-            // SECURITY & RELIABILITY: the DevToolsActivePort file survives
-            // unclean exits (SIGKILL/OOM) and the port it names can be
-            // squatted — verify a live browser of this user actually holds
-            // the endpoint and it accepts connections before driving it.
-            if crate::realbrowser::devtools_port_live(&profile.root) != Some(port) {
-                return Err(BladeError::Other(format!(
-                    "the debug endpoint on port {port} (for {}) is not reachable or not \
-                     served by a live browser of this user — the DevToolsActivePort file \
-                     may be stale. Start the browser with `--remote-debugging-port=<N>`, \
-                     or use `rb mode clone`.",
-                    profile.root.display()
-                )));
-            }
+            let port = address.port();
             eprintln!(
                 "[realbrowser] attaching to {} (`{}`) on port {port} — the browser stays yours \
                  (no launch, no shutdown)",
                 spec.name, profile.name
             );
             let path = crate::realbrowser::devtools_browser_ws_path(&profile.root, port);
-            Ok((None, format!("127.0.0.1:{port}"), path))
+            Ok((None, address.to_string(), path))
         }
         crate::realbrowser::Mode::Clone => {
             if spec.binary.as_os_str().is_empty() {

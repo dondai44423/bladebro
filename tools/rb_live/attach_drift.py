@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""rb attach-drift live check — a lane switch under an ATTACHED browser.
+"""Check switching from an attached browser to the agent lane.
 
-The defect class the production-review pass hunted (2026-09-26): an MCP
-session attached to a running browser (`rb mode attach`), the config flipped
-to `rb off` mid-session. The session must DETACH and relaunch on the current
-lane — the attached browser keeps running, untouched, and the response says
-what happened. Before the fix the drift check required an owned browser
-(`browser=None` on an attach session), so the session kept steering the
-user's browser after the switch.
+The attached browser must stay untouched whether the controlled tab is
+open or externally closed. Invalid commands must not expose the previous
+profile while a switch is pending.
 
 Fully isolated: scratch HOME + scratch headless Chromium on an ephemeral
 debug port + scratch BLADE_HOME; no display leak; cleans up its own
@@ -19,19 +15,16 @@ Run:  python3 tools/rb_live/attach_drift.py
 import http.server
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(ROOT, "..", ".."))
-WORK = os.environ.get("RB_LIVE_DIR", "/tmp/rb_live")
-USERHOME = os.path.join(WORK, "home")
-BLADE_HOME = os.path.join(WORK, "blade")
 BIN = os.environ.get("BLADEBRO", os.path.join(REPO, "target", "release", "bladebro"))
 CHROME = os.environ.get("CHROME_PATH", "/usr/sbin/chromium")
 
@@ -59,6 +52,7 @@ def write_cfg(enabled):
 def clean_env():
     env = dict(os.environ)
     env["HOME"] = USERHOME
+    env["XDG_CONFIG_HOME"] = os.path.join(USERHOME, ".config")
     env["CHROME_PATH"] = CHROME
     for k in ("WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "BLADE_LANE"):
         env.pop(k, None)
@@ -154,12 +148,16 @@ def kill_under(path):
             pass
 
 
-def scratch_targets():
+def debug_url(path):
     port_file = os.path.join(USERHOME, ".config", "chromium", "DevToolsActivePort")
     with open(port_file) as f:
-        port = f.readline().strip()
-    d = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5))
-    return sorted((t.get("url") or "") for t in d if t.get("type") == "page")
+        port = int(f.readline())
+    return f"http://127.0.0.1:{port}/json/{path}"
+
+
+def scratch_pages():
+    with urllib.request.urlopen(debug_url("list"), timeout=5) as response:
+        return {t["id"]: t.get("url") or "" for t in json.load(response) if t.get("type") == "page"}
 
 
 def main():
@@ -169,7 +167,6 @@ def main():
     if not os.path.exists(CHROME):
         print(f"chromium not found: {CHROME}")
         return 2
-    shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(os.path.join(USERHOME, ".config", "chromium", "Default"), exist_ok=True)
     with open(os.path.join(USERHOME, ".config", "chromium", "Default", "Preferences"), "w") as f:
         f.write("{}")
@@ -182,7 +179,7 @@ def main():
     class Fixture(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             marker = self.path.lstrip("/")
-            if marker not in ("attached", "detached"):
+            if marker not in ("attached", "detached", "closing"):
                 self.send_error(404)
                 return
             body = (f'<!doctype html><title>Attach drift {marker}</title>'
@@ -201,6 +198,15 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     attached_url, detached_url = origin + "/attached", origin + "/detached"
+
+    def check_preflight(client, scenario):
+        reply = client.call("tools/call", {"name": "see", "arguments": {"mode": "typo"}})
+        result = (reply or {}).get("result", {})
+        text = json.dumps(result)
+        check(f"{scenario}: invalid command reveals no previous page",
+              result.get("isError") is True and "unknown mode" in text
+              and "current page state" not in text and origin not in text and "Attach drift" not in text,
+              text[:300])
 
     def page_readback(client):
         text = client.tool("act", {"action": "eval", "format": "json",
@@ -233,26 +239,64 @@ def main():
               "outcome" in t and attached_url in t, t[:200])
         check("attach: no blade-owned browser was launched",
               not pids_under(BLADE_HOME), str(pids_under(BLADE_HOME)))
-        before = scratch_targets()
+        before = scratch_pages()
         check("attach: scratch browser holds the page",
-              attached_url in before, str(before))
+              attached_url in before.values(), str(before))
 
         actual = page_readback(m)
         check("attach: local fixture readback", actual == {"href": attached_url, "marker": "attached"}, str(actual))
 
-        # Phase 2: rb off mid-attach — the next call must detach + relaunch.
+        # The first valid call after switching lanes must detach and relaunch.
         write_cfg(False)
+        check_preflight(m, "flip")
         t = m.tool("act", {"action": "navigate", "url": detached_url})
         check("flip: response carries the detach note",
               "detached from the attached browser" in t, t[:300])
+        after = scratch_pages()
         check("flip: the attached browser was NOT navigated",
-              scratch_targets() == before, f"{before} -> {scratch_targets()}")
+              after == before, f"{before} -> {after}")
         check("flip: relaunched on the current lane (agent browser up)",
               bool(pids_under(BLADE_HOME)), "no blade-owned browser after the flip")
         check("flip: nav landed in the new browser",
               detached_url in t, t[:300])
         actual = page_readback(m)
         check("flip: local fixture readback", actual == {"href": detached_url, "marker": "detached"}, str(actual))
+
+        # Keep the first tab alive, so Chrome still accepts new tabs after
+        # the controlled tab closes. Only close the new scratch target.
+        write_cfg(True)
+        opened = m.tool("state", {"op": "open-tab", "url": "about:blank"})
+        if "switched to tab" not in opened:
+            check("close: open a second scratch tab", False, opened[:300])
+            return 1
+        closing_url = origin + "/closing"
+        t = m.tool("act", {"action": "navigate", "url": closing_url})
+        pages = scratch_pages()
+        closing = [key for key, url in pages.items() if key not in before and url == closing_url]
+        check("close: attached to a distinct scratch tab",
+              len(closing) == 1 and closing_url in t and not pids_under(BLADE_HOME), str(pages))
+        if len(closing) != 1:
+            return 1
+        with urllib.request.urlopen(debug_url(f"close/{closing[0]}"), timeout=5) as response:
+            response.read()
+        for _ in range(50):
+            time.sleep(0.05)
+            pages = scratch_pages()
+            if closing[0] not in pages:
+                break
+        check("close: original scratch browser is still open", pages == before, str(pages))
+        check_preflight(m, "closed tab")
+        write_cfg(False)
+        check_preflight(m, "closed tab + flip")
+        t = m.tool("act", {"action": "navigate", "url": detached_url})
+        check("closed tab + flip: detached before recovery",
+              "detached from the attached browser" in t and bool(pids_under(BLADE_HOME)), t[:300])
+        after = scratch_pages()
+        check("closed tab + flip: no tab opened or navigated on the old browser",
+              after == before, f"{before} -> {after}")
+        actual = page_readback(m)
+        check("closed tab + flip: local fixture readback",
+              actual == {"href": detached_url, "marker": "detached"}, str(actual))
     finally:
         if m:
             m.close()
@@ -271,4 +315,11 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parent = os.environ.get("RB_LIVE_DIR") or None
+    if parent:
+        parent = os.path.abspath(parent)
+        os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rb-attach-", dir=parent) as WORK:
+        USERHOME = os.path.join(WORK, "home")
+        BLADE_HOME = os.path.join(WORK, "blade")
+        sys.exit(main())

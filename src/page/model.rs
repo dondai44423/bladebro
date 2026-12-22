@@ -145,6 +145,15 @@ impl LivePageModel {
         Self::default()
     }
 
+    /// The next tab has no shared DOM or graveyard, but a reference the
+    /// agent is still holding must never point to a different tab's control.
+    pub(super) fn next_tab(&self) -> Self {
+        Self {
+            next_ref: self.next_ref,
+            ..Self::default()
+        }
+    }
+
     /// Supply the domain's confirmed repeated site-chrome link hashes for
     /// live folding in [`Self::compress`].
     pub fn set_chrome_hashes(&mut self, hashes: HashSet<u64>) {
@@ -600,59 +609,53 @@ impl LivePageModel {
 
         let mut folded_done = [false; 4];
         let mut chrome_folded_emitted = false;
+        let mut left = budget.saturating_sub(out.chars().count());
+        let fold = |el: &PageElement| {
+            el.raw
+                .landmark
+                .as_deref()
+                .and_then(Self::fold_landmark_idx)
+                .filter(|&i| has_content_landmark && lm_counts[i] >= 3)
+        };
+
         for (idx, el) in self.elements.iter().enumerate() {
-            if has_content_landmark {
-                if let Some(lm) = el.raw.landmark.as_deref() {
-                    if let Some(lm_idx) = Self::fold_landmark_idx(lm) {
-                        if folded_done[lm_idx] {
-                            continue; // already folded into a one-liner
-                        }
-                        let count = lm_counts[lm_idx];
-                        if count >= 3 {
-                            let fold_line = format!(
-                                "{lm} \u{25b8} {count} items folded (filter={lm} to expand)\n"
-                            );
-                            if out.len() + fold_line.len() > budget {
-                                break;
-                            }
-                            out.push_str(&fold_line);
-                            folded_done[lm_idx] = true;
-                            continue;
-                        }
-                        // <3 items in this landmark: render inline.
-                    }
+            let landmark = fold(el);
+            let chrome = landmark.is_none() && fold_learned_chrome && self.is_learned_chrome(el);
+            let line = if let Some(i) = landmark {
+                if folded_done[i] {
+                    continue;
                 }
-            }
-            if fold_learned_chrome && self.is_learned_chrome(el) {
+                let lm = el.raw.landmark.as_deref().unwrap_or_default();
+                format!(
+                    "{lm} ▸ {} items folded (filter={lm} to expand)\n",
+                    lm_counts[i]
+                )
+            } else if chrome {
                 if chrome_folded_emitted {
                     continue;
                 }
-                let fold_line = format!(
-                    "site-chrome \u{25b8} {learned_chrome_count} repeated site links folded (filter=link to expand)\n"
-                );
-                if out.len() + fold_line.len() > budget {
-                    break;
-                }
-                out.push_str(&fold_line);
-                chrome_folded_emitted = true;
-                continue;
-            }
-            let line = format_element(el);
-            if out.len() + line.len() > budget {
-                let remaining: Vec<&PageElement> = self.elements[idx..]
-                    .iter()
-                    .filter(|r| !(fold_learned_chrome && self.is_learned_chrome(r)))
-                    .collect();
-                // Deterministic summary: roles ordered by count (desc) then
-                // alphabetically. HashMap iter() order is randomized per
-                // process — an arbitrary order made the truncation line
-                // change between calls (nondeterministic agent input).
-                let summary = role_summary(remaining.iter().map(|r| r.raw.role.as_str()));
-                out.push_str(&format!("…({} more: {})\n", remaining.len(), summary));
+                format!("site-chrome ▸ {learned_chrome_count} repeated site links folded (filter=link to expand)\n")
+            } else {
+                format!("{}\n", format_element(el))
+            };
+            if !push_line(&mut out, &mut left, &line) {
+                // Count only controls not yet covered by an emitted fold.
+                let remaining = self.elements[idx..].iter().filter(|r| match fold(r) {
+                    Some(i) => !folded_done[i],
+                    None => !chrome_folded_emitted || !self.is_learned_chrome(r),
+                });
+                let mut count = 0;
+                let summary = role_summary(remaining.map(|r| {
+                    count += 1;
+                    r.raw.role.as_str()
+                }));
+                out.push_str(&format!("…({count} more: {summary})\n"));
                 break;
             }
-            out.push_str(&line);
-            out.push('\n');
+            if let Some(i) = landmark {
+                folded_done[i] = true;
+            }
+            chrome_folded_emitted |= chrome;
         }
         out
     }
@@ -668,17 +671,12 @@ impl LivePageModel {
             .filter(|f| !f.is_empty())
             .collect();
         let matches = |el: &PageElement| {
-            filters.iter().any(|fl| {
-                el.raw.role.to_lowercase().contains(fl)
-                    || el.raw.name.to_lowercase().contains(fl)
-                    || el
-                        .raw
-                        .landmark
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(fl)
-            })
+            let role = el.raw.role.to_lowercase();
+            let name = el.raw.name.to_lowercase();
+            let landmark = el.raw.landmark.as_deref().unwrap_or("").to_lowercase();
+            filters
+                .iter()
+                .any(|fl| role.contains(fl) || name.contains(fl) || landmark.contains(fl))
         };
         let mut out = String::new();
         let matching: Vec<&PageElement> = self.elements.iter().filter(|el| matches(el)).collect();
@@ -701,17 +699,17 @@ impl LivePageModel {
         if self.unanswered {
             out.push_str(UNANSWERED_NOTE);
         }
+        let mut left = budget.saturating_sub(out.chars().count());
         for (printed, el) in matching.iter().enumerate() {
             let mut line = format_element(el);
             if !el.raw.ctx.is_empty() {
                 line.push_str(&format!(" (in {})", truncate(&el.raw.ctx, 90)));
             }
-            if out.len() + line.len() > budget {
+            line.push('\n');
+            if !push_line(&mut out, &mut left, &line) {
                 out.push_str(&format!("…({} more matching)\n", matching.len() - printed));
                 break;
             }
-            out.push_str(&line);
-            out.push('\n');
         }
         out
     }
@@ -754,101 +752,39 @@ impl LivePageModel {
             return out;
         }
 
-        // For small pages, show the full element list with change markers.
-        // This makes the delta self-sufficient — no `see` call needed to
-        // re-orient after a small change.
-        if !d.navigated && self.elements.len() <= 15 {
-            let changed_refs: std::collections::HashSet<&str> =
-                d.changed.iter().map(|(r, _)| r.as_str()).collect();
-            let added_refs: std::collections::HashSet<&str> =
-                d.added.iter().map(|e| e.ref_id.as_str()).collect();
-            let removed_refs: std::collections::HashSet<&str> =
-                d.removed.iter().map(|r| r.as_str()).collect();
-
-            for (idx, el) in self.elements.iter().enumerate() {
-                let prefix = if added_refs.contains(el.ref_id.as_str()) {
-                    "+ "
-                } else if changed_refs.contains(el.ref_id.as_str()) {
-                    "~ "
-                } else {
-                    "  "
-                };
-                let line = format!("{}{}\n", prefix, format_element(el));
-                if out.len() + line.len() > budget {
-                    // Count the elements not printed, never lines: `out`
-                    // also holds one to three header lines, and deriving
-                    // the count from them was off by the title lines and
-                    // underflowed when only the headers fit.
-                    out.push_str(&format!("…({} more)\n", self.elements.len() - idx));
-                    break;
-                }
-                out.push_str(&line);
+        // On small pages include the full model, otherwise just additions.
+        // Stop at the first clipped line and count *all* remaining lines,
+        // even when only removals, changes or rebinds were clipped.
+        let small = self.elements.len() <= 15;
+        let shown = if small { &self.elements } else { &d.added };
+        let mut remaining = shown.len()
+            + d.removed.len()
+            + d.changed.len()
+            + if small { 0 } else { d.rebound.len() };
+        let mut left = budget.saturating_sub(out.chars().count());
+        let mut append = |line: String| {
+            if !push_line(&mut out, &mut left, &line) {
+                out.push_str(&format!("…({remaining} more)\n"));
+                return false;
             }
-            // Note removed elements that are no longer in the list.
-            for r in &d.removed {
-                if !removed_refs.contains(r.as_str()) {
-                    continue;
-                }
-                let line = format!("- {r} (gone)\n");
-                if out.len() + line.len() > budget {
-                    break;
-                }
-                out.push_str(&line);
+            remaining -= 1;
+            true
+        };
+        for el in shown {
+            let marker = if !small || d.added.iter().any(|e| e.ref_id == el.ref_id) {
+                '+'
+            } else if d.changed.iter().any(|(id, _)| *id == el.ref_id) {
+                '~'
+            } else {
+                ' '
+            };
+            if !append(format!("{marker} {}\n", format_element(el))) {
+                return out;
             }
-            // Show what changed on changed elements (value, checked, disabled).
-            for (ref_id, ch) in &d.changed {
-                let mut parts = Vec::new();
-                if let Some(v) = &ch.value {
-                    parts.push(format!("value=\"{}\"", truncate(v, 40)));
-                }
-                if let Some(disabled) = ch.disabled {
-                    parts.push(format!("disabled={disabled}"));
-                }
-                if let Some(checked) = ch.checked {
-                    parts.push(format!("checked={checked}"));
-                }
-                if !parts.is_empty() {
-                    let line = format!("  → {ref_id} {}\n", parts.join(" "));
-                    if out.len() + line.len() > budget {
-                        break;
-                    }
-                    out.push_str(&line);
-                }
-            }
-            return out;
         }
-
-        // For large pages or navigation, show the diff.
-        for (idx, el) in d.added.iter().enumerate() {
-            let line = format!("+ {}\n", format_element(el));
-            if out.len() + line.len() > budget {
-                // Unprinted added entries plus the removals still to come,
-                // counted directly (see the small-page branch above).
-                out.push_str(&format!(
-                    "…({} more)\n",
-                    d.added.len() - idx + d.removed.len()
-                ));
-                break;
-            }
-            out.push_str(&line);
-        }
-        // On navigation, removed elements are obvious (the page changed).
-        // Don't list them — just summarize. Saves massive token waste on
-        // large pages (e.g. 230 removed elements on HN back-navigation).
-        if d.navigated {
-            if !d.removed.is_empty() {
-                out.push_str(&format!(
-                    "({} elements from previous page)\n",
-                    d.removed.len()
-                ));
-            }
-        } else {
-            for r in &d.removed {
-                let line = format!("- {r} (gone)\n");
-                if out.len() + line.len() > budget {
-                    break;
-                }
-                out.push_str(&line);
+        for r in &d.removed {
+            if !append(format!("- {r} (gone)\n")) {
+                return out;
             }
         }
         for (ref_id, ch) in &d.changed {
@@ -862,22 +798,18 @@ impl LivePageModel {
             if let Some(checked) = ch.checked {
                 parts.push(format!("checked={checked}"));
             }
-            let line = format!("~ {ref_id} {}\n", parts.join(" "));
-            if out.len() + line.len() > budget {
-                break;
+            let marker = if small { "  →" } else { "~" };
+            if !append(format!("{marker} {ref_id} {}\n", parts.join(" "))) {
+                return out;
             }
-            out.push_str(&line);
         }
-        // Re-render immunity (D48): refs that survived via structural
-        // fingerprint even though their sigs changed. The agent sees this
-        // as "the page re-rendered but my refs are still valid" instead of
-        // a silent invalidation or surprise recapture.
+        if small {
+            return out;
+        }
         for (ref_id, _) in &d.rebound {
-            let line = format!("↺ {ref_id} (re-render survived)\n");
-            if out.len() + line.len() > budget {
-                break;
+            if !append(format!("↺ {ref_id} (re-render survived)\n")) {
+                return out;
             }
-            out.push_str(&line);
         }
         if d.is_empty() {
             out.push_str("(no change)\n");
@@ -893,6 +825,17 @@ impl LivePageModel {
         }
         out
     }
+}
+
+/// Budgets count Unicode characters. Track the remaining space rather
+/// than counting the entire output again for every line.
+fn push_line(out: &mut String, left: &mut usize, line: &str) -> bool {
+    let Some(rest) = left.checked_sub(line.chars().count()) else {
+        return false;
+    };
+    out.push_str(line);
+    *left = rest;
+    true
 }
 
 /// One element rendered as the agent-facing line: `e5 button "Sign in"`.
@@ -977,12 +920,9 @@ fn format_element(el: &PageElement) -> String {
 }
 
 pub fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        let mut t: String = s.chars().take(n).collect();
-        t.push('…');
-        t
+    match s.char_indices().nth(n) {
+        Some((end, _)) => format!("{}…", &s[..end]),
+        None => s.to_owned(),
     }
 }
 

@@ -142,7 +142,7 @@ pub async fn capture_vision(
             format!(
                 "((sig,frame)=>{{ {preamble} \
                  let doc=document;const iframes=[]; \
-                 for(const idx of frame){{const ifr=[...doc.querySelectorAll('iframe')][idx];if(!ifr)return null;iframes.push(ifr);try{{doc=ifr.contentDocument;if(!doc)return null;}}catch(e){{return null;}}}} \
+                 for(const idx of frame){{const ifr=deepAll(doc,'iframe')[idx];if(!ifr)return null;iframes.push(ifr);try{{doc=ifr.contentDocument;if(!doc)return null;}}catch(e){{return null;}}}} \
                  const all=deepAll(doc,sel);const fps=frame.join(',');const counts={{}};let el=null; \
                  for(const n of all){{const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;if(fps+'|'+r+'|'+nm+'|'+counts[key]===sig){{el=n;break;}}}} \
                  if(!el)return null; \
@@ -154,7 +154,7 @@ pub async fn capture_vision(
                  const b=el.getBoundingClientRect(); \
                  if(b.width<=0||b.height<=0)return null; \
                  let ox=0,oy=0; \
-                 for(const ifr of iframes){{const ir=ifr.getBoundingClientRect();const cs=getComputedStyle(ifr);ox+=ir.left+(parseFloat(cs.borderLeftWidth)||0);oy+=ir.top+(parseFloat(cs.borderTopWidth)||0);}} \
+                 for(const ifr of iframes){{const ir=ifr.getBoundingClientRect();const cs=getComputedStyle(ifr);ox+=ir.left+ifr.clientLeft+(parseFloat(cs.paddingLeft)||0);oy+=ir.top+ifr.clientTop+(parseFloat(cs.paddingTop)||0);}} \
                  const rx=b.x+ox+window.scrollX,ry=b.y+oy+window.scrollY; \
                  const x=Math.max(0,rx),y=Math.max(0,ry); \
                  const width=b.width-(x-rx),height=b.height-(y-ry); \
@@ -186,7 +186,7 @@ pub async fn capture_vision(
                  const b=el.getBoundingClientRect(); \
                  if(b.width<=0||b.height<=0)return null; \
                  let ox=0,oy=0; \
-                 for(const ifr of iframes){{const ir=ifr.getBoundingClientRect();const cs=getComputedStyle(ifr);ox+=ir.left+(parseFloat(cs.borderLeftWidth)||0);oy+=ir.top+(parseFloat(cs.borderTopWidth)||0);}} \
+                 for(const ifr of iframes){{const ir=ifr.getBoundingClientRect();const cs=getComputedStyle(ifr);ox+=ir.left+ifr.clientLeft+(parseFloat(cs.paddingLeft)||0);oy+=ir.top+ifr.clientTop+(parseFloat(cs.paddingTop)||0);}} \
                  const rx=b.x+ox+window.scrollX,ry=b.y+oy+window.scrollY; \
                  const x=Math.max(0,rx),y=Math.max(0,ry); \
                  const width=b.width-(x-rx),height=b.height-(y-ry); \

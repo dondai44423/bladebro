@@ -100,8 +100,7 @@ pub struct Tab {
     pub url: String,
     #[serde(default)]
     pub title: String,
-    /// True if a CDP session is attached (i.e. this is the tab
-    /// bladebro is currently driving).
+    /// Any attached CDP session, including DevTools or another client.
     #[serde(default)]
     pub attached: bool,
 }
@@ -291,23 +290,33 @@ pub async fn perform(cdp: &CdpSession, op: &StateOp) -> Result<String> {
 
         // ---- tabs ----
         StateOp::ListTabs => {
-            let res = cdp.send("Target.getTargets", None).await?;
+            // Other clients (including DevTools) may have sessions of
+            // their own. Only our page's target id marks the current tab.
+            let (mut res, current) = tokio::try_join!(
+                cdp.send("Target.getTargets", None),
+                cdp.send("Target.getTargetInfo", None),
+            )?;
+            let id = current
+                .pointer("/targetInfo/targetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    BladeError::Other("browser did not identify the current tab".into())
+                })?;
             let targets = res
-                .get("targetInfos")
-                .cloned()
+                .get_mut("targetInfos")
+                .and_then(Value::as_array_mut)
                 .ok_or_else(|| BladeError::Other("no targetInfos field".into()))?;
-            let all: Vec<Value> = serde_json::from_value(targets)?;
-            let tabs: Vec<Tab> = all
-                .into_iter()
-                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                .filter_map(|t| serde_json::from_value(t).ok())
-                .collect();
+            let tabs: Vec<Tab> = targets
+                .drain(..)
+                .filter(|t| t["type"] == "page")
+                .map(serde_json::from_value)
+                .collect::<std::result::Result<_, _>>()?;
             if tabs.is_empty() {
                 return Ok("(no tabs)".into());
             }
             let mut out = String::new();
             for tab in &tabs {
-                let marker = if tab.attached { "*" } else { " " };
+                let marker = if tab.target_id == id { "*" } else { " " };
                 out.push_str(&format!(
                     "{} {}  {}\n",
                     marker,

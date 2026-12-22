@@ -541,6 +541,50 @@ fn encodes_within(v: &Value, limit: usize) -> bool {
     serde_json::to_writer(Budget(limit), v).is_ok()
 }
 
+/// JavaScript strings may contain isolated UTF-16 surrogates, e.g. after
+/// slicing a label between the two halves of an emoji. Chrome escapes them
+/// in JSON. Dropping that reply makes a completed command appear to time out.
+/// Leave the normal decode allocation-free beyond serde's own work.
+fn decode_cdp(text: &str) -> serde_json::Result<CdpMessage> {
+    serde_json::from_str(text).or_else(|error| {
+        fn unit(s: &[u8]) -> Option<u16> {
+            let hex = s.strip_prefix(br"\u")?.get(..4)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+        }
+
+        let bytes = text.as_bytes();
+        let mut corrected = String::new();
+        let (mut start, mut i) = (0, 0);
+        while i < bytes.len() {
+            if bytes[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            match unit(&bytes[i..]) {
+                Some(0xd800..=0xdbff) if matches!(unit(&bytes[i + 6..]), Some(0xdc00..=0xdfff)) => {
+                    i += 12;
+                }
+                Some(0xd800..=0xdfff) => {
+                    corrected.push_str(&text[start..i]);
+                    corrected.push(char::REPLACEMENT_CHARACTER);
+                    i += 6;
+                    start = i;
+                }
+                // Consume the escape as a whole, including literal backslashes.
+                _ => i += 2,
+            }
+        }
+        if start == 0 {
+            return Err(error);
+        }
+        corrected.push_str(&text[start..]);
+        serde_json::from_str(&corrected)
+    })
+}
+
 /// Route one decoded JSON text frame: responses go to their pending caller,
 /// events fan out to the broadcast bus. Returns `false` when the pending map
 /// is poisoned and the reader should stop. Shared by the WS and pipe readers.
@@ -550,7 +594,7 @@ fn route_cdp_text(
     events_tx: &broadcast::Sender<CdpEvent>,
     detached: &DetachedSet,
 ) -> bool {
-    match serde_json::from_str::<CdpMessage>(text) {
+    match decode_cdp(text) {
         Ok(msg) => match msg.classify() {
             Some(CdpIncoming::Response { id, result, error }) => {
                 let outcome = match error {
@@ -647,6 +691,18 @@ impl std::fmt::Debug for CdpClient {
 
 #[cfg(test)]
 mod reliability_tests {
+    #[test]
+    fn isolated_utf16_units_do_not_lose_replies_or_change_literal_escapes() {
+        let reply = super::decode_cdp(
+            r#"{"id":42,"result":{"value":"é\ud83d\ude80\ud800!\\ud800\udc00\ud800\ud83d\ude80"}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.id, Some(42));
+        assert_eq!(reply.result.unwrap()["value"], "é🚀�!\\ud800��🚀");
+        assert!(super::decode_cdp(r#"{"id":1,"result":"\ud800\uxxxx"}"#).is_err());
+        assert!(super::decode_cdp(r#"{"id":1,"result":"\ud800""#).is_err());
+    }
+
     use super::*;
 
     #[tokio::test]

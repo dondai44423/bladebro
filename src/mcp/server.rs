@@ -47,6 +47,7 @@ pub use boot::run_pipe;
 pub use proto::handle_tools_call;
 pub(crate) use proto::{append_notices, json_response};
 pub use run::handle_run;
+pub(crate) use see::see_artifact;
 pub use see::{handle_see, handle_see_tool};
 pub use state::handle_state;
 pub(crate) use validate::{
@@ -61,12 +62,19 @@ pub use vision::handle_vision;
 /// `serve`, `act batch`, `run`, and the CLI daemon so dead-tab recovery
 /// triggers uniformly instead of wedging on a closed target.
 pub(crate) fn is_dead_tab_error(e: &crate::error::BladeError) -> bool {
-    let msg = e.to_string();
-    msg.contains("Target closed")
-        || msg.contains("No target with given id")
-        || msg.contains("Session closed")
-        || msg.contains("Target.detachedFromTarget")
-        || msg.contains("Session with given id not found")
+    // A page exception can say "Target closed" verbatim. And an unknown
+    // targetId on close/switch describes the requested tab, not our session.
+    let crate::error::BladeError::Cdp { message, .. } = e else {
+        return false;
+    };
+    [
+        "Target closed",
+        "Session closed",
+        "Target.detachedFromTarget",
+        "Session with given id not found",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
 }
 
 /// Default protocol version for legacy clients that don't negotiate.

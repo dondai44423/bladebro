@@ -8,12 +8,14 @@ import http.server
 import json
 import os
 import queue
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
 BINARY = os.environ.get('BLADEBRO', str(Path(__file__).resolve().parents[2] / 'target/release/bladebro'))
 OUT = Path(os.environ.get('POLISH_OUT', 'work/release463/polish.json'))
@@ -159,6 +161,69 @@ try:
                 text, error = call('see', dict(extract='forms', format='json'))
                 forms = json.loads(text) if not error else []
                 check('form extraction reaches shadow labels', any(f['fields'] and f['fields'][0]['label'] == 'Shadow name' for f in forms))
+                evaluate("""(async()=>{
+                  document.body.innerHTML = '<form method="post" action="/submit"><input name="action"><input name="method"><input name="elements"></form>'
+                    + '<svg><a href="/icon"><text>Icon</text></a></svg>'
+                    + '<select><option></option><option>Apple</option><option selected>Banana</option><option>Cherry</option></select>'
+                    + '<select id="longlist"></select><fieldset disabled><input placeholder="Disabled"></fieldset>'
+                    + '<label for="title">Outer label</label><section id="component"></section><input type="password">';
+                  const list=document.getElementById('longlist');
+                  for(let i=0;i<200;i++)list.add(new Option('Choice '+i, String(i)));
+                  list.selectedIndex=199;
+                  const root=document.getElementById('component').attachShadow({mode:'open'});
+                  root.innerHTML='<label for="title">Inner label</label><input id="title"><iframe></iframe>';
+                  const f=root.querySelector('iframe');
+                  await new Promise(resolve=>{f.onload=resolve;f.srcdoc='<button>Inside frame</button><p>First</p><p>Second</p>'});
+                  return true;
+                })()""")
+                text, error = call('see', dict(extract='forms', format='json'))
+                forms = json.loads(text) if not error else []
+                check('named controls cannot shadow form attributes', bool(forms) and forms[0]['method']=='post'
+                      and forms[0]['action']==origin+'/submit' and len(forms[0]['fields'])==3)
+                text, error = call('see', dict(extract='links', format='json'))
+                check('SVG href resolves against the document', not error and json.loads(text)[0]['href']==origin+'/icon')
+                text, error = call('see', dict(mode='model'))
+                check('select markers retain blank positions and distant selections', not error and '»Banana' in text and '»Choice 199' in text)
+                check('fieldset disability and shadow-local label', 'Inner label' in text and 'Outer label' not in text
+                      and re.search(r'Disabled.*\(disabled\)', text))
+                ref = re.search(r'(e\d+) button "Inside frame"', text)
+                check('model reaches same-origin frame inside a shadow root', ref)
+                if ref:
+                    text, error = call('see', dict(mode='content', scope=ref[1]))
+                    check('scoped Markdown uses the same frame order as capture', not error and text.strip()=='Inside frame')
+                    text, error = call('act', {'action':'eval','ref':ref[1],'js':'el.textContent'})
+                    check('element eval uses the same frame order as capture', not error and 'Inside frame' in text)
+                    _, error = call('vision', {'ref':ref[1]})
+                    check('element crop reaches a shadow-hosted frame', not error and any(
+                        c['type']=='image' for c in receipts[-1]['response']['result']['content']))
+                tpl = {'rows':{'container':'p', 'fields':{'body':''}}}
+                text, error = call('see', dict(extract='json',template=tpl,limit=1,format='json'))
+                payload = json.loads(text) if not error else {}
+                check('templates find nested frames and disclose row caps', payload.get('rows')==[{'body':'First'}]
+                      and payload['__blade_meta'].get('item_limit')==1 and payload['__blade_meta']['complete'] is False)
+                for fmt in ['text','json']:
+                    evaluate("document.querySelector('input[type=password]').value='masked-fixture-"+fmt+"'")
+                    text, error = call('see', dict(changes=True,format=fmt))
+                    check('password hidden in '+fmt+' changes', not error and 'masked-fixture' not in text and '••••' in text)
+                evaluate("""document.body.innerHTML='<section><p>Static recovery note</p><input type=password></section>';
+                    document.querySelector('input').value='masked-fixture-find'""")
+                text, error = call('see', dict(find='Static recovery note',format='json'))
+                check('nearby controls never echo password values', not error and 'masked-fixture' not in text
+                      and 'input' in str(json.loads(text).get('text_match',{}).get('nearby_actionables',[])))
+                evaluate("""document.body.innerHTML='<label for=a></label><input id=a value=first><input id=b value=second>';
+                    document.querySelector('label').textContent='a'.repeat(119)+'🍒';
+                    document.querySelector('#b').setAttribute('aria-label','a'.repeat(119)+'�')""")
+                model, error = call('see',dict(mode='model'))
+                refs = re.findall(r'(e\d+) textbox',model)
+                for index, expected in enumerate(['first','second']):
+                    value, failed = call('act',{'action':'eval','ref':refs[index],'js':'el.value'})
+                    check('Unicode label boundary addresses '+expected+' input', not error and not failed and expected in value)
+                evaluate("document.body.innerHTML='<p>Start🍒finish</p>'")
+                text, error = call('see', dict(mode='content', budget=6))
+                check('Markdown budget counts whole emoji', not error and text.startswith('Start🍒') and 'truncated' in text)
+                evaluate("document.body.innerHTML='<a href=/very/long/example/path>Go</a>'")
+                text, error = call('see', dict(mode='content', budget=15))
+                check('Markdown link truncation is explicit', not error and 'truncated' in text)
                 fresh()
                 evaluate("(()=>{document.body.innerHTML='';for(let i=0;i<60;i++){let a=document.createElement('a');a.href='/item/'+i;a.textContent='Item '+i;document.body.append(a)}})()")
                 text, error = call('see', dict(extract='links', format='json', limit=2))
@@ -168,6 +233,40 @@ try:
                 evaluate("(()=>{document.querySelectorAll=()=>{throw new Error('owned extraction failure')};Object.defineProperty(document,'childNodes',{get(){throw new Error('owned extraction failure')}})})()")
                 text, error = call('see', dict(extract='links', format='json'))
                 check('extraction JS failure never becomes an empty success', error and 'owned extraction failure' in text)
+                fresh()
+                model, _ = call('see', dict(mode='model'))
+                first_ref = re.search(r'(e\d+) textbox "Name"', model)[1]
+                tabs, _ = call('state', dict(op='tabs'))
+                original = re.search(r'^\* (\w+)',tabs,re.M)[1]
+                evaluate("history.pushState({},'', '/different-document')")
+                _, error = call('see', dict(mode='content',scope=first_ref))
+                check('scoped Markdown refuses a stale ref after route change', error)
+                text, error = call('state', dict(op='open-tab', url='about:blank'))
+                opened = re.search(r'switched to tab (\w+)',text)[1]
+                evaluate("document.body.innerHTML='<button>Other</button>'")
+                call('see', dict(mode='model'))
+                _, error = call('act', {'action':'eval','ref':first_ref,'js':'el.textContent'})
+                check('refs cannot silently cross tabs', error)
+                _, error = call('state',dict(op='close-tab',target_id='0'*32))
+                check('unknown close target surfaces an error', error)
+                text, error = call('run',dict(steps=[
+                    dict(action='eval',js="throw Error('Target closed')",optional=True),
+                    dict(action='eval',js='document.body.innerText')]))
+                tabs, _ = call('state',dict(op='tabs'))
+                check('a missing target and page exception cannot force a tab switch',
+                      not error and 'Other' in text and '* '+opened in tabs and len(tabs.splitlines())==3)
+                log = (Path(home)/'logs/chrome-last-launch.log').read_text()
+                port = re.search(r'ws://[^:]+:(\d+)',log)[1]
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/json/close/{opened}',timeout=4) as response:
+                    response.read()
+                for _ in range(40):
+                    time.sleep(.05)
+                    tabs, error = call('state',dict(op='tabs'))
+                    if not error and opened not in tabs:
+                        break
+                check('externally closing one tab preserves the other session', not error and original in tabs and opened not in tabs)
+                text, error = call('state',dict(op='switch-tab',target_id=original))
+                check('original page still usable after tab loss',not error and 'Polish fixture' in text)
                 fresh()
                 for tool, args in [
                     ('act', dict(action='navigate', url=origin + '/late?direct')),

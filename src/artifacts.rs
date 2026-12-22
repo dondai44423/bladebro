@@ -43,7 +43,7 @@ pub fn write_artifact_bytes(data: &[u8], ext: &str) -> Result<String> {
     crate::platform::secure_create_dir_all(&dir)
         .map_err(|e| crate::error::BladeError::Other(format!("artifact dir: {e}")))?;
     let path = write_in(&dir, data, ext)?;
-    rotate_artifacts(&dir);
+    rotate_artifacts(&dir, &path);
     Ok(path.display().to_string())
 }
 
@@ -89,71 +89,58 @@ fn claim_name(dir: &std::path::Path, ext: &str) -> Result<std::path::PathBuf> {
     }
 }
 
-/// Delete the oldest artifacts beyond MAX_ARTIFACTS or MAX_ARTIFACT_BYTES.
-/// Best-effort: any error is ignored (rotation is hygiene, not correctness).
-fn rotate_artifacts(dir: &std::path::Path) {
-    let mut files: Vec<_> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("blade-"))
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                let modified = meta.modified().ok()?;
-                Some((e.path(), modified, meta.len()))
-            })
-            .collect(),
-        Err(_) => return,
-    };
-    let mut total_bytes: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
-    if files.len() <= MAX_ARTIFACTS && total_bytes <= MAX_ARTIFACT_BYTES {
-        return;
-    }
-    // Oldest first.
-    files.sort_by_key(|(_, m, _)| *m);
-    let mut remaining = files.len();
-    for (path, _, sz) in &files {
-        if remaining <= MAX_ARTIFACTS && total_bytes <= MAX_ARTIFACT_BYTES {
-            break;
-        }
-        if std::fs::remove_file(path).is_ok() {
-            remaining = remaining.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(*sz);
-        }
-    }
+/// Rotation is best effort. A newly returned file is always usable, even
+/// with tied timestamps or a single download larger than the disk budget.
+fn rotate_artifacts(dir: &std::path::Path, keep: &std::path::Path) {
+    rotate(dir, keep, MAX_ARTIFACTS, MAX_ARTIFACT_BYTES, true);
 }
 
-/// Best-effort rotation for `~/.blade/downloads/`: keep at most 100 files and
-/// 512 MiB so long-lived sessions do not accumulate unbounded downloads.
 pub fn rotate_downloads(dir: &std::path::Path) {
-    const MAX_FILES: usize = 100;
-    const MAX_BYTES: u64 = 512 * 1024 * 1024;
-    let mut files: Vec<_> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd
-            .flatten()
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                if !meta.is_file() {
-                    return None;
-                }
-                let modified = meta.modified().ok()?;
-                Some((e.path(), modified, meta.len()))
-            })
-            .collect(),
-        Err(_) => return,
+    rotate_downloads_except(dir, std::path::Path::new(""));
+}
+
+pub(crate) fn rotate_downloads_except(dir: &std::path::Path, keep: &std::path::Path) {
+    rotate(dir, keep, 100, 512 * 1024 * 1024, false);
+}
+
+fn rotate(
+    dir: &std::path::Path,
+    keep: &std::path::Path,
+    max_files: usize,
+    max_bytes: u64,
+    artifacts: bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
-    let mut total_bytes: u64 = files.iter().map(|(_, _, sz)| *sz).sum();
-    if files.len() <= MAX_FILES && total_bytes <= MAX_BYTES {
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if (artifacts && !name.starts_with("blade-")) || name.ends_with(".crdownload") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            Some((e.path(), meta.modified().ok()?, meta.len()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, _, size)| size).sum();
+    let mut remaining = files.len();
+    if remaining <= max_files && total <= max_bytes {
         return;
     }
-    files.sort_by_key(|(_, m, _)| *m);
-    let mut remaining = files.len();
-    for (path, _, sz) in &files {
-        if remaining <= MAX_FILES && total_bytes <= MAX_BYTES {
+    files.sort_unstable_by_key(|(_, modified, _)| *modified);
+    for (path, _, size) in files {
+        if remaining <= max_files && total <= max_bytes {
             break;
         }
-        if std::fs::remove_file(path).is_ok() {
-            remaining = remaining.saturating_sub(1);
-            total_bytes = total_bytes.saturating_sub(*sz);
+        if path != keep && std::fs::remove_file(&path).is_ok() {
+            remaining -= 1;
+            total -= size;
         }
     }
 }
@@ -200,6 +187,21 @@ fn artifact_path(path: &str) -> Result<std::path::PathBuf> {
     Ok(canon)
 }
 
+/// Skip a known number of Unicode scalars. At least n bytes are needed
+/// for n scalars. Count the largest safe prefix in bulk and advance by
+/// the remaining difference, without decoding every preceding character.
+fn after_chars(mut text: &str, mut n: usize) -> &str {
+    while n > 0 {
+        let mut end = n;
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        n -= text[..end].chars().count();
+        text = &text[end..];
+    }
+    text
+}
+
 fn artifact_chunk(path: &str, offset: usize, limit: usize) -> Result<ArtifactChunk> {
     let canon = artifact_path(path)?;
     if std::fs::metadata(&canon)?.len() > MAX_TEXT_ARTIFACT_READ {
@@ -218,12 +220,14 @@ fn artifact_chunk(path: &str, offset: usize, limit: usize) -> Result<ArtifactChu
             "artifact grew beyond 64 MiB; read it with a file tool instead".into(),
         ));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| crate::error::BladeError::Other(format!("artifact is not UTF-8: {e}")))?;
     let total = text.chars().count();
-    let limit = limit.clamp(1, 200_000);
     let offset = offset.min(total);
-    let chunk: String = text.chars().skip(offset).take(limit).collect();
-    let next = offset + chunk.chars().count();
+    let next = (offset + limit.clamp(1, 200_000)).min(total);
+    let rest = after_chars(text, offset);
+    let end = after_chars(rest, next - offset);
+    let chunk = rest[..rest.len() - end.len()].to_owned();
     Ok(ArtifactChunk {
         canon,
         chunk,
@@ -277,16 +281,14 @@ pub fn read_artifact_json(path: &str, offset: usize, limit: usize) -> Result<Str
     .to_string())
 }
 
-/// Item-addressed JSON pages. Restrict via the same path/binary gate first.
-pub(crate) fn read_artifact_value(path: &str) -> Result<serde_json::Value> {
-    let canon = artifact_path(path)?;
-    if std::fs::metadata(&canon)?.len() > 32 * 1024 * 1024 {
+fn json_bytes(canon: &std::path::Path) -> Result<Vec<u8>> {
+    if std::fs::metadata(canon)?.len() > 32 * 1024 * 1024 {
         return Err(crate::error::BladeError::Other(
             "JSON item reads require <=32 MiB; use char paging or a file tool".into(),
         ));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(&canon)?
+    std::fs::File::open(canon)?
         .take(32 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > 32 * 1024 * 1024 {
@@ -294,58 +296,21 @@ pub(crate) fn read_artifact_value(path: &str) -> Result<serde_json::Value> {
             "artifact grew beyond 32 MiB".into(),
         ));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
+}
+
+pub(crate) fn read_artifact_value(path: &str) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&json_bytes(&artifact_path(path)?)?)?)
 }
 
 pub fn read_artifact_items(path: &str, offset: usize, limit: usize) -> Result<String> {
     let canon = artifact_path(path)?;
-    let value = read_artifact_value(path)?;
-    let rows = value
-        .as_array()
-        .or_else(|| value.get("items").and_then(|v| v.as_array()))
-        .or_else(|| value.get("data").and_then(|v| v.as_array()))
-        .or_else(|| value.pointer("/data/items").and_then(|v| v.as_array()))
-        .or_else(|| value.pointer("/data/pages").and_then(|v| v.as_array()))
-        .or_else(|| value.get("pages").and_then(|v| v.as_array()))
-        .or_else(|| {
-            // Single-list template extraction objects: `{"products":[...],"__blade_meta":{...}}`.
-            let obj = value.as_object()?;
-            let mut arrs = obj
-                .iter()
-                .filter(|(k, _)| !k.starts_with("__blade_"))
-                .filter_map(|(_, v)| v.as_array());
-            let first = arrs.next()?;
-            if arrs.next().is_none() {
-                Some(first)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            crate::error::BladeError::Other(
-                "items=true requires a JSON array, or an items/data/pages array; use char paging for other shapes"
-                    .into(),
-            )
-        })?;
-    let offset = offset.min(rows.len());
-    let mut end = offset;
-    let mut bytes = 0;
-    for row in rows.iter().skip(offset).take(limit.clamp(1, 500)) {
-        bytes += serde_json::to_vec(row)?.len();
-        if bytes > 200_000 {
-            if end == offset {
-                return Err(crate::error::BladeError::Other(
-                    "one item exceeds 200000 bytes; use char paging or a file tool".into(),
-                ));
-            }
-            break;
-        }
-        end += 1;
-    }
-    Ok(serde_json::json!({"path":canon.display().to_string(),"offset":offset,"next_offset":if end < rows.len(){Some(end)}else{None},"total_items":rows.len(),"items":rows[offset..end]}).to_string())
+    let bytes = json_bytes(&canon)?;
+    items::page(&canon, &bytes, offset, limit)
 }
 
-/// The artifact directory: `~/.blade/artifacts/`.
+mod items;
+
 pub fn artifact_dir() -> std::path::PathBuf {
     crate::platform::blade_dir().join("artifacts")
 }
@@ -353,6 +318,58 @@ pub fn artifact_dir() -> std::path::PathBuf {
 #[cfg(test)]
 mod artifact_tests {
     use super::*;
+
+    #[test]
+    fn rotation_keeps_the_returned_file_and_incomplete_downloads() {
+        let dir = std::env::temp_dir().join(format!("blade-rotation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("new.pdf");
+        let old = dir.join("old.pdf");
+        let partial = dir.join("working.crdownload");
+        for file in [&keep, &old, &partial] {
+            std::fs::write(file, b"larger than the test budget").unwrap();
+        }
+        rotate(&dir, &keep, 1, 10, false);
+        assert!(keep.exists() && partial.exists() && !old.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pages_preserve_unicode_offsets_and_exact_json_numbers() {
+        let text = "α🍒e\u{301}東京abc".repeat(2000);
+        for n in [0, 1, 2, 3, 4, 50, 6789, text.chars().count()] {
+            assert_eq!(
+                after_chars(&text, n),
+                text.chars().skip(n).collect::<String>()
+            );
+        }
+        let path = write_artifact(" [0, 1234567890123456789012345, \"a,b\", []]", "json").unwrap();
+        let page = read_artifact_items(&path, 1, 2).unwrap();
+        assert!(page.contains("1234567890123456789012345"), "{page}");
+        let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["next_offset"], 3);
+        assert_eq!(page["total_items"], 4);
+        let end: serde_json::Value =
+            serde_json::from_str(&read_artifact_items(&path, usize::MAX, 1).unwrap()).unwrap();
+        assert_eq!(end["offset"], 4);
+        assert!(end["next_offset"].is_null());
+    }
+
+    #[test]
+    fn row_byte_cap_does_not_drop_the_overflowing_item_or_hide_bad_json() {
+        let payload = format!("[1,\"{}\",3]", "a".repeat(199_998));
+        let path = write_artifact(&payload, "json").unwrap();
+        for offset in 0..2 {
+            let page: serde_json::Value =
+                serde_json::from_str(&read_artifact_items(&path, offset, 5).unwrap()).unwrap();
+            assert_eq!(page["next_offset"], offset + 1);
+            assert_eq!(page["total_items"], 3);
+        }
+        for invalid in [r#"{"a":[1],"b":[2]}"#, "[1,2,]", "[1] extra"] {
+            let file = write_artifact(invalid, "json").unwrap();
+            assert!(read_artifact_items(&file, 0, 1).is_err());
+        }
+    }
 
     /// Names are `blade-<pid>-<seq>` with the sequence restarting at 1 in
     /// every process. A reused pid (containers start at pid 1; pids wrap
@@ -417,6 +434,10 @@ mod artifact_tests {
     fn read_artifact_items_handles_nested_data_and_template_single_arrays() {
         let p_data_items =
             write_artifact(r#"{"data":{"items":[{"id":1},{"id":2}]}}"#, "json").unwrap();
+        assert_eq!(
+            read_artifact_value(&p_data_items).unwrap()["data"]["items"][0]["id"],
+            1
+        );
         let r1: serde_json::Value =
             serde_json::from_str(&read_artifact_items(&p_data_items, 0, 10).unwrap()).unwrap();
         assert_eq!(r1["total_items"], 2);

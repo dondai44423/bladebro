@@ -29,17 +29,15 @@ pub async fn handle_eval(
     js: &str,
     ref_id: &str,
     json_out: bool,
+    capture: Option<&mut String>,
 ) -> Result<String> {
     // Two-phase completion-value evaluation, no fragile heuristics:
     // 1. Expression wrapper (no eval at all): `return (<js>);` — covers
     //    single expressions AND IIFEs, works on CSP pages (no eval used),
     //    keeps every declaration scoped to this call.
-    // 2. Direct-eval wrapper: statements (`var x=5; x+7`) and statement
-    //    code get real console semantics via `return eval(<js literal>);`
-    //    — the last statement's value comes back. Attempted only when the
-    //    expression wrapper hit a parse-time SyntaxError, so code with
-    //    side effects never runs twice (parse errors happen before any
-    //    statement executes).
+    // 2. Statement wrapper: return the last statement's value, or run a
+    //    function body for a top-level return. Only fall through when a
+    //    fresh parse proves the previous wrapper could not run.
     // If the page's CSP blocks eval and the code isn't a plain expression,
     // the honest EvalError is surfaced with a hint.
     let wrappers = eval_wrappers(js);
@@ -127,35 +125,28 @@ pub async fn handle_eval(
             // statement fallback. `void` discards the inert function, so
             // neither user code nor a remote object survives this check.
             // compileScript requires Runtime.enable, which leaks automation.
-            //
-            // `eval("return ...")` also rejects top-level `return` at compile
-            // time (`Illegal return statement`) before executing any code, and
-            // CSP `unsafe-eval` blocks `eval()` before compilation — both can
-            // safely fall through to the trailing function-body wrapper.
-            if i + 1 < expressions.len() {
-                let class = exc.pointer("/exception/className").and_then(|v| v.as_str());
-                if class == Some("SyntaxError") {
-                    if msg.contains("Illegal return statement") {
-                        continue;
-                    }
-                    if let Ok(parsed) = page.cdp_ref().send_with_timeout(
-                        "Runtime.evaluate",
-                        Some(json!({"expression": format!("void function(){{return ({expression});}}"), "returnByValue": true})),
-                        std::time::Duration::from_secs(3),
-                    ).await {
-                        if parsed.pointer("/exceptionDetails/exception/className").and_then(|v| v.as_str())
-                            == Some("SyntaxError")
-                        {
-                            continue;
-                        }
-                    }
-                } else if msg.contains("EvalError") && msg.contains("unsafe-eval") {
+            // Never infer a parse failure from a page-controlled exception message.
+            let class = exc.pointer("/exception/className").and_then(|v| v.as_str());
+            if i + 1 < expressions.len() && class == Some("SyntaxError") {
+                let parsed = page.cdp_ref().send_with_timeout(
+                    "Runtime.evaluate",
+                    Some(json!({"expression": format!("void function(){{return ({expression});}}"), "returnByValue": true})),
+                    std::time::Duration::from_secs(3),
+                ).await?;
+                if parsed
+                    .pointer("/exceptionDetails/exception/className")
+                    .and_then(|v| v.as_str())
+                    == Some("SyntaxError")
+                {
                     continue;
                 }
             }
-            if msg.contains("EvalError") && msg.contains("unsafe-eval") {
+            if class == Some("EvalError")
+                && msg.contains("unsafe-eval")
+                && i + 1 == expressions.len()
+            {
                 return Err(BladeError::Other(
-                    "eval failed: page CSP blocks eval(). Use a plain expression or explicit `return` statements on this page.".into(),
+                    format!("eval failed: {}. If page CSP blocks eval(), use a plain expression or explicit return.", crate::platform::truncate_utf8(&msg, 200)),
                 ));
             }
             return Err(BladeError::Other(format!(
@@ -164,25 +155,40 @@ pub async fn handle_eval(
             )));
         }
 
-        let value = res.get("result").and_then(|r| r.get("value")).cloned();
-        let result = if let Some(ref v) = value {
-            if v.get("__blade_not_found").and_then(|b| b.as_bool()) == Some(true) {
-                return Err(BladeError::ElementNotFound(format!(
-                    "{ref_id} not found in live DOM"
-                )));
-            }
-            if !ref_id.is_empty() {
-                if v.get("__blade_undef").and_then(|b| b.as_bool()) == Some(true) {
-                    format_eval_undefined(json_out)?
-                } else if let Some(inner) = v.get("__blade_result") {
-                    format_eval_value(inner, json_out).await?
-                } else {
-                    format_eval_value(v, json_out).await?
+        let value = match res.pointer("/result/value") {
+            Some(v) if !ref_id.is_empty() => {
+                if v["__blade_not_found"] == true {
+                    return Err(BladeError::ElementNotFound(format!(
+                        "{ref_id} not found in live DOM"
+                    )));
                 }
+                (v["__blade_undef"] != true).then(|| v.get("__blade_result").unwrap_or(v))
+            }
+            value => value,
+        };
+        let result = if let Some(v) = value {
+            if let Some(saved) = capture {
+                *saved = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+            }
+            format_eval_value(v, json_out).await?
+        } else if let Some(raw) = res
+            .pointer("/result/unserializableValue")
+            .and_then(|v| v.as_str())
+        {
+            // BigInt, NaN and infinities are values, not JavaScript undefined.
+            if let Some(saved) = capture {
+                saved.push_str(raw);
+            }
+            if json_out {
+                json!({"data":raw,"note":"JavaScript numeric literal preserved as text for JSON"})
+                    .to_string()
             } else {
-                format_eval_value(v, json_out).await?
+                format!("result: {raw}")
             }
         } else {
+            if let Some(saved) = capture {
+                saved.push_str(if json_out { "null" } else { "undefined" });
+            }
             format_eval_undefined(json_out)?
         };
 
@@ -229,22 +235,29 @@ pub async fn handle_eval(
     unreachable!("at least one expression candidate is always provided");
 }
 
-/// Expression wrapper, optional top-level `await` wrappers, direct-eval
-/// fallback, and (for scripts with explicit `return`) a function-body fallback
-/// (see handle_eval). Fallbacks run only after a parse/compile-time error or
-/// CSP `unsafe-eval` block, so side effects never run twice.
+/// Keep real statement completion values even when "return" appears in a
+/// nested function or string. Select the grammar before running statements.
 fn eval_wrappers(js: &str) -> Vec<String> {
-    let mut out = vec![format!("(function(){{ return ({js}); }})()")];
-    if js.contains("await") {
-        out.push(format!("(async function(){{ return ({js}); }})()"));
-        out.push(format!("(async function(){{ {js} }})()"));
+    let mut out = vec![format!("(function(){{ return ({js}\n); }})()")];
+    let may_await = js.contains("await");
+    if may_await {
+        out.push(format!("(async function(){{ return ({js}\n); }})()"));
     }
-    out.push(format!(
-        "(function(){{ return eval({}); }})()",
-        serde_json::to_string(js).unwrap_or_else(|_| "\"\"".into())
-    ));
-    if js.contains("return") && !js.contains("await") {
-        out.push(format!("(function(){{ {js} }})()"));
+    let source = json!(js);
+    let direct = format!("(function(){{ return eval({source}); }})()");
+    if js.contains("return") || may_await {
+        let probe = include_str!("js/eval_script.js").trim();
+        let prefix = if may_await { "async " } else { "" };
+        out.push(format!(
+            "({probe}({source}) ? {direct} : ({prefix}function(){{ {js}\n}})())"
+        ));
+        // A local binding named "await" can be valid script syntax but
+        // invalid in the async wrapper. Preserve direct eval for that case.
+        if may_await {
+            out.push(direct);
+        }
+    } else {
+        out.push(direct);
     }
     out
 }
@@ -261,7 +274,7 @@ fn ref_eval_expressions(candidates: &[&str], sig: &str, frame: &[usize]) -> Resu
     // Then invoke the user's JS with `el` in scope.
     let head = "((sig,frame)=>{ ".to_string()
         + &crate::page::perception::JS_PREAMBLE
-        + "let doc=document;for(const idx of frame){const ifr=[...doc.querySelectorAll('iframe')][idx];if(!ifr)return{__blade_not_found:true};try{doc=ifr.contentDocument;if(!doc)return{__blade_not_found:true};}catch(e){return{__blade_not_found:true};}}"
+        + "let doc=document;for(const idx of frame){const ifr=deepAll(doc,'iframe')[idx];if(!ifr)return{__blade_not_found:true};try{doc=ifr.contentDocument;if(!doc)return{__blade_not_found:true};}catch(e){return{__blade_not_found:true};}}"
         + "const all=deepAll(doc,sel);const fps=frame.join(',');const counts={};let el=null;"
         + "for(const n of all){const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;const s=fps+'|'+r+'|'+nm+'|'+counts[key];if(s===sig){el=n;break}}"
         + "if(!el)return{__blade_not_found:true};"
@@ -546,7 +559,7 @@ mod eval_contract_tests {
         assert!(async_w[1].contains("async function"));
         assert!(async_w[2].contains("async function"));
         let ret_w = super::eval_wrappers("const x = 2; return x * 3;");
-        assert_eq!(ret_w.len(), 3);
-        assert_eq!(ret_w[2], "(function(){ const x = 2; return x * 3; })()");
+        assert_eq!(ret_w.len(), 2);
+        assert!(ret_w[1].contains("const x = 2; return x * 3;"));
     }
 }

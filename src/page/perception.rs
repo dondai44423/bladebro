@@ -130,7 +130,7 @@ pub struct RawElement {
 /// text), so `act select` is a choice, not a guess.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct SelectOptions {
-    /// Index of the currently selected option (-1 = none).
+    /// Position of the selected option within the captured items (-1 = none).
     #[serde(default)]
     pub sel: i64,
     /// Total option count on the live element (may exceed `items.len()` when
@@ -367,6 +367,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // previous page's refs.
         + "if(!d.body)return{url:location.href,title:d.title||'',readyState:d.readyState,muts:0,elements:[]};"
         + &JS_PREAMBLE
+        + include_str!("js/select_options.js")
         + "const out=[];"
         // Viewport culling (V25c): only capture elements in or near the
         // viewport. An agent can only click what it can see; off-screen
@@ -390,7 +391,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // are culled to in-viewport elements. The frame prefix keeps sigs
         // unique across frames and matches find_by_sig.
         + "const fps=fp.join(',');"
-        + "const all=deepAll(doc,sel);"
+        + "const ifs=[];const all=deepAll(doc,sel,ifs);"
         + "var pendN=0;"
         + "const counts={};"
         + "for(let i=0;i<all.length;i++){"
@@ -414,8 +415,8 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "if(!vis(n,rect)){"
         + "if(pendN<5&&r==='textbox'){try{var _pd='';try{_pd=getComputedStyle(n).display;}catch(_e){}"
         + "if(_pd===''){var _anc=n,_ab=null;for(var _ai=0;_ai<8&&_anc;_ai++){var _ar=null;try{_ar=_anc.getBoundingClientRect();}catch(_e2){}if(_ar&&_ar.width>0&&_ar.height>0){_ab=_ar;break;}_anc=_anc.parentElement||(_anc.getRootNode&&_anc.getRootNode().host)||null;}"
-        + "if(_ab){var _ayp=_ab.y+oy;if(_ayp+_ab.height>=-VM&&_ayp<=VH+VM){var _pnm=snm||(n.tagName==='INPUT'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');if(_pnm){"
-        + "var _pkids=n.children&&n.children.length?Array.from(n.children).slice(0,3).map(function(c){return c.tagName.toLowerCase();}).join(','):'';"
+        + "if(_ab){var _ayp=_ab.y+oy;if(_ayp+_ab.height>=-VM&&_ayp<=VH+VM){var _pnm=snm||(n.tagName==='INPUT'&&n.type!=='password'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');if(_pnm){"
+        + "var _pkids=n.children&&n.children.length?Array.prototype.slice.call(n.children,0,3).map(function(c){return c.tagName.toLowerCase();}).join(','):'';"
         + "var _pcst=(n.type||'')+','+(n.name||'')+','+(n.getAttribute('data-testid')||'');"
         + "var _pfp=fnv(nc(n)+','+n.tagName.toLowerCase()+','+_pkids+'|'+_pcst);pendN++;"
         + "out.push({tag:n.tagName.toLowerCase(),role:r,name:_pnm,type:n.type||null,value:null,disabled:false,checked:null,href:null,placeholder:n.placeholder||null,required:false,haspopup:false,landmark:landmarkOf(n),box:[Math.round(_ab.x+ox)||0,Math.round(_ab.y+oy)||0,Math.round(_ab.width)||0,Math.round(_ab.height)||0],sig:fps+'|'+r+'|'+snm+'|'+rank,fingerprint:_pfp,shadow:n.getRootNode()!==doc,frame:fp,ctx:ctxOf(n),pending:true});"
@@ -423,16 +424,16 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "continue;}"
         // Avoid calling name(n,true) twice: snm is already computed with includeValue=false,
         // and includeValue only activates when snm is empty on an <input>.
-        + "const nm=snm||(n.tagName==='INPUT'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');"
+        + "const nm=snm||(n.tagName==='INPUT'&&n.type!=='password'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');"
         + "const lpc=lp(n)||n;"
         + "const _ac=lpc.getAttribute&&lpc.getAttribute('aria-checked');"
         + "const _chk=(r==='checkbox'||r==='radio'||r==='switch')?(_ac!=null?_ac==='true':!!lpc.checked):null;"
-        + "const _dis=!!lpc.disabled||(lpc.getAttribute&&lpc.getAttribute('aria-disabled')==='true')||(n.getAttribute&&n.getAttribute('aria-disabled')==='true');"
+        + "const _dis=!!lpc.disabled||!!(lpc.matches&&lpc.matches(':disabled'))||(lpc.getAttribute&&lpc.getAttribute('aria-disabled')==='true')||(n.getAttribute&&n.getAttribute('aria-disabled')==='true');"
         // Structural identity fingerprint (D48): hash of ancestor chain +
         // tag + first children + identity attrs. Survives re-renders that
         // keep structure but change text/class values (React, Vue, Angular).
         // Computed here (in JS) so we don't serialize ancestor chains.
-        + "const _kids=n.children&&n.children.length?Array.from(n.children).slice(0,3).map(c=>c.tagName.toLowerCase()).join(','):'';"
+        + "const _kids=n.children&&n.children.length?Array.prototype.slice.call(n.children,0,3).map(c=>c.tagName.toLowerCase()).join(','):'';"
         + "const _cust=(n.type||'')+','+(n.name||'')+','+(n.getAttribute('data-testid')||'');"
         + "const _fp=fnv(nc(n)+','+n.tagName.toLowerCase()+','+_kids+'|'+_cust);"
         + "out.push({tag:n.tagName.toLowerCase(),role:r,name:nm,type:n.type||null,"
@@ -446,7 +447,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // Non-string `.href` resolves the attribute against the element's
         // base URL, exactly as an HTML anchor's `.href` does.
         + "href:(function(){var h=n.getAttribute&&n.getAttribute('href');if(h==null)return null;if(h.charAt(0)==='#')return h;if(typeof n.href==='string')return n.href||null;try{return new URL(h,n.baseURI).href;}catch(_e){return h||null;}})(),placeholder:n.placeholder||null,"
-        + "options:n.tagName==='SELECT'?{sel:n.selectedIndex,total:n.options.length,items:[...n.options].slice(0,80).map(o=>[(o.label||o.text||'').trim().replace(/\\s+/g,' ').split('|').join('¦').slice(0,60),(o.value||'').split('|').join('¦').slice(0,40)]).filter(p=>p[0]||p[1])}:null,"
+        + "options:n.tagName==='SELECT'?selectOptions(n):null,"
         + "required:!!n.required||n.getAttribute('aria-required')==='true',"
         + "haspopup:!!n.getAttribute('aria-haspopup'),"
         + "landmark:landmarkOf(n),"
@@ -456,11 +457,11 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "shadow:n.getRootNode()!==doc,"
         + "frame:fp,ctx:ctxOf(n),pending:false});"
         + "}"
-        + "const ifs=deepAll(doc,'iframe');"
         + "for(let i=0;i<ifs.length;i++){"
         + "try{const fdoc=ifs[i].contentDocument;if(fdoc&&fdoc.body){"
         + "const ir=ifs[i].getBoundingClientRect();"
-        + "cap(fdoc,[...fp,i],ox+ir.x,oy+ir.y);"
+        + "if(!vis(ifs[i],ir))continue;const style=getComputedStyle(ifs[i]);"
+        + "cap(fdoc,[...fp,i],ox+ir.x+(ifs[i].clientLeft||0)+(parseFloat(style.paddingLeft)||0),oy+ir.y+(ifs[i].clientTop||0)+(parseFloat(style.paddingTop)||0));"
         + "}}catch(e){}}"
         + "}"
         + "cap(d,[],0,0);"

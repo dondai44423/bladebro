@@ -59,12 +59,13 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(ROOT, "..", ".."))
-HOME = os.environ.get("QOL_PROBE_HOME", "/tmp/qol_probe_home")
+HOME = None
 PORT = int(os.environ.get("QOL_PROBE_PORT", "8794"))
 BINARY = os.environ.get("BLADEBRO", os.path.join(REPO, "target", "release", "bladebro"))
 URL = f"http://127.0.0.1:{PORT}/editor.html"
@@ -131,12 +132,119 @@ def norm(s):
     return " ".join(str(s).split())
 
 
+def check_controls():
+    # Check live effects and the event sequence, not just the final verdict.
+    ev("byId('append-text').focus(); byId('append-text').select(); true")
+    rc, out = cli_rc("act", "type", "--selector", "#append-text", "add", "--append")
+    check("append bypasses prior selection without clearing or retyping",
+          rc == 0 and "appended" in out and ev("appendLog") == ["starta", "startad", "startadd"],
+          first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#tab-text", "aa\tbb")
+    check("literal tab remains in the textarea",
+          rc == 0 and ev("[byId('tab-text').value, byId('other').value]") == ["aa\tbb", ""],
+          first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#editable", "New name")
+    check("unlabeled editor survives a name change while replacing text",
+          rc == 0 and ev("byId('editable').textContent") == "New name", first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#amount", "--text", "-100")
+    check("a dropped minus sign is a failed edit",
+          rc != 0 and "mismatch" in out and ev("byId('amount').value") == "100", first_line(out))
+    for target in ("move", "jump"):
+        rc, out = cli_rc("act", "type", "--selector", "#" + target, "abc")
+        check("focus handoff stops typing #" + target,
+              rc != 0 and "focus" in out and ev("byId('other').value") == "", first_line(out))
+    rc, out = cli_rc("act", "clear", "--selector", "#divert-clear")
+    check("a removed input cannot send Backspace to a sibling editor",
+          rc != 0 and "focus" in out and ev("byId('editable').textContent") == "New name", first_line(out))
+    rc, out = cli_rc("act", "clear", "--selector", "#immutable")
+    check("readonly input cannot be cleared",
+          rc != 0 and "readonly" in out and ev("byId('immutable').value") == "keep", first_line(out))
+    ev("byId('immutable').blur(); true")
+    rc, out = cli_rc("act", "type", "--selector", "#inert", "abc")
+    check("inert input gets no setter fallback",
+          rc != 0 and "focus" in out and ev("byId('inert').value") == "", first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#limited", "a🌍")
+    check("maxlength counts UTF-16 units before clearing",
+          rc != 0 and "maxlength" in out and ev("byId('limited').value") == "xy", first_line(out))
+    rc, out = cli_rc("act", "clear", "--selector", "#drop")
+    check("a disappeared control is not verified empty",
+          rc != 0 and "unverified" in out and ev("!byId('drop')") is True, first_line(out))
+    rc, out = cli_rc("act", "check", "--selector", "#toggle")
+    check("a vanished checkbox reports one click with unverified state",
+          rc != 0 and "unverified" in out and ev("toggleClicks") == 1, first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#date", "2025-02-30")
+    check("invalid native date leaves existing value intact",
+          rc != 0 and ev("byId('date').value") == "2025-03-01", first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#date", "2024-02-29")
+    check("valid leap day accepted",
+          rc == 0 and ev("byId('date').value") == "2024-02-29", first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#pw", "fixture-value")
+    check("automatic password receipt hides text",
+          rc == 0 and "fixture-value" not in out and ev("byId('pw').value === 'fixture-value'") is True)
+    rc, out = cli_rc("act", "click", "--selector", "#no-click")
+    check("a disabled fieldset blocks button clicks", rc != 0 and "disabled" in out, first_line(out))
+    rc, out = cli_rc("act", "select", "--selector", "#pick", "Lose")
+    check("delayed select rejection is reported",
+          rc != 0 and "reverted" in out and ev("byId('pick').value") == "Keep", first_line(out))
+    rc, out = cli_rc("act", "type", "--selector", "#nested", "new")
+    check("type inside a shadow-hosted iframe",
+          rc == 0 and ev("byId('frame-host').shadowRoot.querySelector('iframe').contentDocument.getElementById('nested').value") == "new",
+          first_line(out))
+    with tempfile.TemporaryDirectory() as folder:
+        paths = [os.path.join(folder, filename) for filename in ("first.txt", "last.txt")]
+        for path in paths:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("fixture")
+        rc, out = cli_rc("act", "upload", "--selector", "#no-upload", "--paths", paths[0])
+        check("a disabled fieldset blocks uploads",
+              rc != 0 and "disabled" in out and ev("byId('no-upload').files.length") == 0, first_line(out))
+        rc, out = cli_rc("act", "upload", "--selector", "#files", "--paths", json.dumps(paths))
+        check("two files delivered in order",
+              rc == 0 and "unverified" not in out and
+              ev("Array.from(byId('files').files, f => f.name)") == ["first.txt", "last.txt"], first_line(out))
+        ev("byId('files').value=''; byId('files').onchange=e=>{let d=new DataTransfer(); d.items.add(e.target.files[0]); e.target.files=d.files}; true")
+        rc, out = cli_rc("act", "upload", "--selector", "#files", "--paths", json.dumps(paths))
+        check("partial upload reports the actual count",
+              "1 of 2" in out and ev("byId('files').files.length") == 1, first_line(out))
+
+
+def check_control_navigation():
+    # An onchange handler can replace the document, destroying the original
+    # CDP handle before the browser answers the readback.
+    ev("""document.body.innerHTML='<select id=pick aria-label=Jump><option>stay</option><option>go</option></select>';
+          document.getElementById('pick').onchange=()=>location.href='about:blank?selected';true""")
+    rc, out = cli_rc("act", "select", "--selector", "#pick", "go")
+    check("a selection can navigate away from its form",
+          rc == 0 and "navigated" in out and "unverified" in out and
+          ev("location.href") == "about:blank?selected", first_line(out))
+    ev("""document.body.innerHTML='<input id=files type=file aria-label=Files>';
+          document.getElementById('files').onchange=()=>location.href='about:blank?uploaded';true""")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "note.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("fixture")
+        rc, out = cli_rc("act", "upload", "--selector", "#files", "--paths", path)
+        check("upload navigation never reports a dead browser handle as failure",
+              rc == 0 and "navigated" in out and ev("location.href") == "about:blank?uploaded",
+              first_line(out))
+
+
 def main():
+    global HOME
+    base = os.environ.get("QOL_PROBE_HOME")
+    if base:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="blade-qol-", dir=base or None) as home:
+        HOME = home
+        return run_fixture()
+
+
+def run_fixture():
     if not os.path.exists(BINARY):
         print(f"binary not found: {BINARY}")
         return 2
     server = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(PORT), "--directory", ROOT],
+        [sys.executable, "-m", "http.server", str(PORT), "--bind", "127.0.0.1", "--directory", ROOT],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
@@ -148,10 +256,13 @@ def main():
                 time.sleep(0.1)
 
         # S0: fresh page + fresh state
-        cli("stop")
-        subprocess.run(["rm", "-rf", HOME], check=False)
         nav = cli("nav", URL)
         check("nav lands on the fixture", "outcome: navigated" in nav, first_line(nav))
+        # Keep this the first input. In a fresh Chrome tab deferred focus
+        # events can change the active element on the very first key.
+        rc, out = cli_rc("act", "type", "--selector", "#redirect", "abc")
+        check("a sibling rich editor never receives a redirected first key",
+              rc != 0 and "focus" in out and ev("byId('editable').textContent") == "Old name", first_line(out))
         facade = see_ref("Join the conversation")
         check("wrapper ref exposed in the model", bool(facade), "no 'Join the conversation' textbox")
 
@@ -245,6 +356,8 @@ def main():
                       actual == sample and "readback mismatch" not in out, repr(actual))
                 check("Unicode native input " + target + " " + sample,
                       "true" in trusted and "false" not in trusted, trusted)
+
+        check_controls()
 
         # S9: fill as a BATCH step (the schema used to reject it outright).
         out = cli("act", "batch", '[{"action":"fill","fields":[{"label":"Plain text input","text":"batch-fill"}]}]')
@@ -592,6 +705,7 @@ def main():
         out = cli("see", "content")
         check("whole-page product fast path still extracts price",
               "Whole page product title" in out and "$125.00" in out, first_line(out))
+        check_control_navigation()
     finally:
         try:
             cli("stop", timeout=30)

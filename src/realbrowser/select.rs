@@ -267,20 +267,16 @@ pub(super) fn pick_recency_index(values: &[u64]) -> Option<usize> {
     best.map(|(i, _)| i)
 }
 
-/// Drift decision shared by the long-lived surfaces (daemon + MCP): a LIVE
-/// session (`session_live` — a page attached, owned or not) whose lane or
-/// launch inputs changed since its launch must be switched at the next
-/// action. Attach sessions have no owned browser but are still driven by
-/// bladebro — `rb off` must detach them, not keep steering the user's browser.
-/// Settled sessions (nothing changed) and sessions with no live page are
-/// exempt, so agent-lane sessions never pay a pointless relaunch.
+/// MCP and the daemon must honor lane or settings changes before recovering
+/// a closed tab. A session exists while either the browser or the page is
+/// retained. Even a detached page can still open tabs on the old endpoint.
 pub fn session_drifted(
-    session_live: bool,
+    session_present: bool,
     lane_switched: bool,
     fingerprint: u64,
     launched: u64,
 ) -> bool {
-    session_live && (lane_switched || fingerprint != launched)
+    session_present && (lane_switched || fingerprint != launched)
 }
 
 /// Resolve `auto`: attach when a live debug endpoint already exists on the
@@ -288,20 +284,8 @@ pub fn session_drifted(
 /// owned), else clone. Profile mode is never picked silently — it needs the
 /// user's browser closed, so it stays an explicit choice.
 pub fn effective_mode(cfg: &Config, user_data_root: &Path) -> Mode {
-    match cfg.mode {
-        Mode::Auto => {
-            // SECURITY & RELIABILITY: `Auto` must not attach on a dead flag
-            // file — `devtools_port_live` requires both a live browser of this
-            // user (Linux) and a reachable loopback port (all OSes) so stale
-            // DevToolsActivePort files fall back cleanly to Clone.
-            if devtools_port_live(user_data_root).is_some() {
-                Mode::Attach
-            } else {
-                Mode::Clone
-            }
-        }
-        m => m,
-    }
+    cfg.mode
+        .resolve(cfg.mode == Mode::Auto && devtools_address_live(user_data_root).is_some())
 }
 
 /// Import unless the clone already holds the selected profile's user-data

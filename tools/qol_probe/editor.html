@@ -42,8 +42,50 @@
     models React/Lexical remounts that churn refs</div>
 </section>
 
+<section id="control-tests">
+  <h2>4. Editing and live readback</h2>
+  <input id="append-text" aria-label="Append target" value="start">
+  <textarea id="tab-text" aria-label="Tab target"></textarea>
+  <input id="jump" aria-label="Leave on input">
+  <input id="redirect" aria-label="Leave on focus">
+  <div id="editable" contenteditable="true">Old name</div>
+  <input id="amount" aria-label="Signed amount">
+  <input id="move" aria-label="Leave on clear" value="original">
+  <input id="other" aria-label="Other input">
+  <input id="immutable" aria-label="Locked" value="keep" readonly>
+  <input id="inert" aria-label="Inert" inert>
+  <input id="limited" aria-label="Length" value="xy" maxlength="2">
+  <input id="drop" aria-label="Remove on clear" value="gone">
+  <input id="divert-clear" aria-label="Move on removal" value="gone">
+  <input id="toggle" aria-label="Remove on click" type="checkbox">
+  <input id="date" aria-label="When" type="date" value="2025-03-01">
+  <input id="pw" aria-label="Password" type="password">
+  <fieldset disabled>
+    <button id="no-click">Unavailable</button>
+    <input id="no-upload" aria-label="Unavailable upload" type="file">
+  </fieldset>
+  <input id="files" aria-label="Several files" type="file" multiple>
+  <select id="pick" aria-label="Reverting selection"><option>Keep</option><option>Lose</option></select>
+  <div id="frame-host"></div>
+</section>
+
 <script>
 "use strict";
+const byId = id => document.getElementById(id);
+window.appendLog = [];
+byId('append-text').oninput = e => appendLog.push(e.target.value);
+byId('amount').oninput = e => e.target.value = e.target.value.replace(/-/g, '');
+byId('move').oninput = e => { if (!e.target.value) byId('other').focus(); };
+byId('jump').oninput = () => byId('other').focus();
+byId('redirect').onfocus = () => byId('editable').focus();
+byId('drop').oninput = e => e.target.remove();
+byId('divert-clear').oninput = e => { e.target.remove(); byId('editable').focus(); };
+window.toggleClicks = 0;
+byId('toggle').onclick = e => { toggleClicks++; e.target.remove(); };
+byId('pick').onchange = e => setTimeout(() => e.target.selectedIndex = 0, 30);
+byId('frame-host').attachShadow({mode: 'open'}).innerHTML =
+  `<iframe srcdoc="<input aria-label='In frame' id='nested' value='old'>"></iframe>`;
+
 // Framework-editor contract modeled by this fixture (observed in the wild,
 // e.g. Lexical/Slate composers): programmatic document edits are ignored.
 // execCommand returns false and changes nothing; trusted keyboard input is

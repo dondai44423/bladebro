@@ -1,17 +1,21 @@
-// Upload readback (action/upload.rs), called on the file input right after
-// DOM.setFileInputFiles. Any path string yields a File; only a read proves
-// the browser can open it: a path outside a sandbox's view gives an empty
-// File (size 0) whose read fails with NotFoundError. One byte is enough for
-// a non-empty file; an empty one is read whole.
-async function uploadReadback() {
-    var files = this.files;
-    var f = files && files[0];
-    if (!f) return {count: files ? files.length : 0};
-    var read = 'ok';
-    try {
-        await (f.size > 0 ? f.slice(0, 1) : f).arrayBuffer();
-    } catch (e) {
-        read = (e && e.name) || 'error';
+// Check every file in input order. Probe only one byte per file and bound
+// concurrent reads even when an agent supplies a large set of paths.
+async function uploadReadback(expected) {
+    const files = this.files;
+    if (!files || files.length !== expected) return {count: files?.length || 0};
+    const snapshot = Array.from(files);
+    const items = [];
+    for (let i = 0; i < snapshot.length; i += 8) {
+        const chunk = await Promise.all(snapshot.slice(i, i + 8).map(async f => {
+            let read = 'ok';
+            try {
+                await (f.size ? f.slice(0, 1) : f).arrayBuffer();
+            } catch (e) {
+                read = e?.name || 'error';
+            }
+            return {name: f.name, size: f.size, read};
+        }));
+        items.push(...chunk);
     }
-    return {count: files.length, name: f.name, size: f.size, read: read};
+    return {count: items.length, items};
 }

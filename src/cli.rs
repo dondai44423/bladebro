@@ -9,8 +9,7 @@
 //! - **Daemon**: `bladebro daemon` starts a persistent Chrome session.
 //!   Subsequent `bladebro` commands connect to it via Unix socket.
 //!   Same lifecycle as MCP (self-healing, idle timeout, reaper).
-//! - **One-shot**: if no daemon is running, each command launches Chrome,
-//!   runs, and exits.
+//! - **One-shot**: `--no-daemon`, or Windows, runs one command per process.
 //!
 //! Agent contract (v3.9.7):
 //! - `bladebro help [--json]` is the single self-teaching surface: the JSON
@@ -277,7 +276,7 @@ pub async fn dispatch(
 /// interpolated the exe path into single quotes — an install path
 /// containing a quote broke out of the quoting.
 #[cfg(unix)]
-fn auto_start_daemon() -> Result<()> {
+fn auto_start_daemon() -> Result<std::process::Child> {
     let exe = std::env::current_exe()
         .map_err(|e| BladeError::Other(format!("cannot find bladebro binary: {e}")))?;
     use std::os::unix::process::CommandExt;
@@ -297,8 +296,7 @@ fn auto_start_daemon() -> Result<()> {
         });
     }
     cmd.spawn()
-        .map_err(|e| BladeError::Other(format!("failed to start daemon: {e}")))?;
-    Ok(())
+        .map_err(|e| BladeError::Other(format!("failed to start daemon: {e}")))
 }
 
 /// Ignore SIGHUP — the daemon must survive the parent CLI exiting.
@@ -335,28 +333,6 @@ fn daemon_running() -> bool {
     }
 }
 
-/// How a daemon call failed. The split decides what the CLI may do next, so
-/// it comes from WHERE the call failed — never from error text: a live
-/// daemon's reply can quote any OS error ("failed to launch Chrome: No such
-/// file or directory"), and reading that as "daemon dead" used to unlink
-/// the live daemon's socket and orphan it.
-#[cfg(unix)]
-enum DaemonCallError {
-    /// The connect failed: nothing accepted the request, so it was never
-    /// delivered. Starting a daemon (or running elsewhere) is safe.
-    Unreachable(std::io::Error),
-    /// The daemon was reached. It may have run — or still be running — the
-    /// command: never restart it or run the command again.
-    Failed(BladeError),
-}
-
-#[cfg(unix)]
-impl From<BladeError> for DaemonCallError {
-    fn from(e: BladeError) -> Self {
-        DaemonCallError::Failed(e)
-    }
-}
-
 /// The framed request line for one tool call, checked against the daemon's
 /// request limit BEFORE any daemon is reached or started. The daemon drops
 /// an oversized request mid-read, which surfaced here as a bare "I/O error:
@@ -377,16 +353,70 @@ fn daemon_request_line(tool: &str, args: &Value) -> Result<String> {
     Ok(req)
 }
 
-/// Send a tool call (a [`daemon_request_line`]) to the daemon over Unix socket.
-///
-/// Hardening: the read has a timeout (`BLADE_CMD_TIMEOUT` seconds, default
-/// 300). Before this, a wedged daemon left the client blocking forever —
-/// an agent's shell call hung until its harness killed it, with no output
-/// and no way to tell "still working" from "dead".
+/// Connect once for warm commands. On a cold start retry only the connect,
+/// never a request: once written, a mutation may already have landed.
 #[cfg(unix)]
-fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+async fn connect_daemon() -> Result<tokio::net::UnixStream> {
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    let path = socket_path();
+    std::os::unix::net::SocketAddr::from_pathname(&path).map_err(|e| {
+        BladeError::Other(format!(
+            "invalid daemon socket path {}: {e} — choose a shorter BLADE_HOME or use --no-daemon",
+            path.display()
+        ))
+    })?;
+    if let Some(parent) = path.parent() {
+        crate::platform::secure_create_dir_all(parent)?;
+    }
+    if !socket_dir_trusted_at(&path) {
+        return Err(BladeError::Other(format!(
+            "refusing the daemon channel at {} — check BLADE_HOME ownership and permissions",
+            path.display()
+        )));
+    }
+    let mut child: Option<std::process::Child> = None;
+    let started = std::time::Instant::now();
+    let mut delay = Duration::from_millis(2);
+    loop {
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => {
+                if !peer_uid_matches_self(stream.as_raw_fd()) {
+                    return Err(BladeError::Other(
+                        "refusing the daemon channel: the socket peer is not this user".into(),
+                    ));
+                }
+                return Ok(stream);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                if let Some(process) = &mut child {
+                    // A competing auto-start exits successfully when another
+                    // daemon owns the lock but may not have bound yet.
+                    if process.try_wait()?.is_some_and(|s| !s.success())
+                        || started.elapsed() >= Duration::from_secs(10)
+                    {
+                        return Err(BladeError::Other(format!(
+                            "daemon failed to start on {} ({e}) — run 'bladebro daemon' for details or use --no-daemon",
+                            path.display()
+                        )));
+                    }
+                } else {
+                    child = Some(auto_start_daemon()?);
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Bound both directions. An 8 MiB plan can fill the socket buffer while
+/// another command is still running, before a read timeout could start.
+#[cfg(unix)]
+async fn send_to_daemon(req: &str) -> Result<ToolResult> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let timeout_secs: u64 = std::env::var("BLADE_CMD_TIMEOUT")
         .ok()
@@ -394,41 +424,23 @@ fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError>
         .filter(|&s| s > 0)
         .unwrap_or(300);
 
-    let mut stream = UnixStream::connect(socket_path()).map_err(DaemonCallError::Unreachable)?;
-    {
-        use std::os::fd::AsRawFd;
-        if !peer_uid_matches_self(stream.as_raw_fd()) {
-            return Err(BladeError::Other(
-                "refusing the daemon channel: the socket peer is not this user".into(),
-            )
-            .into());
-        }
-    }
-
-    writeln!(stream, "{req}").map_err(BladeError::from)?;
-    stream.flush().map_err(BladeError::from)?;
-
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs)));
-
+    let mut stream = connect_daemon().await?;
     let mut resp = String::new();
-    match stream.read_to_string(&mut resp) {
-        Ok(_) => {}
-        Err(e)
-            if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.kind() == std::io::ErrorKind::TimedOut =>
-        {
-            return Err(BladeError::Other(format!(
-                "no daemon response after {timeout_secs}s — the command may still be running\n\
-                 (the daemon runs one command at a time; others queue behind it). Raise the\n\
-                 client limit with BLADE_CMD_TIMEOUT=<seconds>, or cancel it with 'bladebro stop'\n\
-                 (terminates the daemon; Chrome restarts on the next command, page state reset)."
+    let exchange = async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        stream.read_to_string(&mut resp).await
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), exchange)
+        .await
+        .map_err(|_| {
+            BladeError::Other(format!(
+                "no daemon response after {timeout_secs}s — the command may still be running. \
+             Inspect the destination before repeating it. Raise BLADE_CMD_TIMEOUT or cancel \
+             with 'bladebro stop' (resets page state)."
             ))
-            .into());
-        }
-        Err(e) => {
-            return Err(BladeError::Other(format!("failed to read daemon response: {e}")).into());
-        }
-    }
+        })?
+        .map_err(|e| daemon_reply_error(&e))?;
 
     // EOF without a reply: the daemon died (crash, OOM kill) after taking
     // the request — the command may have run, and the agent must look
@@ -438,11 +450,9 @@ fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError>
             "the daemon closed the connection without replying — the command may have run.\n\
              Check with 'bladebro state tabs' before repeating it."
                 .into(),
-        )
-        .into());
+        ));
     }
-    let v: Value = serde_json::from_str(&resp)
-        .map_err(|e| BladeError::Other(format!("invalid daemon response: {e}")))?;
+    let v: Value = serde_json::from_str(&resp).map_err(|e| daemon_reply_error(&e))?;
 
     let ok = v.get("ok").and_then(|o| o.as_bool()).unwrap_or(false);
     if !ok {
@@ -450,7 +460,7 @@ fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError>
             .get("error")
             .and_then(|e| e.as_str())
             .unwrap_or("unknown error");
-        return Err(BladeError::Other(err.to_string()).into());
+        return Err(BladeError::Other(err.to_string()));
     }
 
     let text = v
@@ -475,6 +485,13 @@ fn send_to_daemon(req: &str) -> std::result::Result<ToolResult, DaemonCallError>
         image_path,
         is_error,
     })
+}
+
+#[cfg(unix)]
+fn daemon_reply_error(e: &dyn std::fmt::Display) -> BladeError {
+    BladeError::Other(format!(
+        "daemon communication failed: {e} — the command may have run. Inspect the destination before repeating it."
+    ))
 }
 
 /// Best-effort graceful stop of a running CLI daemon (used after self-update
@@ -635,19 +652,11 @@ async fn run_cli_inner(
     }
 }
 
-/// Run a tool: auto-start the daemon if not running, connect to it.
-/// One-shot mode only with --no-daemon.
+/// Run a tool, auto-starting the daemon on Unix unless --no-daemon is set.
 ///
 /// Exit hardening: a tool result with `is_error` prints normally and then
 /// exits 1 — the old CLI exited 0 on tool errors, so scripts and agents
 /// could not tell a failed click from a successful one.
-///
-/// Failure handling is deliberately two-tiered, keyed on [`DaemonCallError`]
-/// (where the call failed, never what the error text says):
-/// - the socket connect fails → the daemon is dead; restart it and retry;
-/// - the socket connect succeeds but the call fails (e.g. client timeout, or
-///   any tool error the daemon reports) → the daemon is alive and may still
-///   be running the command; never kill or bypass it, surface the error.
 async fn run_tool(
     tool: &str,
     args: &Value,
@@ -666,6 +675,24 @@ async fn run_tool(
         _ => {}
     }
 
+    // Artifact paths belong to this host. Resolve them in the caller's
+    // directory even if a running daemon was started elsewhere.
+    if tool == "see" {
+        if let Some(result) = server::see_artifact(args) {
+            print_result(
+                &ToolResult {
+                    text: result?,
+                    image: None,
+                    image_ext: None,
+                    image_path: None,
+                    is_error: false,
+                },
+                json_mode,
+            );
+            return Ok(());
+        }
+    }
+
     // Explicit --host/--port: drive that already-running browser directly.
     // Skip the local daemon entirely (never launch or own Chrome here).
     if let Some(base) = external {
@@ -681,68 +708,12 @@ async fn run_tool(
         #[cfg(unix)]
         {
             let req = daemon_request_line(tool, args)?;
-
-            // Try the running daemon first.
-            if daemon_running() {
-                match send_to_daemon(&req) {
-                    Ok(result) => {
-                        let code = print_result(&result, json_mode);
-                        if code != 0 {
-                            exit_with(code);
-                        }
-                        return Ok(());
-                    }
-                    Err(DaemonCallError::Unreachable(e)) => {
-                        // Died between the liveness probe and the call. No
-                        // unlink of the socket here: the daemon started
-                        // below clears a stale one itself, under its lock —
-                        // an unlink from this unlocked client could hit a
-                        // live daemon's socket and orphan it.
-                        eprintln!("[bladebro] daemon unreachable ({e}) — restarting it");
-                    }
-                    // Alive but the call failed: do not kill or bypass.
-                    Err(DaemonCallError::Failed(e)) => return Err(e),
-                }
+            let result = send_to_daemon(&req).await?;
+            let code = print_result(&result, json_mode);
+            if code != 0 {
+                exit_with(code);
             }
-
-            // Auto-start daemon in the background.
-            auto_start_daemon()?;
-
-            // Wait for socket to appear (up to 10s).
-            let mut waited = 0;
-            while waited < 100 {
-                if daemon_running() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                waited += 1;
-            }
-
-            if daemon_running() {
-                match send_to_daemon(&req) {
-                    Ok(result) => {
-                        let code = print_result(&result, json_mode);
-                        if code != 0 {
-                            exit_with(code);
-                        }
-                        return Ok(());
-                    }
-                    // Never delivered: running it one-shot is its first run.
-                    Err(DaemonCallError::Unreachable(e)) => eprintln!(
-                        "[bladebro] daemon unreachable after auto-start ({e}), falling back to one-shot"
-                    ),
-                    // Delivered: the daemon may have acted (a click that
-                    // landed before "outcome UNKNOWN", a command still
-                    // running past BLADE_CMD_TIMEOUT). A one-shot fallback
-                    // here would run it a second time.
-                    Err(DaemonCallError::Failed(e)) => return Err(e),
-                }
-            } else {
-                eprintln!(
-                    "[bladebro] daemon didn't come up within 10s — falling back to one-shot\n\
-                     (run 'bladebro daemon' in a terminal to see startup errors)"
-                );
-            }
+            return Ok(());
         }
     }
 

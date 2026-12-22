@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::action::Action;
+use crate::action::{Action, KeyTarget};
 use crate::error::{BladeError, Result};
 use crate::page::Page;
 
@@ -19,19 +19,9 @@ use super::state::handle_state;
 /// safe defaults (alert/beforeunload accept; confirm/prompt cancel) apply
 /// whenever nothing is armed or nothing matches.
 fn handle_dialog_expect(args: &Value, page: &Page) -> Result<String> {
-    let expect = args
-        .get("expect")
-        .and_then(|e| e.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    if expect.is_empty() {
-        return Err(BladeError::Usage(
-            "act dialog needs expect=alert|confirm|prompt|beforeunload|any — or clear to disarm"
-                .into(),
-        ));
-    }
-    if matches!(expect.as_str(), "clear" | "off" | "none") {
+    // All expectation checks run in validate::act before pre-navigation.
+    let expect = args.get("expect").and_then(Value::as_str).unwrap_or("");
+    if expect == "clear" {
         return Ok(match page.take_dialog_expect() {
             Some(prev) => format!(
                 "dialog expectation cleared (was armed for '{}'; it had not fired)",
@@ -40,43 +30,21 @@ fn handle_dialog_expect(args: &Value, page: &Page) -> Result<String> {
             None => "no dialog expectation was armed".to_string(),
         });
     }
-    if !matches!(
-        expect.as_str(),
-        "alert" | "confirm" | "prompt" | "beforeunload" | "any"
-    ) {
-        return Err(BladeError::Usage(
-            "act dialog: expect must be alert, confirm, prompt, beforeunload, any (or clear)"
-                .into(),
-        ));
-    }
     let message = args
         .get("message")
         .and_then(|m| m.as_str())
         .filter(|m| !m.is_empty())
         .map(String::from);
-    if message.as_ref().is_some_and(|m| m.chars().count() > 200) {
-        return Err(BladeError::Usage(
-            "act dialog: message matcher too long (max 200 chars)".into(),
-        ));
-    }
     let prompt_text = args
         .get("prompt_text")
         .and_then(|p| p.as_str())
         .filter(|p| !p.is_empty())
         .map(String::from);
-    if prompt_text.is_some() && expect != "prompt" && expect != "any" {
-        return Err(BladeError::Usage(
-            "act dialog: prompt_text only applies to expect=prompt (or any)".into(),
-        ));
-    }
     let accept = args.get("accept").and_then(|a| a.as_bool()).unwrap_or(true);
     let timeout = resolve_wait_timeout(args, 30)?;
-    if timeout.as_secs() > 300 {
-        return Err(BladeError::Usage("act dialog: timeout max is 300s".into()));
-    }
     let origin = crate::page::origin_of(page.model().url());
     let exp = crate::page::DialogExpect {
-        kind: expect.clone(),
+        kind: expect.to_string(),
         message,
         prompt_text,
         accept,
@@ -359,6 +327,16 @@ fn wrap_fill_partial_err(err: BladeError, filled: &[String], total: usize) -> Bl
 }
 
 pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
+    handle_act_with_eval(args, page, None).await
+}
+
+/// A run can bind the original eval value before output formatting and
+/// artifact offload. All validation, navigation and targeting stay shared.
+pub(super) async fn handle_act_with_eval(
+    args: &Value,
+    page: &mut Page,
+    capture: Option<&mut String>,
+) -> Result<String> {
     super::validate::act(args)?;
     let action_str = args.get("action").and_then(|a| a.as_str()).unwrap_or("");
     let ref_id = args.get("ref").and_then(|r| r.as_str()).unwrap_or("");
@@ -428,6 +406,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
         }
     }
 
+    let mut key_target = None;
     let action = match action_str {
         "click" => {
             let button: &'static str = match args
@@ -708,14 +687,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             } else {
                 None
             };
-            if let Some(target) = target {
-                if crate::realbrowser::input_paused() {
-                    return Err(crate::realbrowser::paused_error());
-                }
-                page.ensure_ref(&target).await?;
-                page.activate_if_needed().await?;
-                crate::action::focus(page.cdp_ref(), page.model(), &target).await?;
-            }
+            key_target = target;
             Action::Press { key: key.into() }
         }
         "scroll" => {
@@ -776,7 +748,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             } else {
                 String::new()
             };
-            return handle_eval(page, js, &eval_ref, eval_json).await;
+            return handle_eval(page, js, &eval_ref, eval_json, capture).await;
         }
         "pdf" => {
             // V20: export the current page as a PDF artifact.
@@ -966,8 +938,7 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
             let mut verdicts: Vec<String> = Vec::new();
             let mut ok_count = 0usize;
             let mut halted: Option<usize> = None;
-            let start_url = page.model().url().to_string();
-            let mut prev_url = start_url.clone();
+            let mut prev_url = page.model().url().to_string();
             // v3.10: `see` steps turn a batch into navigate+interact+READ in
             // ONE call. Their output collects under a --- read --- section.
             let mut reads: Vec<String> = Vec::new();
@@ -1030,11 +1001,9 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                     prev_url = page.model().url().to_string();
                     continue;
                 }
-                let mut nested = step.clone();
-                if args.get("slim").and_then(Value::as_bool).unwrap_or(false)
-                    && nested.get("slim").is_none()
-                {
-                    nested["slim"] = serde_json::json!(true);
+                let mut nested = std::borrow::Cow::Borrowed(step);
+                if args["slim"] == true && step.get("slim").is_none() {
+                    nested.to_mut()["slim"] = Value::Bool(true);
                 }
                 match Box::pin(handle_act(&nested, page)).await {
                     Ok(verdict) => {
@@ -1212,15 +1181,29 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
     // Return the full view so the agent sees what's on the page after scrolling.
     let is_scroll = matches!(action, Action::Scroll { .. } | Action::ScrollTarget { .. });
 
-    let result = page.act(action).await;
+    let followup = match &action {
+        Action::Type { ref_id, .. } | Action::TypeAppend { ref_id, .. } if !press.is_empty() => {
+            Some(ref_id.clone())
+        }
+        _ => None,
+    };
+    let result = page
+        .act_with_key_target(action, key_target.as_deref().map(KeyTarget::Focus))
+        .await;
 
     // If `type` had a `press` param (e.g. press="Enter"), fire the key
     // after the text is in the field. This is the most common agent
     // pattern: type a search query + Enter to submit.
-    let result = if action_str == "type" && !press.is_empty() {
+    let result = if let Some(followup) = followup {
         match result {
-            Ok((type_delta, type_verdict)) => {
-                let press_result = page.act(Action::Press { key: press.into() }).await;
+            Ok((delta, _)) if delta.navigated || delta.unanswered => Err(BladeError::Other(
+                format!("after typing, the page navigated or stopped answering; {press} was not sent. Inspect the page before continuing")
+            )),
+            Ok((_, type_verdict)) => {
+                let press_result = page.act_with_key_target(
+                    Action::Press { key: press.into() },
+                    Some(KeyTarget::RequireFocused(&followup)),
+                ).await;
                 match press_result {
                     Ok((press_delta, press_verdict)) => {
                         // Merge: the press result is what matters (it triggers
@@ -1231,11 +1214,9 @@ pub async fn handle_act(args: &Value, page: &mut Page) -> Result<String> {
                     }
                     Err(BladeError::Closed) => Err(BladeError::Closed),
                     Err(e) if super::is_dead_tab_error(&e) => Err(e),
-                    // Press failed — return the type result with a note.
-                    Err(e) => Ok((
-                        type_delta,
-                        format!("{type_verdict} (press {press} failed: {e})"),
-                    )),
+                    Err(e) => Err(BladeError::Other(format!(
+                        "typing completed but press {press} failed: {e}. Check the field before retrying"
+                    ))),
                 }
             }
             other => other,

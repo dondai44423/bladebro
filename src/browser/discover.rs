@@ -288,12 +288,12 @@ pub(super) fn free_port() -> Option<u16> {
         .ok()
 }
 
-/// Inode of the listening socket on loopback (`127.0.0.1:<port>` or
-/// `[::1]:<port>`), read from `/proc/net/tcp` and `/proc/net/tcp6`.
+/// Inode of the exact loopback address the caller will connect to. A
+/// listener on the same port in the other family proves no ownership.
 /// Linux-only; `None` when `/proc` is unavailable or no listener exists.
 #[cfg(target_os = "linux")]
-pub(crate) fn loopback_listener_inode(port: u16) -> Option<u64> {
-    let want_port = format!("{port:04X}");
+fn listener_inode(addr: std::net::SocketAddr) -> Option<u64> {
+    let want_port = format!("{:04X}", addr.port());
     let scan = |path: &str, prefixes: &[&str]| -> Option<u64> {
         let tcp = std::fs::read_to_string(path).ok()?;
         for line in tcp.lines().skip(1) {
@@ -316,15 +316,17 @@ pub(crate) fn loopback_listener_inode(port: u16) -> Option<u64> {
         }
         None
     };
-    scan("/proc/net/tcp", &["0100007F:"]).or_else(|| {
-        scan(
-            "/proc/net/tcp6",
-            &[
-                "00000000000000000000000001000000:",
-                "0000000000000000FFFF00000100007F:",
-            ],
-        )
-    })
+    if addr.is_ipv6() {
+        scan("/proc/net/tcp6", &["00000000000000000000000001000000:"])
+    } else {
+        scan("/proc/net/tcp", &["0100007F:"])
+            .or_else(|| scan("/proc/net/tcp6", &["0000000000000000FFFF00000100007F:"]))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn loopback_listener_inode(port: u16) -> Option<u64> {
+    listener_inode((std::net::Ipv4Addr::LOCALHOST, port).into())
 }
 
 /// True when the listening socket for `port` is held by the process `pid`
@@ -365,9 +367,10 @@ pub(crate) fn endpoint_owned_by_pid(port: u16, pid: u32) -> bool {
 /// this as its liveness+identity proof: a stale DevToolsActivePort file or
 /// an impostor squatting the remembered port fails it.
 #[cfg(target_os = "linux")]
-pub(crate) fn endpoint_owned_by_own_browser(port: u16) -> bool {
+pub(crate) fn endpoint_owned_by_own_browser(addr: std::net::SocketAddr) -> bool {
     let dbg = std::env::var("BLADE_DBG_OWNERSHIP").is_ok();
-    let Some(ino) = loopback_listener_inode(port) else {
+    let port = addr.port();
+    let Some(ino) = listener_inode(addr) else {
         if dbg {
             eprintln!("[ownership] port {port}: no listener found in /proc/net/tcp");
         }
@@ -478,7 +481,7 @@ pub(crate) fn endpoint_owned_by_pid(_port: u16, _pid: u32) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn endpoint_owned_by_own_browser(_port: u16) -> bool {
+pub(crate) fn endpoint_owned_by_own_browser(_addr: std::net::SocketAddr) -> bool {
     true
 }
 

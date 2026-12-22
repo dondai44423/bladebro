@@ -215,8 +215,8 @@ pub fn stabilize(
 ///
 /// The exception is a form control named by its own content — an
 /// unlabeled contenteditable (its accessible name IS the typed text) or an
-/// unlabeled `<select>` (named by an option, the selected one when the first
-/// is blank) — where typing or picking renames it without making it a
+/// unlabeled `<select>` (named by an option) — where editing or reordering
+/// options renames it without making it a
 /// different field.
 fn same_element(prev: &PrevState, el: &RawElement) -> bool {
     if prev.role != el.role {
@@ -305,7 +305,15 @@ fn diff_state(prev: &StateProbe, el: &RawElement) -> Option<StateChange> {
     }
     Some(StateChange {
         value: if value_changed {
-            Some(el.value.clone().unwrap_or_default())
+            // Keep the live value for readback, but never echo it in an
+            // unsolicited text or JSON delta.
+            if el.element_type.as_deref() == Some("password")
+                && el.value.as_ref().is_some_and(|v| !v.is_empty())
+            {
+                Some("••••".into())
+            } else {
+                Some(el.value.clone().unwrap_or_default())
+            }
         } else {
             None
         },

@@ -20,13 +20,12 @@ use super::{request_version, shape_result, SUPPORTED_VERSIONS};
 ///
 /// Chrome is NOT launched at startup. The server starts with no browser
 /// process, using minimal RAM. Chrome launches lazily on the first
-/// `tools/call` and shuts down after `idle_timeout_secs()` of inactivity.
+/// browser-dependent `tools/call` and shuts down after `idle_timeout_secs()` of inactivity.
 /// Only `tools/call` needs Chrome; `initialize`, `tools/list`, etc. are
 /// static metadata and never trigger a launch.
 ///
 /// Self-healing: if Chrome crashes mid-session, the next `tools/call`
-/// detects the dead connection, relaunches Chrome, and retries the call.
-/// The agent never sees "browser connection closed".
+/// detects the dead connection. Only safe observations may be replayed.
 ///
 /// Lifecycle guarantees (the reliability contract):
 /// - stdin EOF or a failed stdout write (client gone) → Chrome shut
@@ -172,14 +171,16 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                     }
                 };
 
-                // Invalid plans need neither Chrome nor a lane/config refresh.
-                // In particular, a typo must not cost a cold browser launch or
-                // reset an existing session before the caller can correct it.
+                // Reject invalid plans before launching Chrome or switching lanes.
                 if method == "tools/call" {
                     if let Err(error) = super::validate::tool_call(&params) {
                         if !is_notification {
                             let mut text = format!("\u{2717} error: {error}");
-                            if let Some(p) = page.as_ref() {
+                            // A typo must never reveal the previous profile.
+                            // Read the config without consuming a lane switch.
+                            if let Some(p) = page.as_ref().filter(|p| {
+                                !p.is_closed() && crate::realbrowser::launch_fingerprint() == launched
+                            }) {
                                 text.push_str(&format!("\n--- current page state ---\n{}", p.view(1200)));
                             }
                             let mut result = json!({"content":[{"type":"text","text":text}],"isError":true});
@@ -187,6 +188,21 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                             if !send(&mut out, &json!({"jsonrpc":"2.0","id":id,"result":result})) { break; }
                         }
                         continue;
+                    }
+                    // A saved result can outlive its browser. Do not launch,
+                    // reconnect, drain notices or change lanes just to page it.
+                    if params["name"] == "see" {
+                        if let Some(read) = super::see_artifact(&params["arguments"]) {
+                            if !is_notification {
+                                let mut result = match read {
+                                    Ok(text) => json!({"content":[{"type":"text","text":text}]}),
+                                    Err(e) => json!({"content":[{"type":"text","text":format!("✗ error: {e}")}],"isError":true}),
+                                };
+                                shape_result(&mut result, version);
+                                if !send(&mut out, &json!({"jsonrpc":"2.0","id":id,"result":result})) { break; }
+                            }
+                            continue;
+                        }
                     }
                 }
 
@@ -200,9 +216,9 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                         // Ensure Chrome is running before any tool call.
                         // Cases: first call (page=None), idle shutdown
                         // (page=None), Chrome crashed (is_closed), or the
-                        // lane/launch settings changed under a live session —
-                        // an owned browser (relaunch) or an ATTACH session
-                        // (page alive, no owned browser: detach + relaunch).
+                        // lane/launch settings changed. An attached page
+                        // retains the user's browser endpoint even after
+                        // its tab closes. Check drift before recovering it.
                         //
                         // The drift check re-reads the lane + config every
                         // call: `rb on|off` (and `rb mode|use|profile|visible`)
@@ -210,14 +226,30 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                         // browser would otherwise keep the old lane until it
                         // happens to die — the observed "rb on does nothing".
                         let lane_switched = crate::realbrowser::refresh_lane();
-                        let session_live = browser.is_some()
-                            || page.as_ref().map(|p| !p.is_closed()).unwrap_or(false);
                         let drifted = crate::realbrowser::session_drifted(
-                            session_live,
+                            browser.is_some() || page.is_some(),
                             lane_switched,
                             crate::realbrowser::launch_fingerprint(),
                             launched,
                         );
+                        if !drifted {
+                            if let Some(p) = page.as_mut() {
+                                if p.is_closed() && p.browser_reachable().await {
+                                    if let Err(e) = p.replace_closed_tab().await {
+                                        if !is_notification {
+                                            let mut result = json!({
+                                                "content":[{"type":"text","text":format!("Tab recovery failed: {e}. Command not sent.")}],
+                                                "isError":true
+                                            });
+                                            shape_result(&mut result, version);
+                                            if !send(&mut out, &json!({"jsonrpc":"2.0","id":id,"result":result})) { break; }
+                                        }
+                                        continue;
+                                    }
+                                    relaunch_note = Some("note: the controlled tab closed. Opened about:blank and kept other tabs open.".into());
+                                }
+                            }
+                        }
                         let need_launch = drifted
                             || page.is_none()
                             || page.as_ref().map(|p| p.is_closed()).unwrap_or(true);
@@ -370,7 +402,7 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                         // died during the call, need to relaunch + retry.
                         let resp = match res {
                             Ok(Ok(v)) => v,
-                            Ok(Err(BladeError::Closed)) => {
+                            Ok(Err(BladeError::Closed)) if !page.as_ref().unwrap().browser_reachable().await => {
                                 // Self-heal: relaunch, then retry — but ONLY
                                 // idempotent reads. Blindly re-running a
                                 // click/type/submit after a crash can
@@ -463,10 +495,10 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
                                 // not Closed — detect, open a fresh tab,
                                 // switch, and retry ONCE.
                                 let msg = e.to_string();
-                                if super::is_dead_tab_error(&e) {
+                                if matches!(e, BladeError::Closed) || super::is_dead_tab_error(&e) {
                                     eprintln!("[bladebro] attached tab died, opening a fresh tab...");
                                     let p = page.as_mut().unwrap();
-                                    match recover_dead_tab(p).await {
+                                    match p.replace_closed_tab().await {
                                         Ok(()) if super::retry_safe(
                                             params.get("name").and_then(Value::as_str).unwrap_or(""),
                                             &params["arguments"],
@@ -693,17 +725,6 @@ pub(super) async fn serve(use_pipe: bool, host: &str, port: u16) -> Result<()> {
         kb.sync();
     }
     Ok(())
-}
-
-/// Recover when the attached tab was closed externally:
-/// create a fresh tab (browser-level — the page session may be dead,
-/// which is exactly why we're here) and switch the session to it. The
-/// retry then acts on a live page instead of erroring "Target closed"
-/// forever. v3.9: this used to send Target.createTarget THROUGH the dead
-/// page session, which cannot work — recovery was advertised but broken.
-async fn recover_dead_tab(page: &mut Page) -> Result<()> {
-    let new_id = page.open_tab_target("about:blank").await?;
-    page.switch_tab(&new_id).await
 }
 
 /// Write one JSON-RPC message line. `false` means the client is gone

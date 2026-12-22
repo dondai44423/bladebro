@@ -76,7 +76,8 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
         "status" => {
             let paused = rb::input_paused();
             let sel = rb::resolve_selection(&cfg);
-            let eff_mode = sel.as_ref().ok().map(|(_, p)| rb::effective_mode(&cfg, &p.root));
+            let address = sel.as_ref().ok().and_then(|(_, p)| rb::devtools_address_live(&p.root));
+            let eff_mode = sel.as_ref().ok().map(|_| cfg.mode.resolve(address.is_some()));
             let context = rb::context_kind(cfg.enabled, eff_mode);
             let mode = eff_mode.unwrap_or(cfg.mode);
             let live_sessions: Vec<u32> = sel
@@ -95,12 +96,9 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                 }
             };
             if json_mode {
-                let attach_port = sel.as_ref().ok().and_then(|(_, p)| rb::devtools_port(&p.root));
-                let attach_live = sel
-                    .as_ref()
-                    .ok()
-                    .and_then(|(_, p)| rb::devtools_port_live(&p.root))
-                    .is_some();
+                let attach_port = address.map(|a| a.port())
+                    .or_else(|| sel.as_ref().ok().and_then(|(_, p)| rb::devtools_port(&p.root)));
+                let attach_live = address.is_some();
                 let template_fresh = sel
                     .as_ref()
                     .ok()
@@ -196,10 +194,10 @@ pub(super) async fn run_rb(args: &[String], json_mode: bool) -> Result<()> {
                             resolved_mode.as_str()
                         ),
                     ));
-                    if let Some(port) = rb::devtools_port_live(&profile.root) {
+                    if let Some(address) = address {
                         rows.push((
                             "attach",
-                            format!("127.0.0.1:{port} is listening — Chrome may ask for approval"),
+                            format!("{address} is listening — Chrome may ask for approval"),
                         ));
                     } else if let Some(port) = rb::devtools_port(&profile.root) {
                         rows.push((

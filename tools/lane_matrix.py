@@ -140,12 +140,20 @@ def lane_real(rounds=5):
     os.makedirs(os.path.join(src, "Default"), exist_ok=True)
     with open(os.path.join(src, "Default", "Preferences"), "w") as f:
         f.write("{}")
+    # The Linux release runner installs Chrome, while many workstations
+    # install Chromium. Pin the requested binary without requiring either
+    # brand to have an existing profile. Always clone the synthetic source.
+    cfg = {"enabled": True, "mode": "clone", "profile": src, "visible": False}
+    chrome = os.environ.get("CHROME_PATH")
+    if chrome:
+        cfg["binary"] = shutil.which(chrome) or chrome
     with open(os.path.join(home, "realbrowser.json"), "w") as f:
-        json.dump({"enabled": True, "mode": "clone", "browser": "chromium",
-                   "profile": src, "visible": False}, f)
+        json.dump(cfg, f)
     env = dict(os.environ)
     env["BLADE_HOME"] = home
     env["BLADE_LANE"] = "real"
+    env.pop("BLADE_PROFILE_DIR", None)
+    env.pop("BLADE_FRESH", None)
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
     try:

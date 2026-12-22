@@ -630,9 +630,8 @@ fn fingerprint_rebind_follows_an_editor_named_by_its_own_text() {
     assert_eq!(d.removed, vec![fn_ref]);
 }
 
-/// The other control named by its own content: an unlabeled `<select>`
-/// whose first option is blank is named by its selected option, so picking
-/// one renames it. Same control, same ref. A select whose options were
+/// An unlabeled select can be named by its options. A changed option
+/// label from the same set may keep its ref. A select whose options were
 /// replaced by an unrelated set is a different choice and gets a fresh ref.
 #[test]
 fn fingerprint_rebind_follows_a_select_named_by_its_selection() {
@@ -651,7 +650,6 @@ fn fingerprint_rebind_follows_a_select_named_by_its_selection() {
         });
         e
     };
-    // The capture drops options blank on both sides (label and value).
     let countries = [("United States", "us"), ("Canada", "ca")];
     let sizes = [("Pick a size", ""), ("Small", "s"), ("Large", "l")];
     let mut lpm = LivePageModel::new();
@@ -970,6 +968,44 @@ fn truncated_delta_counts_the_elements_it_cut() {
     let full = lpm.compress_delta(&d, 100_000, 0);
     let view = lpm.compress_delta(&d, head(&full, 4) + 1, 0);
     assert_eq!(more(&view), "\u{2026}(18 more)", "{view}");
+}
+
+#[test]
+fn model_budget_counts_characters_and_never_silently_drops_changes() {
+    let mut lpm = LivePageModel::new();
+    let controls = || {
+        (0..20)
+            .map(|i| {
+                el(
+                    "button",
+                    "東京🍒",
+                    &format!("|button|東京🍒|{i}"),
+                    None,
+                    false,
+                )
+            })
+            .collect()
+    };
+    lpm.ingest(cap("https://x.test/", controls()));
+    let full = lpm.compress(10000, 0);
+    assert_eq!(lpm.compress(full.chars().count(), 0), full);
+    let filtered = lpm.compress_filtered(10000, "東京", 0);
+    assert_eq!(
+        lpm.compress_filtered(filtered.chars().count(), "東京", 0),
+        filtered
+    );
+    let mut fewer: Vec<RawElement> = controls();
+    fewer.pop();
+    fewer[0].disabled = true;
+    let d = lpm.ingest(cap("https://x.test/", fewer));
+    assert!(lpm.compress_delta(&d, 1, 0).contains("…(2 more)"));
+    let mut folded: Vec<RawElement> = controls();
+    for item in &mut folded[..3] {
+        item.landmark = Some("nav".into());
+    }
+    folded[3].landmark = Some("main".into());
+    lpm.ingest(cap("https://x.test/", folded));
+    assert!(lpm.compress(1, 0).contains("…(20 more: 20 button)"));
 }
 
 /// A capture the page never answered (Runtime.evaluate timed out on a busy

@@ -9,10 +9,10 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::cdp::CdpSession;
-use crate::error::Result;
+use crate::error::{BladeError, Result};
 use crate::page::{perception::JS_PREAMBLE, LivePageModel};
 
-use super::find::{find_by_sig, FoundElement};
+use super::find::{find_by_sig, find_sig_expr, FoundElement};
 use super::input::{dispatch_combo, dispatch_key, type_per_char, KeyCombo};
 use super::verdict::clip;
 
@@ -20,6 +20,7 @@ use super::verdict::clip;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum EditKind {
     Type,
+    Append,
     Clear,
 }
 
@@ -30,6 +31,8 @@ pub(super) enum EditKind {
 #[derive(Debug, Clone)]
 pub(super) struct EditReport {
     pub(super) kind: EditKind,
+    /// Never echo automatic receipts from a password control.
+    pub(super) sensitive: bool,
     /// Typed text (empty for clears).
     pub(super) text: String,
     /// Readback of the effective editing host at verdict time.
@@ -50,8 +53,7 @@ pub(super) struct EditReport {
     /// Exact match (type) / empty (clear) at the last readback.
     pub(super) verified: bool,
     /// A JS setter wrote the value because key events did not register.
-    /// S1: surfaced as an error with `trusted:false` (never as a typed
-    /// verdict) unless a corrective retype replaced the value.
+    /// Surfaced as an error with `trusted:false`, never as a typed verdict.
     pub(super) set_via_js: bool,
     /// A corrective pass ran (late content / failed clear retried once).
     pub(super) corrected: bool,
@@ -65,12 +67,21 @@ pub(super) struct ClearResult {
     pub(super) text: String,
     /// The host was already empty (nothing to do).
     pub(super) was_empty: bool,
-    /// Neither the addressed element nor a live editor host was reachable.
-    pub(super) missing: bool,
     /// Why nothing was attempted: the target is disabled, or another field
     /// kept focus ("is disabled" / "did not take focus (X holds it)").
     /// Callers prefix the ref and say what was not done.
     pub(super) blocked: Option<String>,
+}
+
+impl ClearResult {
+    fn empty(was_empty: bool) -> Self {
+        Self {
+            ok: true,
+            text: String::new(),
+            was_empty,
+            blocked: None,
+        }
+    }
 }
 
 /// Normalize text for readback comparison (mirrors the JS `_tvr`).
@@ -106,302 +117,352 @@ pub(super) fn page_reformatted(host_kind: &str, got: &str, want: &str) -> bool {
     if norm_text(got) == norm_text(want) {
         return true;
     }
-    let alnum = |s: &str| -> String {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(|c| c.to_lowercase())
-            .collect()
-    };
-    let ag = alnum(got);
-    let aw = alnum(want);
-    !aw.is_empty() && ag == aw
+    // A formatted phone/card can gain grouping marks, and a code can
+    // change case. Dropped signs and decimal points change the value.
+    if got.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    want.bytes().all(|b| b.is_ascii_digit())
+        && !want.is_empty()
+        && !got.trim_start().starts_with('-')
+        && got
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '(' | ')' | '-'))
+            .eq(want.chars())
 }
 
-/// Readback of the effective editing host via the "check" mode. `None`
-/// when the eval itself fails - callers treat that as "unverified", never
-/// as "empty".
+/// A missing or unreadable host is never evidence of an empty field.
+/// Use a non-healing error after input, so a failed read cannot replay it.
 pub(super) async fn check_editor(
     cdp: &CdpSession,
     sig: &str,
     frame: &[usize],
-) -> Option<FoundElement> {
-    find_by_sig(cdp, sig, frame, "check", None)
-        .await
-        .ok()
-        .filter(|f| f.ok)
+) -> Result<FoundElement> {
+    let host = find_by_sig(cdp, sig, frame, "check", None).await?;
+    if !host.ok || host.text.is_none() {
+        return Err(BladeError::Other(
+            "editor readback unverified: the field disappeared or stopped answering; inspect before retrying".into(),
+        ));
+    }
+    Ok(host)
 }
 
-/// Clear the addressed element's effective editing host, verified at every
-/// rung. Ladder: JS setter (value fields) -> trusted Ctrl+A + Backspace ->
-/// Ctrl+A carrying the selectAll editing command -> JS range-select +
-/// trusted Backspace -> execCommand. The result carries the final readback
-/// so no caller can claim a clear that did not happen.
+fn require_editable(host: &FoundElement) -> Result<()> {
+    // A focused, renamed contenteditable can support a final readback,
+    // never a destructive shortcut or corrective write to a missing target.
+    if host.focused != Some(true)
+        || host.tgt_missing == Some(true)
+        || host.disabled == Some(true)
+        || host.readonly == Some(true)
+    {
+        return Err(TypingTarget::lost_focus());
+    }
+    Ok(())
+}
+
+/// Refuse an unsupported or locked control before attempting a setter,
+/// select-all or delete. A focus or readback failure stops the ladder.
 pub(super) async fn clear_editable(
     cdp: &CdpSession,
     sig: &str,
     frame: &[usize],
 ) -> Result<ClearResult> {
-    // Focus first: framework editors mount and take focus here, and the
-    // trusted-key rungs act on whatever is focused. A target that could not
-    // take focus (disabled - its own attribute or a disabled fieldset - or
-    // inert) leaves it on some other field: Ctrl+A + Backspace emptied that
-    // field (a focused email wiped by `clear` on a locked, controlled
-    // input). Nothing is written then, not even through the setter: no user
-    // could edit a disabled field either.
-    let focus = find_by_sig(cdp, sig, frame, "focus", None)
-        .await
-        .ok()
-        .filter(|f| f.ok);
-    let blocked = focus.and_then(|f| {
-        if f.disabled == Some(true) {
-            Some("is disabled".to_string())
-        } else {
-            f.away
-                .map(|other| format!("did not take focus ({other} holds it)"))
-        }
-    });
-    let mut cur = check_editor(cdp, sig, frame).await;
-    let Some(first) = cur.as_ref() else {
+    let focus = find_by_sig(cdp, sig, frame, "focus", None).await?;
+    let blocked = if !focus.ok {
+        Some("could not be focused".into())
+    } else if focus.disabled == Some(true) {
+        Some("is disabled".into())
+    } else if focus.readonly == Some(true) {
+        Some("is readonly".into())
+    } else {
+        focus
+            .away
+            .map(|other| format!("did not take focus ({other} holds it)"))
+    };
+    if blocked.is_some() {
         return Ok(ClearResult {
             ok: false,
             text: String::new(),
             was_empty: false,
-            missing: true,
-            blocked: None,
-        });
-    };
-    let mut text = first.text.clone().unwrap_or_default();
-    if text.is_empty() {
-        return Ok(ClearResult {
-            ok: true,
-            text,
-            was_empty: true,
-            missing: false,
-            blocked: None,
-        });
-    }
-    if blocked.is_some() {
-        return Ok(ClearResult {
-            ok: false,
-            text,
-            was_empty: false,
-            missing: false,
             blocked,
         });
     }
-    let kind = first.host_kind.clone().unwrap_or_default();
-    if kind == "input" || kind == "textarea" || kind == "select" {
-        // Fast path for value fields: native setter + input/change events
-        // (React/Vue compatible), then readback.
-        let _ = find_by_sig(cdp, sig, frame, "clear", None).await;
+    let mut host = check_editor(cdp, sig, frame).await?;
+    require_editable(&host)?;
+    let value = matches!(host.host_kind.as_deref(), Some("input" | "textarea"));
+    if (!value && host.host_kind.as_deref() != Some("ce"))
+        || matches!(
+            host.input_type.as_deref(),
+            Some(
+                "radio"
+                    | "checkbox"
+                    | "button"
+                    | "submit"
+                    | "reset"
+                    | "image"
+                    | "color"
+                    | "range"
+                    | "file"
+            )
+        )
+    {
+        return Err(BladeError::NotInteractable(
+            "clear requires a text or date field".into(),
+        ));
+    }
+    if host.text.as_deref() == Some("") {
+        return Ok(ClearResult::empty(true));
+    }
+    if value {
+        let cleared = find_by_sig(cdp, sig, frame, "clear", None).await?;
+        if !cleared.ok {
+            return Err(TypingTarget::lost_focus());
+        }
         tokio::time::sleep(Duration::from_millis(25)).await;
-        cur = check_editor(cdp, sig, frame).await;
-        text = cur
-            .as_ref()
-            .and_then(|c| c.text.clone())
-            .unwrap_or_default();
-        if text.is_empty() {
-            return Ok(ClearResult {
-                ok: true,
-                text,
-                was_empty: false,
-                missing: false,
-                blocked: None,
-            });
+        host = check_editor(cdp, sig, frame).await?;
+        if host.text.as_deref() == Some("") {
+            return Ok(ClearResult::empty(false));
         }
     }
-    // Trusted select-all + Backspace; then the command variant; then a
-    // programmatic selection with the same trusted delete.
-    for rung in 0..3u8 {
-        let after = match rung {
-            0 => trusted_select_all(cdp, sig, frame, false).await?,
-            1 => trusted_select_all(cdp, sig, frame, true).await?,
-            _ => js_select_all(cdp, sig, frame).await?,
-        };
-        if let Some(t) = after {
-            text = t;
-            if text.is_empty() {
-                return Ok(ClearResult {
-                    ok: true,
-                    text,
-                    was_empty: false,
-                    missing: false,
-                    blocked: None,
-                });
+    // Trusted select-all, the editing command, then a JS range selection.
+    // A site may move focus on any input or key event. Verify again before
+    // deleting anything and stop as soon as one attempt succeeds.
+    for rung in 0..3 {
+        require_editable(&host)?;
+        if rung == 2 {
+            let selected = find_by_sig(cdp, sig, frame, "selhost", None).await?;
+            if !selected.ok {
+                return Err(TypingTarget::lost_focus());
             }
+        } else {
+            let combo = KeyCombo {
+                ctrl: !cfg!(target_os = "macos"),
+                alt: false,
+                shift: false,
+                meta: cfg!(target_os = "macos"),
+                key: "a".into(),
+            };
+            let commands =
+                (rung == 1 || cfg!(target_os = "macos")).then(|| vec!["selectAll".to_string()]);
+            dispatch_combo(cdp, &combo, commands).await?;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        host = check_editor(cdp, sig, frame).await?;
+        if host.sel.unwrap_or(0) == 0 {
+            continue;
+        }
+        require_editable(&host)?;
+        dispatch_key(cdp, "Backspace").await?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        host = check_editor(cdp, sig, frame).await?;
+        if host.text.as_deref() == Some("") {
+            return Ok(ClearResult::empty(false));
         }
     }
-    // Legacy editors: the execCommand path, then a final readback.
-    let _ = find_by_sig(cdp, sig, frame, "clear", None).await;
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    cur = check_editor(cdp, sig, frame).await;
-    text = cur
-        .as_ref()
-        .and_then(|c| c.text.clone())
-        .unwrap_or_default();
+    if !value {
+        require_editable(&host)?;
+        let cleared = find_by_sig(cdp, sig, frame, "clear", None).await?;
+        if !cleared.ok {
+            return Err(TypingTarget::lost_focus());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        host = check_editor(cdp, sig, frame).await?;
+    }
     Ok(ClearResult {
-        ok: text.is_empty(),
-        text,
+        ok: host.text.as_deref() == Some(""),
+        text: host.text.unwrap_or_default(),
         was_empty: false,
-        missing: false,
         blocked: None,
     })
 }
 
-/// Rung helper: trusted Ctrl+A (Cmd+A on macOS, optionally carrying the
-/// selectAll editing command) + trusted Backspace. `Some(readback)` when a
-/// selection was made and deleted; `None` when the shortcut did not select
-/// anything.
-pub(super) async fn trusted_select_all(
-    cdp: &CdpSession,
-    sig: &str,
-    frame: &[usize],
-    with_cmd: bool,
-) -> Result<Option<String>> {
-    let combo = KeyCombo {
-        ctrl: !cfg!(target_os = "macos"),
-        alt: false,
-        shift: false,
-        meta: cfg!(target_os = "macos"),
-        key: "a".to_string(),
-    };
-    let cmds = if with_cmd || cfg!(target_os = "macos") {
-        Some(vec!["selectAll".to_string()])
-    } else {
-        None
-    };
-    dispatch_combo(cdp, &combo, cmds).await?;
-    tokio::time::sleep(Duration::from_millis(25)).await;
-    let cur = check_editor(cdp, sig, frame).await;
-    let sel = cur.as_ref().and_then(|c| c.sel).unwrap_or(0);
-    if sel == 0 {
-        return Ok(None);
-    }
-    dispatch_key(cdp, "Backspace").await?;
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    let after = check_editor(cdp, sig, frame).await;
-    Ok(Some(
-        after
-            .as_ref()
-            .and_then(|c| c.text.clone())
-            .unwrap_or_default(),
-    ))
+/// A short-lived handle on this edit's host. Each character checks focus
+/// without rescanning the DOM. Re-resolve only when a framework remounts
+/// the host; a different control taking focus must never inherit text.
+pub(super) struct TypingTarget<'a> {
+    cdp: &'a CdpSession,
+    sig: &'a str,
+    frame: &'a [usize],
+    id: String,
 }
 
-/// Rung helper: JS range-select (selhost) + the same trusted Backspace.
-pub(super) async fn js_select_all(
-    cdp: &CdpSession,
-    sig: &str,
-    frame: &[usize],
-) -> Result<Option<String>> {
-    let sh = find_by_sig(cdp, sig, frame, "selhost", None).await?;
-    if !sh.ok || sh.sel.unwrap_or(0) == 0 {
-        return Ok(None);
-    }
-    dispatch_key(cdp, "Backspace").await?;
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    let after = check_editor(cdp, sig, frame).await;
-    Ok(Some(
-        after
-            .as_ref()
-            .and_then(|c| c.text.clone())
-            .unwrap_or_default(),
-    ))
-}
-
-/// Dispatch the typing itself: humanized per-char key events for short text
-/// (the biometrics path - keydown/keyup pairs, Shift wrapping, the full
-/// log-normal cadence), one `Input.insertText` for long or Unicode text (a paste/IME
-/// commit - human-plausible and fast). Returns true when a dispatch path
-/// reported success; the readback remains the authority on what landed.
-pub(super) async fn type_text(cdp: &CdpSession, text: &str) -> bool {
-    const PER_CHAR_MAX: usize = 80;
-    // VK 229 without an IME commit acknowledges the key events but inserts
-    // nothing. Commit Unicode or long text natively via Input.insertText;
-    // short ASCII text uses humanized per-char key events.
-    if text.is_ascii() && text.len() <= PER_CHAR_MAX {
-        if type_per_char(cdp, text).await {
-            return true;
+impl<'a> TypingTarget<'a> {
+    async fn acquire(
+        cdp: &'a CdpSession,
+        sig: &'a str,
+        frame: &'a [usize],
+        append: bool,
+    ) -> Result<Self> {
+        let expression = find_sig_expr(sig, "guard", append.then_some("append"), frame)?;
+        let res = cdp
+            .send(
+                "Runtime.evaluate",
+                Some(json!({"expression": expression, "returnByValue": false})),
+            )
+            .await?;
+        let id = res.pointer("/result/objectId").and_then(|v| v.as_str());
+        if let Some(id) = id {
+            if res.pointer("/result/subtype").and_then(|v| v.as_str()) == Some("node") {
+                return Ok(Self {
+                    cdp,
+                    sig,
+                    frame,
+                    id: id.into(),
+                });
+            }
+            cdp.send("Runtime.releaseObject", Some(json!({"objectId":id})))
+                .await?;
         }
-        // Only fall back to insertText on failure if nothing was partially typed
-        // (or let finalize_edit's clear+retype handle partial strings safely).
-        return false;
+        if res.get("exceptionDetails").is_some() {
+            return Err(BladeError::Other(
+                "could not verify the editor or place its caret; typing stopped".into(),
+            ));
+        }
+        Err(Self::lost_focus())
     }
-    cdp.send("Input.insertText", Some(json!({ "text": text })))
-        .await
-        .is_ok()
+
+    fn lost_focus() -> BladeError {
+        BladeError::NotInteractable(
+            "editor lost focus, disappeared or became locked; typing stopped, inspect the field before retrying".into(),
+        )
+    }
+
+    async fn release(&self) -> Result<()> {
+        self.cdp
+            .send("Runtime.releaseObject", Some(json!({"objectId":self.id})))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn verify(&mut self) -> Result<()> {
+        let response = self
+            .cdp
+            .send(
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": self.id,
+                    "functionDeclaration": include_str!("js/typing_focus.js"),
+                    "returnByValue": true,
+                })),
+            )
+            .await?;
+        match response.pointer("/result/value") {
+            Some(serde_json::Value::Bool(true)) => Ok(()),
+            Some(serde_json::Value::Null) => {
+                let next = Self::acquire(self.cdp, self.sig, self.frame, false).await?;
+                let old = std::mem::replace(self, next);
+                old.release().await
+            }
+            _ => Err(Self::lost_focus()),
+        }
+    }
 }
 
-/// Post-settle finalization for editor actions: one last readback of the
-/// host plus at most ONE bounded corrective pass - retype when the field
-/// shows content that is not exactly the typed text, re-clear when a draft
-/// restored after a verified clear. Corrections need a readable state; a
-/// readback we cannot see is reported, never fought (a blind retry could
-/// double-type).
+pub(super) enum TypeMode {
+    Fresh,
+    Replace,
+    Append,
+}
+
+/// Pin the editor *before* clearing. An unlabeled contenteditable's name
+/// can be its own text, so its signature changes as soon as it empties.
+pub(super) async fn type_text(
+    cdp: &CdpSession,
+    sig: &str,
+    frame: &[usize],
+    text: &str,
+    mode: TypeMode,
+) -> Result<()> {
+    const PER_CHAR_MAX: usize = 80;
+    let mut target =
+        TypingTarget::acquire(cdp, sig, frame, matches!(mode, TypeMode::Append)).await?;
+    let result = async {
+        if matches!(mode, TypeMode::Replace) {
+            let cl = clear_editable(cdp, sig, frame).await?;
+            if !cl.ok {
+                return Err(BladeError::NotInteractable(
+                    "field could not be cleared; no new text typed".into(),
+                ));
+            }
+            if !text.is_empty() {
+                target.verify().await?;
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        // Literal Tab/Enter can focus a different input or submit a form.
+        // Commit control characters as text, like a paste.
+        if text.len() <= PER_CHAR_MAX && text.bytes().all(|b| matches!(b, b' '..=b'~')) {
+            type_per_char(cdp, text, &mut target).await
+        } else {
+            cdp.send("Input.insertText", Some(json!({ "text": text })))
+                .await
+                .map(|_| ())
+        }
+    }
+    .await;
+    let released = target.release().await;
+    result.and(released)
+}
+
+/// Finalize only against a live host. A restored draft can require one
+/// corrective pass. Never clear and replay an append, rewrite a field
+/// that rejected the input, or send keys after focus left the editor.
 pub(super) async fn finalize_edit(
     rep: &mut EditReport,
     cdp: &CdpSession,
     sig: &str,
     frame: &[usize],
 ) -> Result<()> {
-    let read = check_editor(cdp, sig, frame).await;
-    let mut final_text = read
-        .as_ref()
-        .and_then(|c| c.text.clone())
-        .unwrap_or_default();
-    if let Some(c) = &read {
-        rep.host_kind = c.host_kind.clone().unwrap_or_default();
-        rep.host_is_tgt = c.host_is_tgt.unwrap_or(false);
-        rep.tgt_missing = c.tgt_missing.unwrap_or(false);
-    }
+    let mut read = check_editor(cdp, sig, frame).await?;
+    rep.host_kind = read.host_kind.take().unwrap_or_default();
+    rep.host_is_tgt = read.host_is_tgt.unwrap_or(false);
+    rep.tgt_missing = read.tgt_missing.unwrap_or(false);
+    rep.sensitive |= read.input_type.as_deref() == Some("password");
+    rep.final_text = read.text.take().unwrap_or_default();
     match rep.kind {
-        EditKind::Type => {
-            rep.verified = readback_matches(&rep.host_kind, &final_text, &rep.text);
-            if !rep.verified {
-                // Visible-but-wrong states can be corrected safely; value
-                // fields are readable by construction; blind CE readbacks
-                // stay as reported.
-                let retry_ok = (!norm_text(&final_text).is_empty()
-                    || matches!(rep.host_kind.as_str(), "input" | "textarea"))
-                    && !page_reformatted(&rep.host_kind, &final_text, &rep.text);
-                if retry_ok {
-                    let cl = clear_editable(cdp, sig, frame).await?;
-                    if cl.ok {
-                        let _ = type_text(cdp, &rep.text).await;
-                        for _ in 0..3u8 {
-                            tokio::time::sleep(Duration::from_millis(120)).await;
-                            let after = check_editor(cdp, sig, frame).await;
-                            final_text = after
-                                .as_ref()
-                                .and_then(|c| c.text.clone())
-                                .unwrap_or_default();
-                            if readback_matches(&rep.host_kind, &final_text, &rep.text) {
-                                break;
-                            }
-                        }
-                        rep.corrected = true;
-                        rep.verified = readback_matches(&rep.host_kind, &final_text, &rep.text);
+        EditKind::Type | EditKind::Append => {
+            rep.verified = readback_matches(&rep.host_kind, &rep.final_text, &rep.text);
+            if !rep.verified
+                && rep.kind == EditKind::Type
+                && !rep.sensitive
+                && !rep.set_via_js
+                && !rep.final_text.is_empty()
+                && (rep.host_kind == "ce"
+                    || rep.branch_text == rep.text
+                    || rep.final_text.contains(&rep.text))
+                && !page_reformatted(&rep.host_kind, &rep.final_text, &rep.text)
+            {
+                require_editable(&read)?;
+                type_text(cdp, sig, frame, &rep.text, TypeMode::Replace).await?;
+                rep.corrected = true;
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let after = check_editor(cdp, sig, frame).await?;
+                    rep.sensitive |= after.input_type.as_deref() == Some("password");
+                    rep.final_text = after.text.unwrap_or_default();
+                    rep.verified = readback_matches(&rep.host_kind, &rep.final_text, &rep.text);
+                    if rep.verified {
+                        break;
                     }
                 }
             }
-            rep.final_text = final_text;
         }
         EditKind::Clear => {
-            if !final_text.is_empty() && rep.branch_text.is_empty() {
-                // Content restored after a verified clear (draft hydration).
+            if !rep.final_text.is_empty() && rep.branch_text.is_empty() {
+                require_editable(&read)?;
                 let cl = clear_editable(cdp, sig, frame).await?;
-                final_text = cl.text;
+                rep.final_text = cl.text;
                 rep.corrected = true;
                 rep.verified = cl.ok;
             } else {
-                rep.verified = final_text.is_empty();
+                rep.verified = rep.final_text.is_empty();
             }
-            rep.final_text = final_text;
         }
     }
     Ok(())
 }
-
 /// Find a ref (different from `target`) whose captured value equals
 /// `final_text` - the "where did the text actually land" lookup for
 /// framework editors whose wrapper and editor are separate elements.
@@ -432,7 +493,14 @@ pub(super) fn type_verdict_text(
     rep: &EditReport,
     lpm: &LivePageModel,
 ) -> String {
-    let want = norm_text(text);
+    if rep.sensitive {
+        return if rep.verified {
+            format!("outcome: typed into {ref_id} (password verified, value hidden)")
+        } else {
+            format!("outcome: password readback mismatch on {ref_id} (value hidden)")
+        };
+    }
+    let want = norm_text(&rep.text);
     let got = norm_text(&rep.final_text);
     if rep.verified && got == want {
         let mut s = format!(
@@ -440,7 +508,9 @@ pub(super) fn type_verdict_text(
             clip(text, 40),
             clip(&rep.final_text, 40)
         );
-        if rep.pre_text_len > 0 {
+        if rep.kind == EditKind::Append {
+            s.push_str(" (appended)");
+        } else if rep.pre_text_len > 0 {
             s.push_str(&format!(" (replaced {} chars)", rep.pre_text_len));
         }
         if rep.corrected {
@@ -461,6 +531,12 @@ pub(super) fn type_verdict_text(
         // what was typed - not the exact value asked for.
         format!(
             "outcome: typed \"{}\" → value=\"{}\" (whitespace differs: the page reformatted the input)",
+            clip(text, 40),
+            clip(&rep.final_text, 40)
+        )
+    } else if page_reformatted(&rep.host_kind, &rep.final_text, &rep.text) {
+        format!(
+            "outcome: typed \"{}\" → value=\"{}\" (page reformatted the input)",
             clip(text, 40),
             clip(&rep.final_text, 40)
         )
@@ -499,6 +575,8 @@ pub(super) fn clear_verdict_text(ref_id: &str, rep: &EditReport) -> String {
             s.push_str(" (live editor)");
         }
         s
+    } else if rep.sensitive {
+        format!("outcome: clear failed on {ref_id} (password value hidden)")
     } else {
         format!(
             "outcome: clear failed - still contains \"{}\" ({} chars)",

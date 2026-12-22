@@ -29,7 +29,8 @@ pub(super) struct FoundElement {
     pub(super) readonly: Option<bool>,
     #[serde(default)]
     pub(super) tag: Option<String>,
-    #[allow(dead_code)]
+    #[serde(default, rename = "maxLength")]
+    pub(super) max_length: Option<i64>,
     #[serde(default, rename = "type")]
     pub(super) input_type: Option<String>,
     /// Whether the element is the topmost element at its center point.
@@ -139,7 +140,7 @@ pub async fn inspect(
 pub async fn focus(cdp: &CdpSession, lpm: &LivePageModel, ref_id: &str) -> Result<()> {
     let (sig, frame) = resolve_ref(lpm, ref_id)?;
     let found = find_by_sig(cdp, &sig, &frame, "focus", None).await?;
-    if !found.ok || found.focused != Some(true) {
+    if !found.ok || found.focused != Some(true) || found.disabled == Some(true) {
         return Err(BladeError::NotInteractable(format!(
             "{ref_id}: focus did not land; no keys dispatched"
         )));
@@ -212,25 +213,21 @@ pub(super) fn find_text_expr(
         + &JS_PREAMBLE
         + "const results=[];const q=query.toLowerCase();"
         + "function scan(doc,fp){"
-        + "const fps=fp.join(',');const all=deepAll(doc,sel);const counts={};"
+        + "const fps=fp.join(',');const ifs=[];const all=deepAll(doc,sel,ifs);const counts={};"
         + "for(let i=0;i<all.length;i++){const n=all[i];"
-        + "const r=role(n);if(r==='hidden')continue;"
+        + "const r=role(n);if(r==='hidden'||(rf&&r!==rf))continue;"
         + "const snm=name(n,false);"
         + "const key=r+'\\u0000'+snm;counts[key]=(counts[key]||0)+1;"
-        + "if(rf&&r!==rf)continue;"
-        + "if(!vis(n)&&!ih)continue;"
-        + "const sig=fps+'|'+r+'|'+snm+'|'+counts[key];"
-        + "const nm=name(n,true);let score=0;"
+        + "const nm=snm||name(n,true);let score=0;"
         + "if(nm===query)score=100;else if(nm.toLowerCase()===q)score=80;"
         + "else if(nm.includes(query))score=70;else if(nm.toLowerCase().includes(q))score=60;"
         + "else{const al=n.getAttribute('aria-label')||'';const ph=n.placeholder||'';const ti=n.title||'';const alt=n.getAttribute('alt')||'';"
         + "if(al.toLowerCase()===q)score=50;else if(ph.toLowerCase()===q)score=45;"
         + "else if(ti.toLowerCase()===q)score=40;else if(alt.toLowerCase()===q)score=35;"
         + "else if(al.toLowerCase().includes(q))score=30;else if(ph.toLowerCase().includes(q))score=25;}"
-        + "if(score>0)results.push({sig,score,role:r,name:nm,frame:fp,ctx:ctxOf(n)});"
+        + "if(score>0&&(ih||vis(n)))results.push({sig:fps+'|'+r+'|'+snm+'|'+counts[key],score,role:r,name:nm,frame:fp,ctx:ctxOf(n)});"
         + "}"
-        + "const ifs=deepAll(doc,'iframe');"
-        + "for(let j=0;j<ifs.length;j++){try{const fd=ifs[j].contentDocument;if(fd&&fd.body)scan(fd,[...fp,j]);}catch(e){}}"
+        + "for(let j=0;j<ifs.length;j++){try{const fd=ifs[j].contentDocument;if(fd&&fd.body&&vis(ifs[j]))scan(fd,[...fp,j]);}catch(e){}}"
         + "}"
         + "scan(d,[]);"
         + "results.sort((a,b)=>b.score-a.score);return results.slice(0,30);})"
@@ -295,27 +292,7 @@ pub(super) fn find_selector_expr(selector: &str) -> Result<String> {
         + "try{d.querySelector(sel_user);}catch(e){return{invalid:String((e&&e.message)||e)};}"
         + &JS_PREAMBLE
         + "const _vrs=function(n){let e=n;for(let i=0;i<14&&e;i++){try{const w=e.ownerDocument&&e.ownerDocument.defaultView||window;const cs=w.getComputedStyle(e);if(cs.display==='none')return 'display:none'+(e!==n?' (ancestor '+e.tagName.toLowerCase()+')':'');if(cs.visibility==='hidden')return 'visibility:hidden'+(e!==n?' (ancestor '+e.tagName.toLowerCase()+')':'');}catch(_e){}e=e.parentElement||(e.getRootNode&&e.getRootNode().host);}const r=n.getBoundingClientRect();if(!r.width||!r.height)return 'zero-size';return 'not visible';};"
-        + "const visResults=[];const hidResults=[];"
-        + "function scan(doc,fp){"
-        + "const fps=fp.join(',');const all=deepAll(doc,sel);const counts={};"
-        + "for(let i=0;i<all.length;i++){const n=all[i];"
-        + "const r=role(n);if(r==='hidden')continue;"
-        + "const snm=name(n,false);"
-        + "const key=r+'\\u0000'+snm;counts[key]=(counts[key]||0)+1;"
-        + "let m=false;try{m=!!(n.matches&&n.matches(sel_user));}catch(_e){m=false;}"
-        // Composed-scope fallback (W4): quote-aware scan for shadow boundaries.
-        + "if(!m){try{var _si=sel_user;var _dep=0,_cut=-1,_qt='';for(var _k=0;_k<_si.length;_k++){var _ch=_si[_k];if(_qt){if(_ch==='\\\\'){_k++;continue;}if(_ch===_qt)_qt='';continue;}if(_ch==='\"'||_ch===\"'\"){_qt=_ch;continue;}if(_ch==='['||_ch==='(')_dep++;else if(_ch===']'||_ch===')'){if(_dep>0)_dep--;}else if(_ch===' '&&_dep===0)_cut=_k;}"
-        + "if(_cut>0){var _last=_si.slice(_cut+1).trim();var _pref=_si.slice(0,_cut).trim();if(_last&&_pref&&/^[^\\s>+~,]+$/.test(_pref)&&n.matches&&n.matches(_last)){var _ca=n.parentElement||(n.getRootNode&&n.getRootNode().host);for(var _h=0;_h<40&&_ca;_h++){try{if(_ca.matches&&_ca.matches(_pref)){m=true;break;}}catch(_e2){}_ca=_ca.parentElement||(_ca.getRootNode&&_ca.getRootNode().host);}}}}catch(_e){}}"
-        + "if(!m)continue;"
-        + "const v=vis(n);"
-        + "const entry={sig:fps+'|'+r+'|'+snm+'|'+counts[key],score:0,role:r,name:name(n,true),frame:fp,hidden:!v,reason:v?'':_vrs(n),ctx:ctxOf(n)};"
-        + "if(v){if(visResults.length<30)visResults.push(entry);}else{if(hidResults.length<10)hidResults.push(entry);}"
-        + "}"
-        + "const ifs=deepAll(doc,'iframe');"
-        + "for(let j=0;j<ifs.length;j++){try{const fd=ifs[j].contentDocument;if(fd&&fd.body)scan(fd,[...fp,j]);}catch(e){}}"
-        + "}"
-        + "scan(d,[]);"
-        + "const results=visResults.concat(hidResults.slice(0,Math.max(0,30-visResults.length)));"
+        + include_str!("js/selector.js")
         + SELECTOR_DIAG_JS
         + "return{matches:results,diag:diag};})("
         + &sel_js
@@ -527,7 +504,7 @@ const near=[];let scope=deep;
 for(let i=0;i<3&&scope;i++){
 let acts=[];try{acts=[...scope.querySelectorAll('a[href],button,[role=button],[role=menuitem],input:not([type=hidden]),select,textarea')];}catch(_e){}
 const vacts=acts.filter(function(a){const r=a.getBoundingClientRect();return r.width>0&&r.height>0;});
-if(vacts.length){for(const a of vacts.slice(0,4)){const nm2=(a.getAttribute('aria-label')||a.innerText||a.value||'').trim().replace(/\s+/g,' ').slice(0,30);near.push(a.tagName.toLowerCase()+(nm2?(' "'+nm2+'"'):''));}break;}
+if(vacts.length){for(const a of vacts.slice(0,4)){const nm2=(a.getAttribute('aria-label')||a.innerText||(a.type==='password'?'':a.value)||'').trim().replace(/\s+/g,' ').slice(0,30);near.push(a.tagName.toLowerCase()+(nm2?(' "'+nm2+'"'):''));}break;}
 scope=scope.parentElement||(scope.getRootNode&&scope.getRootNode().host);}
 let snippet='';try{const bt=d.body.innerText||'';const i=bt.toLowerCase().indexOf(q);if(i>=0)snippet=bt.slice(Math.max(0,i-60),i+q.length+60).replace(/\s+/g,' ').trim();}catch(_e){}
 return{desc,near,snippet};"#;
@@ -575,8 +552,8 @@ pub(super) fn find_sig_expr(
         + &JS_PREAMBLE
         + "let doc=d;let ox=0,oy=0;const _frs=[];"
         + "for(let i=0;i<frame.length;i++){"
-        + "const ifs=doc.querySelectorAll('iframe');const f=ifs[frame[i]];"
-        + "if(!f)return{ok:false,reason:'frame gone'};"
+        + "const ifs=deepAll(doc,'iframe');const f=ifs[frame[i]];"
+        + "if(!f||!vis(f))return{ok:false,reason:'frame gone or hidden'};"
         + "try{doc=f.contentDocument;if(!doc)return{ok:false,reason:'frame inaccessible'};}catch(e){return{ok:false,reason:'cross-origin'};}"
         + "_frs.push(f);}"
         // A frame's content starts inside its border and padding: offsetting
@@ -586,7 +563,11 @@ pub(super) fn find_sig_expr(
         + "var _reoff=function(){ox=0;oy=0;for(var i=0;i<_frs.length;i++){var f=_frs[i];var ir=f.getBoundingClientRect();var cs=null;try{cs=getComputedStyle(f);}catch(_e){}ox+=ir.x+(f.clientLeft||0)+((cs&&parseFloat(cs.paddingLeft))||0);oy+=ir.y+(f.clientTop||0)+((cs&&parseFloat(cs.paddingTop))||0);}};_reoff();"
         + "const win=doc.defaultView||window;"
         + "const all=deepAll(doc,sel);"
-        + "const fps=frame.join(',');const counts={};"
+        // Only this role/name pair contributes to the target rank. Split
+        // on the first two and last separators so names can include pipes.
+        + "const prefix=frame.join(',')+'|';const sep=sig.indexOf('|',prefix.length);const end=sig.lastIndexOf('|');"
+        + "if(!sig.startsWith(prefix)||sep<0||end<=sep)return{ok:false,reason:'invalid signature'};"
+        + "const wantRole=sig.slice(prefix.length,sep),wantName=sig.slice(sep+1,end),wantRank=Number(sig.slice(end+1));let rank=0;"
         // Editing-host helpers, shared by prepare/clear/check/selhost/type:
         // every input path resolves the EFFECTIVE editing host first - the
         // addressed element's OWN editor when a framework moved focus into
@@ -597,26 +578,28 @@ pub(super) fn find_sig_expr(
         + "var _clr=function(e){try{var _s=(e.getRootNode&&e.getRootNode().getSelection?e.getRootNode().getSelection():null)||(win.getSelection&&win.getSelection());if(_s)_s.selectAllChildren(e);doc.execCommand('delete',false);}catch(_e){}e.dispatchEvent(new Event('input',{bubbles:true}));};"
         + "var _tvr=function(v){return String(v==null?'':v).replace(/\\s+/g,' ').trim();};"
         + "var _read=function(e){if(!e)return '';if('value' in e&&typeof e.value==='string')return e.value;return _tvr(e.innerText||e.textContent||'');};"
-        + "var _dis=function(e){try{return !!(e&&e.matches(':disabled'));}catch(_e){return !!(e&&e.disabled);}};"
+        + "var _dis=function(e){return !!(e&&(e.disabled||e.matches(':disabled')||e.getAttribute('aria-disabled')==='true'));};"
         + "var _isd=function(e){return !!(e&&(_ced(e)||((e.tagName==='INPUT'||e.tagName==='TEXTAREA')&&e.type!=='hidden')));};"
         + "var _cin=function(t,e){for(var x=e,i=0;x&&i<60;i++){if(x===t)return true;x=x.parentNode||x.host||null;}return false;};"
         + "var _rel=function(t,e){return !!(t&&e&&(e===t||_cin(t,e)||_cin(e,t)));};"
-        + "var _own=function(t,e){if(_rel(t,e))return true;var w=t&&t.parentNode;return !!(w&&w!==doc.body&&w!==doc.documentElement&&w.contains&&_ced(e)&&w.contains(e));};"
-        + "var _hostOf=function(t){var a=_deepAct(doc);if(_isd(a)&&(_rel(t,a)||(!_dis(t)&&_own(t,a))))return a;if(t&&t.querySelector){var ii=_ced(t)?null:t.querySelector('textarea,input:not([type=hidden]),[contenteditable]:not([contenteditable=false])');if(ii)return ii;}return t;};"
+        // Only textarea facades may hand off to a sibling rich editor in
+        // their own wrapper. A form or fieldset can hold unrelated inputs.
+        + "var _own=function(t,e){if(!t||t.tagName==='INPUT')return e===t;if(_rel(t,e))return true;var w=t.parentNode;return !!(t.tagName==='TEXTAREA'&&w&&w!==doc.body&&w!==doc.documentElement&&w.tagName!=='FORM'&&w.tagName!=='FIELDSET'&&w.contains&&_ced(e)&&w.contains(e));};"
+        + "var _hostOf=function(t){var a=_deepAct(doc);if(_isd(a)&&!_dis(t)&&_own(t,a))return a;if(t&&t.querySelector){var ii=_ced(t)?null:t.querySelector('textarea,input:not([type=hidden]),[contenteditable]:not([contenteditable=false])');if(ii)return ii;}return t;};"
         + "var _selLen=function(h){try{if(h&&('selectionStart' in h)&&'value' in h){if(h.selectionStart===null||h.selectionEnd===null){return (h===_deepAct(doc)&&typeof h.value==='string')?h.value.length:0;}return Math.abs((h.selectionEnd||0)-(h.selectionStart||0));}var root=h&&h.getRootNode&&h.getRootNode();var s=(root&&root.getSelection?root.getSelection():null)||(doc.getSelection&&doc.getSelection());return (s&&!s.isCollapsed)?String(s).length:0;}catch(_e){return 0;}};"
         + "var _hiddenHost=function(n){var a=_deepAct(doc);if(a&&a!==n&&_isd(a)&&vis(a)&&_own(n,a))return a;var w=n.parentNode;if(!w||!w.querySelectorAll||w===doc.body||w===doc.documentElement)return null;var q=w.querySelectorAll('[contenteditable]:not([contenteditable=false]),textarea,input:not([type=hidden])');var hit=null;for(var j=0;j<q.length;j++){var r=q[j];if(r!==n&&_isd(r)&&vis(r)&&_own(n,r)){if(hit)return null;hit=r;}}return hit;};"
         + "var _away=function(h,t){var a=_deepAct(doc);if(!_isd(a)||_rel(h,a)||_rel(t,a))return null;var nm='';try{nm=(_ced(a)||a.tagName==='TEXTAREA')?String((a.getAttribute&&(a.getAttribute('aria-label')||a.getAttribute('placeholder')))||'').trim():name(a,false);}catch(_e){}return a.tagName.toLowerCase()+(a.id?('#'+String(a.id).slice(0,30)):'')+(nm?(' \"'+nm.slice(0,40)+'\"'):'');};"
         + "var _deepHit=function(d0,x,y){var h=d0.elementFromPoint(x,y),g=0;while(h&&h.shadowRoot&&g++<16){var inn=h.shadowRoot.elementFromPoint(x,y);if(!inn||inn===h)break;h=inn;}return h;};"
         + "var _isFixedSticky=function(e){var cur=e;for(var i=0;i<16&&cur&&cur.nodeType===1;i++){try{var pos=(cur.ownerDocument&&cur.ownerDocument.defaultView||win).getComputedStyle(cur).position;if(pos==='fixed'||pos==='sticky')return true;}catch(_e){}cur=cur.parentElement||(cur.getRootNode&&cur.getRootNode().host)||null;}return false;};"
         + "for(let i=0;i<all.length;i++){const n=all[i];"
-        + "const r=role(n);if(r==='hidden')continue;"
-        + "const nm=name(n,false);"
-        + "const key=r+'\\u0000'+nm;counts[key]=(counts[key]||0)+1;"
-        + "const s=fps+'|'+r+'|'+nm+'|'+counts[key];"
-        + "if(s==="
-        + &sig_js
-        + "){if(!vis(n)){if(mode==='state')return{ok:true,state:stateOf(n)};var _vd=(mode==='check'||mode==='prepare'||mode==='focus')?_hiddenHost(n):null;if(_vd){if(mode!=='check'){try{_vd.scrollIntoView({block:'center',behavior:'instant'});}catch(_e){_vd.scrollIntoView({block:'center'});}_vd.focus();}if(mode==='focus'){var _vfo=false;try{_vfo=_deepAct(doc)===_vd;}catch(_e){}return{ok:true,focused:_vfo,disabled:_dis(_vd)};}return{ok:true,text:_read(_vd),hostKind:(_ced(_vd)?'ce':((_vd.tagName)?_vd.tagName.toLowerCase():'')),hostIsTgt:false,sel:_selLen(_vd),tgtMissing:true,readonly:!!_vd.readOnly};}return{ok:false,reason:'element hidden'};}if(mode==='state')return{ok:true,state:stateOf(n)};"
+        + "if(role(n)!==wantRole||name(n,false)!==wantName)continue;"
+        + "if(++rank===wantRank){"
         + "var tgt=n;if(n.getAttribute&&n.getAttribute('role')==='combobox'&&n.tagName!=='SELECT'){var ii=n.querySelector('textarea,input:not([type=hidden])');if(ii)tgt=ii;}"
+        + if matches!(mode, "focus" | "prepare" | "guard" | "check" | "clear" | "selhost" | "type") {
+            include_str!("js/editor.js")
+        } else {
+            "if(mode==='state')return{ok:true,state:stateOf(n)};if(!vis(n))return{ok:false,reason:'element hidden'};"
+        }
         + "if(mode==='box'){"
         + "var _sr=n.getBoundingClientRect();var _sx=_sr.x+_sr.width/2,_sy=_sr.y+_sr.height/2;if(_sx<0||_sy<0||_sx>=win.innerWidth||_sy>=win.innerHeight||_sx+ox<0||_sy+oy<0||_sx+ox>=window.innerWidth||_sy+oy>=window.innerHeight){try{n.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center',inline:'nearest'});}_reoff();}"
         + "function _lnb(e){return !!(e&&e.tagName&&(e.tagName==='BUTTON'||e.tagName==='A'||e.tagName==='SELECT'||e.tagName==='TEXTAREA'||(e.tagName==='INPUT'&&e.type!=='hidden'))&&(e.tagName!=='A'||!!e.href));}"
@@ -631,38 +614,18 @@ pub(super) fn find_sig_expr(
         + "if(!_ltopOk&&_lfc&&_isFixedSticky(_lfc)){try{n.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center',inline:'nearest'});}_reoff();_lClick=_lbx(n);_lcbx=_lClick[0]+_lClick[2]/2;_lcby=_lClick[1]+_lClick[3]/2;_lfc=_deepHit(doc,_lcbx-ox,_lcby-oy);_ltopOk=(_lfc===n)||_cmpAnc(n,_lfc);}"
         + "var _desc=function(e){if(!e)return null;var t=e.tagName.toLowerCase();var idd=(e.getAttribute&&e.getAttribute('id'))?('#'+e.getAttribute('id')):'';var cl=(typeof e.className==='string'&&e.className.trim())?('.'+e.className.trim().split(/\\s+/).slice(0,2).join('.')):'';var ala=(e.getAttribute&&(e.getAttribute('aria-label')||e.getAttribute('title')))||'';var tx=(e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,30);return t+idd+cl+(ala?(' ['+ala+']'):(tx?(' \"'+tx+'\"'):''));};"
         + "var _ltop=_ltopOk?null:(_lfc?_desc(_lfc):'outside the viewport');"
-        + "return{ok:true,box:_lClick,tag:n.tagName.toLowerCase(),type:n.type||null,disabled:!!((lp(n)||n).disabled)||(n.getAttribute&&n.getAttribute('aria-disabled')==='true'),isTopmost:_ltopOk,hit_tgt:(_lhr+' ['+String(_lht).slice(0,60)+']'),leaf:_lred,top_desc:_ltop};}"
-        + "if(mode==='prepare'){try{tgt.scrollIntoView({block:'center',behavior:'instant'});}catch(_e){tgt.scrollIntoView({block:'center'});}_reoff();tgt.focus();var _ph=_hostOf(tgt);if(_ph&&_ph!==tgt&&_ph!==_deepAct(doc)){try{_ph.focus();}catch(_e){}}const r3=tgt.getBoundingClientRect();return{ok:true,box:[Math.round(r3.x+ox)||0,Math.round(r3.y+oy)||0,Math.round(r3.width)||0,Math.round(r3.height)||0],tag:(tgt.tagName||'').toLowerCase(),type:tgt.type||null,disabled:_dis(tgt),readonly:!!(_ph&&_ph.readOnly),text:_read(_ph),hostKind:(_ced(_ph)?'ce':((_ph&&_ph.tagName)?_ph.tagName.toLowerCase():'')),hostIsTgt:_ph===tgt,sel:_selLen(_ph),tgtMissing:false,away:_away(_ph,tgt)};}"
-        + "if(mode==='focus'){var _fc=tgt;try{if(tgt.tabIndex<0){var _cd=tgt.querySelector('[tabindex],button,a[href],input,select,textarea');if(_cd)_fc=_cd;}}catch(_e){}try{_fc.focus();}catch(_e){}var _fo=false;try{_fo=(_fc.getRootNode().activeElement===_fc)||(_deepAct(doc)===_fc);}catch(_e){}return{ok:true,focused:_fo,disabled:_dis(tgt),away:_away(_hostOf(tgt),tgt)};}"
-        + "if(mode==='clear'){var _ch=_hostOf(tgt);if(!_ch)return{ok:false,reason:'no editable host'};if(_ced(_ch)){_clr(_ch);}else if('value' in _ch){var _cpr=_ch.tagName==='TEXTAREA'?win.HTMLTextAreaElement.prototype:win.HTMLInputElement.prototype;var _cd=Object.getOwnPropertyDescriptor(_cpr,'value');if(_cd&&_cd.set){_cd.set.call(_ch,'');}else{_ch.value='';}_ch.dispatchEvent(new Event('input',{bubbles:true}));_ch.dispatchEvent(new Event('change',{bubbles:true}));}else{return{ok:false,reason:'not an editable field'};}return{ok:true,text:_read(_ch)};}"
+        + "return{ok:true,box:_lClick,tag:n.tagName.toLowerCase(),type:n.type||null,disabled:_dis(lp(n))||_dis(n),isTopmost:_ltopOk,hit_tgt:(_lhr+' ['+String(_lht).slice(0,60)+']'),leaf:_lred,top_desc:_ltop};}"
         + "if(mode==='click'){var _krc=n.getBoundingClientRect();var _kcx=_krc.x+_krc.width/2,_kcy=_krc.y+_krc.height/2;var _khit=null;try{_khit=_deepHit(doc,_kcx,_kcy);}catch(_e){}"
         + "var _ktgt=n;try{if(_khit&&_khit!==n&&(function(a,x){var t=x;for(var i=0;i<40&&t;i++){if(t===a)return true;t=t.parentElement||(t.getRootNode&&t.getRootNode().host)||null;}return false;})(n,_khit)){_ktgt=_khit;}}catch(_e){}"
         + "var _kmk=function(t){var o={bubbles:true,cancelable:true,composed:true,view:win,clientX:_kcx,clientY:_kcy,button:0};if(t.indexOf('pointer')===0){o.pointerId=1;o.pointerType='mouse';o.isPrimary=true;o.buttons=(t==='pointerdown')?1:0;try{return new win.PointerEvent(t,o);}catch(_e2){}}o.buttons=(t==='mousedown')?1:0;return new win.MouseEvent(t,o);};"
         + "['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(t){try{_ktgt.dispatchEvent(_kmk(t));}catch(_e3){}});"
         + "return{ok:true};}"
-        + "if(mode==='check'){var _kh=_hostOf(tgt);return{ok:true,text:_read(_kh),hostKind:(_ced(_kh)?'ce':((_kh&&_kh.tagName)?_kh.tagName.toLowerCase():'')),hostIsTgt:_kh===tgt,sel:_selLen(_kh),tgtMissing:(tgt&&tgt.isConnected===false)?true:false};}"
-        + "if(mode==='selhost'){var _sh=_hostOf(tgt);if(!_sh)return{ok:false,reason:'no editable host'};try{_sh.focus();if('setSelectionRange' in _sh&&'value' in _sh&&_sh.selectionStart!==null){_sh.setSelectionRange(0,(_sh.value||'').length);}else if(!('value' in _sh)){var _s3=(_sh.getRootNode&&_sh.getRootNode().getSelection?_sh.getRootNode().getSelection():null)||doc.getSelection();var _r3=doc.createRange();_r3.selectNodeContents(_sh);_s3.removeAllRanges();_s3.addRange(_r3);}}catch(_e){}return{ok:true,sel:_selLen(_sh)};}"
-        + "if(mode==='type'){var _th=_hostOf(tgt)||tgt;if(!_th||_ced(_th)||!('value' in _th))return{ok:false,reason:'js-type only applies to value fields'};_th.focus();var _tx="
-        + &text_js
-        + ";var _tpr=_th.tagName==='TEXTAREA'?win.HTMLTextAreaElement.prototype:win.HTMLInputElement.prototype;var _tsd=Object.getOwnPropertyDescriptor(_tpr,'value');if(_tsd&&_tsd.set){_tsd.set.call(_th,_tx);}else{_th.value=_tx;}_th.dispatchEvent(new Event('input',{bubbles:true}));_th.dispatchEvent(new Event('change',{bubbles:true}));return{ok:true,text:_read(_th)};}"
-        + "if(mode==='select'){"
-        + "if(n.tagName==='SELECT'){"
-        + "if(_dis(n))return{ok:false,reason:'select disabled'};"
-        + "var opts=[...n.options];var match=opts.find(o=>o.value===" + &text_js + ")||opts.find(o=>o.label.trim()===" + &text_js + ")||opts.find(o=>o.text.trim()===" + &text_js + ")||opts.find(o=>o.label.trim().toLowerCase()===(" + &text_js + ").toLowerCase())||opts.find(o=>o.text.trim().toLowerCase()===(" + &text_js + ").toLowerCase())||opts.find(o=>o.value.toLowerCase()===(" + &text_js + ").toLowerCase());"
-        + "var __lo=function(en){var oo=[...n.options].filter(o=>!en||!_dis(o));return{options:oo.slice(0,80).map(o=>{var t=(o.label||o.text||'').trim().replace(/\\s+/g,' ').split('|').join('¦');var v=(o.value||'').trim().split('|').join('¦');if(t&&v&&t!==v)return t+'='+v;return t||(v?'='+v:'');}).filter(Boolean),ototal:oo.length};};"
-        + "if(match){if(_dis(match)){var _le=__lo(true);return{ok:false,reason:'option disabled',options:_le.options,ototal:_le.ototal};}"
-        + "n.selectedIndex=match.index;n.dispatchEvent(new Event('change',{bubbles:true}));n.dispatchEvent(new Event('input',{bubbles:true}));"
-        + "var _cur=n.options[n.selectedIndex];var _ct=_cur?String(_cur.label||_cur.text||'').trim():'';if(n.selectedIndex!==match.index)return{ok:false,reason:'selection rejected',text:_ct};return{ok:true,text:_ct};}"
-        + "var _la=__lo(false);return{ok:false,reason:'option not found in select',options:_la.options,ototal:_la.ototal};"
-        + "}"
-        + "if(tgt&&(tgt.tagName==='INPUT'||tgt.tagName==='TEXTAREA'))return{ok:false,reason:'text combobox'};"
-        + "return{ok:false,reason:'not a native select'};}"
-        + if mode == "inspect" { include_str!("js/inspect.js") } else { "" }
-        + "if(mode==='read'){var txt=n.innerText||n.textContent||'';if(!txt&&('value' in n)&&n.value)txt=n.value;return{ok:true,text:txt.slice(0,5000)};}"
+        + if matches!(mode, "select" | "selected") { include_str!("js/select.js") } else { "" }
+        + if matches!(mode, "inspect" | "read") { include_str!("js/inspect.js") } else { "" }
         + "if(mode==='hover'){try{n.scrollIntoView({block:'center',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center'});}_reoff();const rect=n.getBoundingClientRect();const cx=rect.x+rect.width/2;const cy=rect.y+rect.height/2;const top=_deepHit(doc,cx,cy);const isTopmost=top===n||n.contains(top);return{ok:true,box:[Math.round(rect.x+ox)||0,Math.round(rect.y+oy)||0,Math.round(rect.width)||0,Math.round(rect.height)||0],isTopmost:isTopmost};}"
         + "if(mode==='scroll_into_view'){try{n.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center',inline:'nearest'});}_reoff();const rect=n.getBoundingClientRect();return{ok:true,box:[Math.round(rect.x+ox)||0,Math.round(rect.y+oy)||0,Math.round(rect.width)||0,Math.round(rect.height)||0]};}"
         + "return{ok:false,reason:'unknown mode'};}}"
-        + "if(mode==='check'){var _a3=_deepAct(doc);try{if(_isd(_a3)&&_ced(_a3)&&role(_a3)===String(sig).split('|')[1]&&name(_a3,false)===textNoScripts(_a3).trim().replace(/\\s+/g,' ').slice(0,120))return{ok:true,text:_read(_a3),hostKind:'ce',hostIsTgt:false,sel:_selLen(_a3),tgtMissing:true};}catch(_e){}}"
+        + "if(mode==='check'){var _a3=_deepAct(doc);try{if(_isd(_a3)&&_ced(_a3)&&role(_a3)===String(sig).split('|')[1]&&name(_a3,false)===textNoScripts(_a3).trim().replace(/\\s+/g,' ').slice(0,120))return{ok:true,text:_read(_a3),hostKind:'ce',hostIsTgt:false,sel:_selLen(_a3),tgtMissing:true,focused:_frs.every(f=>_deepAct(f.ownerDocument)===f)};}catch(_e){}}"
         + "return{ok:false,reason:'not found'};})("
         + &sig_js
         + ","
@@ -686,15 +649,39 @@ pub(super) async fn find_by_sig(
 ) -> Result<FoundElement> {
     let expression = find_sig_expr(sig, mode, text, frame)?;
 
-    let res = cdp
-        .send(
+    let locate = || {
+        cdp.send(
             "Runtime.evaluate",
+            Some(json!({"expression":expression,"returnByValue":true})),
+        )
+    };
+    let pending_focus = |v: &serde_json::Value| {
+        v.pointer("/result/value/reason").and_then(|v| v.as_str()) == Some("pending document focus")
+    };
+    let mut res = locate().await?;
+    if pending_focus(&res) {
+        if crate::page::no_activate_enabled() {
+            return Err(BladeError::NotInteractable(
+                "the tab has no document focus and BLADE_NO_ACTIVATE is set; focus the page before sending keys".into(),
+            ));
+        }
+        // The first Input command delivers pending focus events. A zero
+        // delta outside the viewport changes no selection and emits no
+        // keys. Even insertText("") can erase selected text here.
+        cdp.send(
+            "Input.dispatchMouseEvent",
             Some(json!({
-                "expression": expression,
-                "returnByValue": true,
+                "type":"mouseWheel", "x":-1, "y":-1, "deltaX":0, "deltaY":0
             })),
         )
         .await?;
+        res = locate().await?;
+        if pending_focus(&res) {
+            return Err(BladeError::NotInteractable(
+                "the document did not take focus; no keys dispatched".into(),
+            ));
+        }
+    }
 
     if let Some(exc) = res.get("exceptionDetails") {
         let msg = exc
@@ -743,7 +730,7 @@ pub(super) fn label_route_expr(sig: &str, frame: &[usize]) -> Result<String> {
         .to_string()
         + "const d=document;if(!d||!d.body)return{miss:'gone'};"
         + &JS_PREAMBLE
-        + "let doc=d;for(let i=0;i<frame.length;i++){const ifs=doc.querySelectorAll('iframe');const f=ifs[frame[i]];if(!f)return{miss:'gone'};try{doc=f.contentDocument;if(!doc)return{miss:'cross-origin'};}catch(e){return{miss:'cross-origin'};}}"
+        + "let doc=d;for(let i=0;i<frame.length;i++){const ifs=deepAll(doc,'iframe');const f=ifs[frame[i]];if(!f||!vis(f))return{miss:'gone'};try{doc=f.contentDocument;if(!doc)return{miss:'cross-origin'};}catch(e){return{miss:'cross-origin'};}}"
         + "const all=deepAll(doc,sel);const fps=frame.join(',');"
         // Pass 1: the addressed element (the hidden toggle control).
         + "let ctl=null;const c1={};for(let i=0;i<all.length;i++){const n=all[i];const r=role(n);if(r==='hidden')continue;const nm=name(n,false);const key=r+'\\u0000'+nm;c1[key]=(c1[key]||0)+1;if((fps+'|'+r+'|'+nm+'|'+c1[key])==="

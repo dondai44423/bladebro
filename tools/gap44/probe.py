@@ -373,7 +373,10 @@ try:
         "<iframe id=gapFrame></iframe>"
         "</main>';"
         "document.querySelector('#gapHost').attachShadow({mode:'open'}).innerHTML="
-        "'<div class=gaprow><span class=visible>SHADOW456</span></div>';"
+        "'<div class=gaprow><span class=visible>SHADOW456</span></div>"
+        "<iframe style=opacity:0></iframe>';"
+        "document.querySelector('#gapHost').shadowRoot.querySelector('iframe').contentDocument.body.innerHTML="
+        "'<div class=gaprow><span class=hidden>FRAMEHIDDEN</span></div>';"
         "document.querySelector('#gapFrame').contentDocument.body.innerHTML="
         "'<div class=gaprow><span class=visible>FRAME789</span></div>';"
         "'tpl-ready'"
@@ -395,7 +398,8 @@ try:
     meta = data.get("__blade_meta", {})
     r0 = rows[0] if rows else {}
     ok = (
-        len(rows) == 3
+        len(rows) == 4
+        and any(row.get("visible") == "FRAME789" for row in rows)
         and r0.get("visible") == "VISIBLE123"
         and "hidden" not in r0
         and "hidden" in r0.get("_omitted", [])
@@ -407,6 +411,10 @@ try:
     )
     check("G06 rendered default + raw opt-in + _omitted + empty-distinct + frames", ok,
           short(json.dumps({"rows": len(rows), "r0": r0, "meta": meta})))
+    hidden_frame = next((row for row in rows if row.get("rawh") == "FRAMEHIDDEN"), {})
+    check("G06 invisible iframe in open shadow root requires raw opt-in",
+          "hidden" not in hidden_frame and hidden_frame.get("_omitted") == ["hidden"]
+          and meta.get("omitted") == 2, short(json.dumps(hidden_frame)))
     check("G06 omitted note present", "omitted as not rendered" in t, short(t))
 
     # ── G08: PDF reading ────────────────────────────────────────────────────

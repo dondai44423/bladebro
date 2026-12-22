@@ -31,8 +31,7 @@ use super::artifact_hint;
 ///   `_omitted: ["field", ...]` instead of leaking hidden text into
 ///   structured evidence.
 /// - `css@attr` reads an attribute (intentionally raw by nature).
-/// - `{"sel": "css", "raw": true}` reads RAW text (`innerText || textContent`),
-///   hidden content included — the legacy behavior, now opt-in.
+/// - `{"sel": "css", "raw": true}` reads `textContent`, including hidden descendants.
 /// - Containers and fields are looked up across the light DOM, open shadow
 ///   roots and same-origin frames, all BOUNDED (20k-node budget, 48-frame
 ///   cap); skipped cross-origin frames and budget exhaustion are reported in
@@ -46,6 +45,11 @@ pub(super) fn template_extract_expr(template: &Value, limit: usize) -> Result<St
     let obj = template
         .as_object()
         .ok_or_else(|| BladeError::Other("template must be a JSON object".into()))?;
+    if obj.is_empty() || obj.contains_key("__blade_meta") {
+        return Err(BladeError::Usage(
+            "template requires a list; __blade_meta is reserved for read limits".into(),
+        ));
+    }
     let mut list_builders = Vec::new();
     for (list_name, spec) in obj {
         let container = spec.get("container").and_then(|c| c.as_str()).unwrap_or("");
@@ -64,6 +68,11 @@ pub(super) fn template_extract_expr(template: &Value, limit: usize) -> Result<St
         // {"sel": "...", "raw": true} for intentional hidden-text reads.
         let mut field_code = Vec::new();
         for (fname, fsel) in fields {
+            if fname == "_omitted" {
+                return Err(BladeError::Usage(
+                    "template field _omitted is reserved for hidden values".into(),
+                ));
+            }
             let (sel, raw) = match fsel {
                 Value::String(s) => (s.clone(), false),
                 Value::Object(o) => {
@@ -98,14 +107,16 @@ pub(super) fn template_extract_expr(template: &Value, limit: usize) -> Result<St
             ));
         }
         list_builders.push(format!(
-            "{}:(()=>{{const cs=collect(document,{},st).slice(0,{limit});return cs.map(c=>{{const o={{}};const om=[];{}if(om.length){{o._omitted=om;st.om+=om.length;}}return o;}});}})()",
+            "[{}]:(()=>{{const cs=containers({},{limit});return cs.map(c=>{{const o=Object.create(null);const om=[];{}if(om.length){{o._omitted=om;st.om+=om.length;}}return o;}});}})()",
             serde_json::to_string(list_name)?,
             serde_json::to_string(container)?,
             field_code.join("")
         ));
     }
-    list_builders.push("__blade_meta:{cross:st.cross,budget:st.hit,omitted:st.om}".to_string());
-    Ok(TEMPLATE_EXTRACT_EXPR.replace("__LISTS__", &list_builders.join(",")))
+    list_builders.push("__blade_meta:meta()".to_string());
+    Ok(TEMPLATE_EXTRACT_EXPR
+        .replace("__LIMIT__", &limit.to_string())
+        .replace("__LISTS__", &list_builders.join(",")))
 }
 
 /// The bounded traversal + rendered/raw read script (contract documented on
@@ -121,7 +132,7 @@ pub async fn handle_template_extract(
     let expr = template_extract_expr(template, limit)?;
     page.settle_route(crate::page::ROUTE_BUDGET).await;
 
-    let res = page
+    let mut res = page
         .cdp_ref()
         .send(
             "Runtime.evaluate",
@@ -145,10 +156,11 @@ pub async fn handle_template_extract(
     }
 
     let value = res
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned()
-        .unwrap_or(json!({}));
+        .pointer_mut("/result/value")
+        .map(Value::take)
+        .ok_or_else(|| {
+            BladeError::Other("extract failed: browser returned no template data".into())
+        })?;
     // W2: JSON mode returns a compact, parseable payload only — caveats live in
     // __blade_meta, and an oversized payload is an artifact envelope, not
     // a truncated page.
@@ -205,11 +217,19 @@ pub async fn handle_template_extract(
         ));
     }
     if budget {
-        notes.push_str(
-            "\nnote: traversal node budget reached - results may be partial; narrow the container selector",
-        );
+        notes.push_str("\nnote: 20000-node scan limit reached; results may be partial");
     }
 
+    if let Some(n) = meta.and_then(|m| m["item_limit"].as_u64()) {
+        notes.push_str(&format!(
+            "\nnote: showing at most {n} rows per list; raise limit for more"
+        ));
+    }
+    if let Some(n) = meta.and_then(|m| m["frame_limit"].as_u64()) {
+        notes.push_str(&format!(
+            "\nnote: searched only the first {n} same-origin frames"
+        ));
+    }
     if json_str.len() > 6000 {
         let path = crate::artifacts::write_artifact(&json_str, "json")?;
         let preview: String = json_str.chars().take(600).collect();
@@ -1121,7 +1141,10 @@ mod extract_script_tests {
         assert!(js.contains("__blade_meta"), "meta block present");
         assert!(js.contains("NODE_BUDGET"), "bounded walker present");
         assert!(js.contains("read(c,\".hidden\",true)"), "raw flag threaded");
-        assert!(js.contains("slice(0,25)"), "item limit threaded");
+        assert!(
+            js.contains("containers(\".row\",25)"),
+            "item limit threaded"
+        );
         let has_node = std::process::Command::new("node")
             .arg("--version")
             .stdout(std::process::Stdio::null())

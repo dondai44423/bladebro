@@ -46,9 +46,18 @@ impl Page {
     /// Pipe and Chrome's inspect mode reuse the browser connection for
     /// tab operations because neither offers HTTP discovery.
     pub async fn attach(
+        cdp: CdpSession,
+        base: &str,
+        browser_client: Option<CdpClient>,
+    ) -> Result<Self> {
+        Self::attach_with_model(cdp, base, browser_client, LivePageModel::new()).await
+    }
+
+    pub(super) async fn attach_with_model(
         mut cdp: CdpSession,
         base: &str,
         browser_client: Option<CdpClient>,
+        lpm: LivePageModel,
     ) -> Result<Self> {
         if crate::browser::launched_incognito() && !crate::realbrowser::real_lane() {
             let info = cdp.send("Target.getTargetInfo", None).await?;
@@ -912,7 +921,6 @@ impl Page {
             }
         });
 
-        let lpm = LivePageModel::new();
         // M4+M6: Check for consent banners and block pages after initial load,
         // skipping blank/internal targets (`about:blank`, `chrome://`) where no
         // consent wall or bot challenge can exist (saves 2 CDP round-trips +

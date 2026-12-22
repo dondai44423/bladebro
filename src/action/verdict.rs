@@ -345,6 +345,15 @@ pub(super) fn compute_verdict(
             if let Some(rep) = edit {
                 return type_verdict_text(ref_id, text, rep, lpm);
             }
+            if lpm
+                .element(ref_id)
+                .and_then(|e| e.raw.element_type.as_deref())
+                == Some("password")
+            {
+                return format!(
+                    "outcome: password input on {ref_id} (readback unverified, value hidden)"
+                );
+            }
             let actual = lpm
                 .element(ref_id)
                 .and_then(|e| e.raw.value.as_deref())

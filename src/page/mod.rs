@@ -596,13 +596,26 @@ impl Page {
     /// in the verdict. If the element is truly gone, the error says what
     /// the ref used to be.
     pub async fn act(&mut self, action: crate::action::Action) -> Result<(PageDelta, String)> {
+        self.act_with_key_target(action, None).await
+    }
+
+    pub(crate) async fn act_with_key_target(
+        &mut self,
+        action: crate::action::Action,
+        key_target: Option<crate::action::KeyTarget<'_>>,
+    ) -> Result<(PageDelta, String)> {
         // Manual-control pause (`rb pause`): the person has the browser.
         // Refuse input-dispatching actions so agent and human never fight
         // over clicks/keys; reads and waits still work.
         if crate::realbrowser::input_paused() && action.disrupts_page() {
             return Err(crate::realbrowser::paused_error());
         }
-        let mut heal_note = if let Some(ref_id) = action.ref_id() {
+        // Never rebind a follow-up key to a replacement control.
+        let healable = match key_target {
+            Some(crate::action::KeyTarget::Focus(id)) => Some(id),
+            _ => action.ref_id(),
+        };
+        let mut heal_note = if let Some(ref_id) = healable {
             self.ensure_ref(ref_id).await?
         } else {
             None
@@ -638,13 +651,14 @@ impl Page {
         ) {
             self.clear_doc_response();
         }
-        let result = crate::action::perform_with_network(
+        let result = crate::action::perform_targeted(
             &self.cdp,
             &mut self.lpm,
             &action,
             Some(&self.in_flight),
             Some(&self.route),
             &self.last_mouse,
+            key_target,
         )
         .await;
         // V1b: DOM-drift heal. The model had the ref, but the live
@@ -652,18 +666,19 @@ impl Page {
         // element's identity and retry ONCE before giving up.
         let (delta, verdict) = match result {
             Ok(v) => v,
-            Err(BladeError::ElementNotFound(_)) if action.ref_id().is_some() => {
-                let ref_id = action.ref_id().unwrap().to_string();
+            Err(BladeError::ElementNotFound(_)) if healable.is_some() => {
+                let ref_id = healable.unwrap().to_string();
                 match self.heal_by_identity(&ref_id).await? {
                     Some(note) => {
                         heal_note = Some(note);
-                        crate::action::perform_with_network(
+                        crate::action::perform_targeted(
                             &self.cdp,
                             &mut self.lpm,
                             &action,
                             Some(&self.in_flight),
                             Some(&self.route),
                             &self.last_mouse,
+                            key_target,
                         )
                         .await?
                     }
@@ -762,7 +777,7 @@ impl Page {
         &self.cdp
     }
 
-    /// Has the browser connection been closed (Chrome died)?
+    /// Has the page connection closed (tab detached or browser exited)?
     /// The MCP server checks this before tool calls to self-heal.
     pub fn is_closed(&self) -> bool {
         self.cdp.is_closed()

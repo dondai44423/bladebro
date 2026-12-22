@@ -208,7 +208,13 @@ impl Page {
             let client = CdpClient::connect(t.ws_url()?).await?;
             CdpSession::root(client)
         };
-        Page::attach(session, &self.base, self.browser_client.clone()).await
+        Page::attach_with_model(
+            session,
+            &self.base,
+            self.browser_client.clone(),
+            self.lpm.next_tab(),
+        )
+        .await
     }
 
     /// Switch the session to a different tab (target id from
@@ -292,6 +298,24 @@ impl Page {
         }
         *self = new_page;
         Ok(())
+    }
+
+    /// A page socket closing is not proof that Chrome exited. Only check
+    /// the browser endpoint on a broken session, never on the hot path.
+    pub(crate) async fn browser_reachable(&self) -> bool {
+        match &self.browser_client {
+            Some(client) => !client.is_closed(),
+            None => crate::cdp::version(&self.base).await.is_ok(),
+        }
+    }
+
+    /// Do not silently direct input into another open tab on recovery.
+    pub(crate) async fn replace_closed_tab(&mut self) -> Result<()> {
+        if crate::realbrowser::input_paused() {
+            return Err(crate::realbrowser::paused_error());
+        }
+        let id = self.open_tab_target("about:blank").await?;
+        self.switch_tab(&id).await
     }
 
     /// Is the current tab still alive? A cheap probe used after
