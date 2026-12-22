@@ -34,6 +34,8 @@ A source file selects its module by test name. For UI, framing, artifacts and pl
 
 Choose the parent or caller when tests live elsewhere. A missing match fails. The recipes isolate `BLADE_HOME`. On Linux the suite overlaps independent test binaries, runs browser cleanup alone and includes doctests. The release profile retains thin LTO and full optimization.
 
+Pushes and PRs target five minutes. Linux checks both Mac architectures in parallel with the rest of CI. Windows still runs native tests and checks the CLI. For native Mac tests, run `gh workflow run gate.yml --ref <branch>` on demand. Add `-f intel_mac=true` for Intel. Releases always include native Mac tests.
+
 **Maintainers** use `just ship X.Y.Z` with committed release notes on clean `main`. It prepares the version and atomically pushes the branch and tag. The tag runs the full gate and builds five binaries. The branch still checks Android and the minimum Rust version. GitHub stages the assets first. The launcher waits until npm serves all five native versions. GitHub Latest waits for the launcher. Check `just runs` for this commit. For a transient runner failure, retry failed jobs with `gh run rerun <run-id> --failed`.
 
 If GitHub repeatedly cancels an Apple Silicon build before a runner starts, check that the release has stopped before publication. Run `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f intel_mac=true` to test and package the same tag on Intel. Both Mac binaries still ship. Never start another publication if the launcher is already live.

@@ -1,10 +1,13 @@
 name: Gate
 
-# The release matrix already links and inspects the shipping binaries.
-# Ordinary CI links the native CLI with the same profile as the tests.
+# CI requests the quick path. Direct dispatch and releases include a
+# native Mac. The release matrix links and inspects its own binaries.
 on:
   workflow_call:
     inputs:
+      quick:
+        type: boolean
+        default: false
       revision:
         type: string
         default: ""
@@ -15,6 +18,11 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+    inputs:
+      intel_mac:
+        description: "Run native Mac tests on Intel instead of Apple Silicon"
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,7 +32,7 @@ env:
 jobs:
   lint-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.quick && 5 || 20 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -48,7 +56,7 @@ jobs:
   # Compile non-host cfg paths on four Linux runners without linking.
   cross:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.quick && 5 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,20 +106,22 @@ jobs:
   # Link the CLI once per native platform. Tagged builds link in release.yml.
   native:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.quick && 5 || 25 }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ${{ inputs.intel_mac && 'macos-26-intel' || 'macos-26' }}
-            target: ${{ inputs.intel_mac && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
-            flags: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            flags: "-C target-feature=+crt-static"
+        # Filter before runner allocation. A step condition would still
+        # queue the whole job behind a Mac runner on every push.
+        os: >-
+          ${{ fromJSON(inputs.quick && '["windows-latest"]' ||
+                      inputs.intel_mac && '["windows-latest","macos-26-intel"]' ||
+                      '["windows-latest","macos-26"]') }}
     env:
-      RUSTFLAGS: ${{ matrix.flags }}
-      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-C target-feature=+crt-static' || '' }}
+      CARGO_BUILD_TARGET: >-
+        ${{ matrix.os == 'windows-latest' && 'x86_64-pc-windows-msvc' ||
+            matrix.os == 'macos-26-intel' && 'x86_64-apple-darwin' ||
+            'aarch64-apple-darwin' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -132,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --profile gate --bin bladebro
-          bin=target/${{ matrix.target }}/gate/bladebro
+          bin="target/$CARGO_BUILD_TARGET/gate/bladebro"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             bin="$bin.exe"
             product=$(powershell -NoProfile -Command "(Get-Item '$bin').VersionInfo.ProductName" | tr -d '\r\n')

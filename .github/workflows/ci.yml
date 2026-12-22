@@ -1,8 +1,7 @@
 name: CI
 
-# Fast, blocking feedback only. The browser instruments live in probes.yml
-# (nightly, tag, manual) and the platform builds in release.yml (tag) — this
-# file must stay under ~8 minutes of wall clock or it stops being useful.
+# Five-minute development checks. Both Mac targets compile on Linux.
+# Run Gate manually for native Mac tests. Releases always use the full gate.
 on:
   workflow_dispatch:
   push:
@@ -48,15 +47,13 @@ jobs:
   gate:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result != 'failure' && needs.plan.outputs.tagged != 'true' }}
-    # Exercise the Intel CLI natively on branches. Release tags run the
-    # ARM tests on Apple Silicon, and both paths check both targets.
     uses: ./.github/workflows/gate.yml
     with:
-      intel_mac: true
+      quick: true
 
   msrv:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -80,7 +77,7 @@ jobs:
   # bionic sysroot that ring's C needs.
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

@@ -10,8 +10,8 @@ For development checks, use the [development workflow](CONTRIBUTING.md#developme
 |---|---|---|
 | Linux x86_64 | `fmt`, `clippy --profile gate --workspace --all-targets -- -D warnings`, full Rust suite, MSRV `1.86.0` check | glibc `2.28` `zigbuild` + ABI check + binary smoke in `release.yml`; parallel Chrome suite in `probes.yml`; Chrome approval and Flatpak startup on Ubuntu |
 | Linux ARM64 | Cross `cargo check --all-targets` (`zig cc`) | glibc `2.28` `zigbuild` + ABI check in `release.yml`; physical ARM64/Raspberry Pi browser runtime not run |
-| macOS Apple Silicon (`darwin-arm64`) | Cross check and default native release tests on `macos-26` | Both Mac binaries build together. The host binary runs `--version`. |
-| macOS Intel (`darwin-x64`) | Cross check plus native unit tests and CLI smoke on `macos-26-intel` in branch and PR builds | Manual releases can use Intel for both builds. Browser probes stay on Linux. |
+| macOS Apple Silicon (`darwin-arm64`) | Linux cross-check on pushes and PRs | Native tests default to `macos-26` on releases and manual Gate runs. Both Mac binaries build together for release. |
+| macOS Intel (`darwin-x64`) | Linux cross-check on pushes and PRs | Manual Gate runs and releases can select `macos-26-intel` for native tests and CLI verification. |
 | Windows x86_64 | Cross `cargo check --all-targets` + native check, unit tests (`--lib`), and CLI link (`+crt-static` + PE `VERSIONINFO`) on `windows-latest` | Native `windows-latest` MSVC release binary (`+crt-static`, PE `VERSIONINFO` + `asInvoker` manifest) + binary smoke in `release.yml` |
 | Android (`aarch64-linux-android`) | Source compile check (`ci.yml` NDK job) | Source-level `cfg` guard only; no binary published and no runtime claim |
 
