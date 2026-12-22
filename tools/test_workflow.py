@@ -69,7 +69,7 @@ class Publication(unittest.TestCase):
             fake.write_text("""#!/bin/bash
 case "$1" in
     view)
-        if [[ -e "$REG/bladebro" && "$2" == bladebro-darwin-x64@1.2.3 ]]; then
+        if [[ -e "$REG/bladebro-darwin-x64" && "$2" == bladebro-darwin-x64@1.2.3 ]]; then
             echo E404
             exit 1
         fi
@@ -79,7 +79,7 @@ case "$1" in
         [[ "$name" != "$FAIL" && ! -e "$REG/$name" ]] || exit 1
         if [[ "$name" == bladebro ]]; then
             targets=("$REG"/bladebro-*)
-            [[ ${#targets[@]} == 5 ]] || exit 1
+            [[ ${#targets[@]} == 5 && -e "$REG/confirmed" ]] || exit 1
         fi
         echo "$name" >> "$REG/log"
         : > "$REG/$name" ;;
@@ -88,7 +88,7 @@ esac
 """)
             fake.chmod(0o755)
             # The package index still says 404. Only matching version
-            # metadata with a distribution may unblock Latest.
+            # metadata with a distribution may unblock the launcher.
             curl = root / "bin/curl"
             curl.write_text("""#!/bin/bash
 [[ "${@: -1}" == https://registry.npmjs.org/bladebro-darwin-x64/1.2.3 ]] || exit 1
@@ -120,10 +120,12 @@ fi
                     env={"PATH": str(root / "bin"), "REG": str(root / "registry"), "FAIL": fail},
                 )
 
-            self.assertNotEqual(publish("bladebro-linux-arm64").returncode, 0)
+            self.assertNotEqual(publish("bladebro-darwin-x64").returncode, 0)
             self.assertFalse((root / "registry/bladebro").exists())
             result = publish()
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"waiting for npm: bladebro-darwin-x64", result.stdout)
+            self.assertIn(b"all six packages live", result.stdout)
             self.assertTrue((root / "registry/confirmed").exists())
             self.assertNotEqual(publish().returncode, 0)
             names = (root / "registry/log").read_text().splitlines()

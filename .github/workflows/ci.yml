@@ -48,7 +48,11 @@ jobs:
   gate:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result != 'failure' && needs.plan.outputs.tagged != 'true' }}
+    # Exercise the Intel CLI natively on branches. Release tags run the
+    # ARM tests on Apple Silicon, and both paths check both targets.
     uses: ./.github/workflows/gate.yml
+    with:
+      intel_mac: true
 
   msrv:
     runs-on: ubuntu-latest

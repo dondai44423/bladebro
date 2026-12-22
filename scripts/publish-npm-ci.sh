@@ -122,7 +122,6 @@ if (( failed )); then
     echo "ERROR: a platform failed, launcher withheld" >&2
     exit 1
 fi
-publish_pkg bladebro 0
 
 # npm view can still see a cached package index after a successful publish.
 # Check the exact public version on a miss. This is confirmation only, never
@@ -145,27 +144,33 @@ sys.exit(0 if ok else 1)
 ' "$1" "$VERSION" <<< "$metadata"
 }
 
-# Check all six in parallel and retry only missing versions. Allow a full
-# five-minute cache window plus time for the last round of requests.
-pending=(bladebro "${platforms[@]}")
-deadline=$((SECONDS + 360))
-while (( SECONDS < deadline )); do
-    pids=()
-    for pkg in "${pending[@]}"; do
-        confirm_published "$pkg" &
-        pids+=("$!")
+# npm can accept a tarball minutes before it serves that version. A
+# launcher installed in that interval can silently miss its native package.
+# Share one deadline across both stages and only retry visibility checks.
+wait_for_registry() {
+    local -a pending=("$@") missing pids
+    local pkg i
+    while (( SECONDS < deadline )); do
+        pids=()
+        for pkg in "${pending[@]}"; do
+            confirm_published "$pkg" &
+            pids+=("$!")
+        done
+        missing=()
+        for i in "${!pids[@]}"; do
+            if ! wait "${pids[i]}"; then missing+=("${pending[i]}"); fi
+        done
+        if (( ${#missing[@]} == 0 )); then return 0; fi
+        pending=("${missing[@]}")
+        echo "waiting for npm: ${pending[*]}"
+        sleep 5
     done
-    missing=()
-    for i in "${!pids[@]}"; do
-        if ! wait "${pids[i]}"; then missing+=("${pending[i]}"); fi
-    done
-    if (( ${#missing[@]} == 0 )); then
-        echo "all six packages live at v$VERSION"
-        exit 0
-    fi
-    pending=("${missing[@]}")
-    echo "waiting for npm: ${pending[*]}"
-    sleep 5
-done
-echo "ERROR: registry visibility not confirmed for ${pending[*]} — check before exposing Latest" >&2
-exit 1
+    echo "ERROR: registry visibility not confirmed for ${pending[*]} — check before exposing Latest" >&2
+    return 1
+}
+
+deadline=$((SECONDS + 900))
+wait_for_registry "${platforms[@]}"
+publish_pkg bladebro 0
+wait_for_registry bladebro
+echo "all six packages live at v$VERSION"

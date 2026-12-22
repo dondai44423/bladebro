@@ -2,7 +2,7 @@ name: Release
 
 # The tag starts checks and four parallel build jobs. One Mac builds
 # both architectures. All five binaries must pass before publication.
-# Order: draft assets, platform packages, launcher, registry checks, Latest.
+# Order: draft assets, confirm platform packages, confirm launcher, Latest.
 on:
   push:
     tags: ["v*"]
