@@ -26,7 +26,7 @@ Refs represent controls within the current page. A semantic signature includes f
 
 - **Address before input.** Resolve ambiguity before typing or clicking. Targeted keys require a focus check.
 - **Dispatch mutations once.** Read back results where possible. A quiet DOM or a connection failure does not justify another click. Safe observations can retry.
-- **Report limits on reads.** Truncation, partial extraction and paging limits are visible. Top-level artifact reads skip browser startup. JSON paging counts rows while retaining only the requested slice.
+- **Report limits on reads.** Truncation, partial extraction and paging limits are visible. Top-level artifact reads skip browser startup. JSON paging counts rows while retaining only the requested slice. Text paging validates the full file and counts Unicode characters, using up to four cores on large non-ASCII files.
 - **Recover a closed tab.** A live browser can replace a lost tab with a blank one on the next call. A switch of browser or profile takes precedence over tab recovery.
 - **Close the browser you own.** Owned shutdown requests a graceful browser close so persistent storage can flush before process-tree cleanup. Attached browsers remain under the caller's ownership.
 

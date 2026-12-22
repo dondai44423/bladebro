@@ -28,17 +28,14 @@ Or without a global install: `"command": "npx"`, `"args": ["-y", "bladebro", "mc
 
 ## CLI
 
-The first command auto-starts a local daemon and reuses the same browser across calls:
+On Linux and macOS, the CLI starts a local daemon and shares tabs while Chrome is running. Windows CLI commands run separately. Use MCP to keep tabs between calls on Windows.
 
 ```bash
-bladebro nav https://example.com
-bladebro see content
-bladebro act click e5
-bladebro stop
-
-bladebro see content --json    # single-object JSON output
-bladebro help --json           # full tool schemas + CLI usage
+bladebro see content https://example.com --json
+bladebro help --json
 ```
+
+Run `bladebro stop` to close the Unix daemon and its browser.
 
 ## Agent Integrations
 

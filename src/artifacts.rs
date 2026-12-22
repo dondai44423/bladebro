@@ -202,14 +202,92 @@ fn after_chars(mut text: &str, mut n: usize) -> &str {
     text
 }
 
+// Keep validation strict without counting every prefix again on late
+// pages. A valid block is one UTF-8 chunk with no invalid suffix.
+fn text_block(bytes: &[u8], base: usize) -> Result<(&str, usize)> {
+    let Some(chunk) = bytes.utf8_chunks().next() else {
+        return Ok(("", 0));
+    };
+    if !chunk.invalid().is_empty() {
+        return Err(crate::error::BladeError::Other(format!(
+            "artifact is not UTF-8 at byte {}",
+            base + chunk.valid().len()
+        )));
+    }
+    let text = chunk.valid();
+    Ok((text, text.chars().count()))
+}
+
+fn text_window(bytes: &[u8], offset: usize, limit: usize) -> Result<(String, usize)> {
+    let limit = limit.clamp(1, 200_000);
+    if bytes.is_ascii() {
+        let start = offset.min(bytes.len());
+        let end = (start + limit).min(bytes.len());
+        let (text, _) = text_block(&bytes[start..end], start)?;
+        return Ok((text.to_owned(), bytes.len()));
+    }
+    // A CLI or MCP session processes one request at a time. Share this
+    // read-only buffer across at most four cores for large non-ASCII files.
+    // Small reads stay on the caller's thread. No cached data or offsets
+    // survive a change to the file between pages.
+    let workers = if bytes.len() < 2 * 1024 * 1024 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(workers - 1);
+        let mut start = 0;
+        for i in 1..workers {
+            let mut end = (i * bytes.len() / workers).max(start);
+            // Split before a leading byte, never inside a scalar.
+            while end < bytes.len() && bytes[end] & 0xc0 == 0x80 {
+                end += 1;
+            }
+            let block = &bytes[start..end];
+            match std::thread::Builder::new().spawn_scoped(scope, move || text_block(block, start))
+            {
+                Ok(job) => jobs.push(job),
+                Err(e) => {
+                    // The caller still owns the entire unassigned suffix.
+                    eprintln!("[bladebro] cannot start a text reader ({e}), scanning the remaining bytes on this thread");
+                    break;
+                }
+            }
+            start = end;
+        }
+        let last = text_block(&bytes[start..], start);
+        let mut total = 0;
+        let mut remaining = limit;
+        let mut output = String::new();
+        let parts = jobs
+            .into_iter()
+            .map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        for part in parts.chain(std::iter::once(last)) {
+            let (text, count) = part?;
+            let skip = offset.saturating_sub(total);
+            if skip < count && remaining > 0 {
+                let take = remaining.min(count - skip);
+                let rest = after_chars(text, skip);
+                let end = after_chars(rest, take);
+                output.push_str(&rest[..rest.len() - end.len()]);
+                remaining -= take;
+            }
+            total += count;
+        }
+        Ok((output, total))
+    })
+}
+
 fn artifact_chunk(path: &str, offset: usize, limit: usize) -> Result<ArtifactChunk> {
     let canon = artifact_path(path)?;
-    if std::fs::metadata(&canon)?.len() > MAX_TEXT_ARTIFACT_READ {
+    let size = std::fs::metadata(&canon)?.len();
+    if size > MAX_TEXT_ARTIFACT_READ {
         return Err(crate::error::BladeError::Other(
             "artifact exceeds 64 MiB; read it with a file tool instead".into(),
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(size as usize + 1);
     std::fs::File::open(&canon)
         .map_err(|e| crate::error::BladeError::Other(format!("artifact read: {e}")))?
         .take(MAX_TEXT_ARTIFACT_READ + 1)
@@ -220,14 +298,9 @@ fn artifact_chunk(path: &str, offset: usize, limit: usize) -> Result<ArtifactChu
             "artifact grew beyond 64 MiB; read it with a file tool instead".into(),
         ));
     }
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| crate::error::BladeError::Other(format!("artifact is not UTF-8: {e}")))?;
-    let total = text.chars().count();
+    let (chunk, total) = text_window(&bytes, offset, limit)?;
     let offset = offset.min(total);
-    let next = (offset + limit.clamp(1, 200_000)).min(total);
-    let rest = after_chars(text, offset);
-    let end = after_chars(rest, next - offset);
-    let chunk = rest[..rest.len() - end.len()].to_owned();
+    let next = offset + chunk.chars().count();
     Ok(ArtifactChunk {
         canon,
         chunk,
@@ -282,12 +355,13 @@ pub fn read_artifact_json(path: &str, offset: usize, limit: usize) -> Result<Str
 }
 
 fn json_bytes(canon: &std::path::Path) -> Result<Vec<u8>> {
-    if std::fs::metadata(canon)?.len() > 32 * 1024 * 1024 {
+    let size = std::fs::metadata(canon)?.len();
+    if size > 32 * 1024 * 1024 {
         return Err(crate::error::BladeError::Other(
             "JSON item reads require <=32 MiB; use char paging or a file tool".into(),
         ));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(size as usize + 1);
     std::fs::File::open(canon)?
         .take(32 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
@@ -332,6 +406,29 @@ mod artifact_tests {
         rotate(&dir, &keep, 1, 10, false);
         assert!(keep.exists() && partial.exists() && !old.exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn text_pages_cross_multibyte_boundaries_and_validate_the_entire_file() {
+        // None of the quarter points is on a UTF-8 boundary.
+        let count = 524_289;
+        let text = "🍒".repeat(count);
+        for middle in [count / 4, count / 2, count * 3 / 4] {
+            let (slice, total) = text_window(text.as_bytes(), middle - 3, 9).unwrap();
+            assert_eq!((slice, total), ("🍒".repeat(9), count));
+        }
+        assert_eq!(
+            text_window(text.as_bytes(), usize::MAX, 0).unwrap(),
+            (String::new(), count)
+        );
+        assert_eq!(text_window(b"abc", 2, usize::MAX).unwrap(), ("c".into(), 3));
+        let mut broken = text.into_bytes();
+        broken.pop();
+        let err = text_window(&broken, 0, 2).unwrap_err();
+        let bad_offset = broken.len() - 3;
+        assert!(err.to_string().contains(&bad_offset.to_string()), "{err}");
+        broken.fill(0x80);
+        assert!(text_window(&broken, 0, 2).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Support Matrix
 
-Verification coverage for Bladebro `4.10.0`. The browser checks below run on Linux x86_64. Native builds and unit tests on other platforms have separate coverage.
+Verification coverage for Bladebro `4.10.1`. The browser checks below run on Linux x86_64. Native builds and unit tests on other platforms have separate coverage.
 
 For development checks, use the [development workflow](CONTRIBUTING.md#development-workflow). Commands in the matrix describe CI coverage.
 

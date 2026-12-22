@@ -6,6 +6,7 @@ SECURITY-AUDIT-*.md
 
 # Local build / dev artifacts
 target/
+/.zig-cache/
 dist/
 build/
 .cargo/

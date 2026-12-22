@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Large Unicode file reads validate and count characters in parallel without splitting a character across pages. ASCII paging skips the extra scan, and invalid UTF-8 reports its byte offset.
+- The Linux build cache no longer marks official binaries as modified. The npm guide explains when CLI commands share tabs on each platform.
+
 ## [4.10.0] - 2026-12-22
 
 ### Added
