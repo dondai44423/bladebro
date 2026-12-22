@@ -31,7 +31,9 @@ bladebro act wait text-gone 'Loading...'
 
 Use `url` (and optional `block`) on supported actions to navigate before interacting. Targeted key presses check focus and only activate a background tab; `press` supports `F1`–`F12` and macOS editing chords (`Meta+a`/`c`/`v`/`x`/`z`/`Shift+z`). `type` with `append: true` appends without clearing, fails fast on `readonly` fields, and drives range sliders, color pickers, and date/time inputs natively. `check` and `uncheck` are idempotent on native and ARIA checkboxes/switches. `drag` drags from any element or coordinates to any destination element (including non-button cards and dropzones) or coordinates with biometric pointer motion. Use `act click` for pointer input. Calling `element.click()` in `eval` sends a synthetic event. An accepted click or submit dispatches once, even if the DOM stays quiet. If a disconnect makes a mutation's outcome unknown, inspect its destination before sending another action. Navigation failures caused by empty-body HTTP error responses report the exact status code, reason, and `Retry-After` header when present; landed 4xx/5xx pages attach an `http:` notice. `fill` fields accept optional `nth` and `role`, and `submit` accepts refs, text, or `selector=`/`ref=`/`text=` prefixes.
 
-`read` inspects live control values, including toggle state and select labels. Large results can be offloaded. Select choices report their bound when clipped. An upload resolves hidden `<input type="file">` dropzones, accepts multiple files via `paths`, and verifies delivery in the page. A popup opened by a click or `eval` reports its tab ID. Switch tabs explicitly before acting in it.
+`read` inspects live control values, including toggle state and select labels. Large results can be offloaded. Select choices include blank options and identify the current choice even beyond the preview. Model changes, nearby controls and automatic typing reports hide password values. An explicit `act read` can return the actual password. An upload resolves hidden `<input type="file">` dropzones, accepts multiple files via `paths`, and verifies delivery in the page. A popup opened by a click or `eval` reports its tab ID. Switch tabs explicitly before acting in it. Refresh refs after switching.
+
+`act pdf --path report.pdf` resolves a relative path in the calling directory, including inside CLI plans. An existing file is never replaced. Use a new filename for each export.
 
 `paginate` takes a Next target such as `text=Next`, an extraction mode, and a page cap, forwarding `nth`/`role` and reporting live URLs. `collect` scrolls a list (falling back to nested scrollable containers when the window does not scroll), honors `block` and `format: "json"`, and deduplicates the records it observes. `download` saves a browser attachment by default (honoring `timeout` and deduplicating conflicting filenames). For an HTTP response body without browser credentials, use `body: true` (32 MiB max, respects `timeout`).
 
@@ -58,7 +60,9 @@ Pass `url` (and optional `block`) on `see` to navigate and read/extract in a sin
 
 `logs: "xhr"` lists the deduplicated fetch/XHR endpoints a page called — method, status, the full URL with its query intact, and request header names only — with failures first. `format: "json"` returns structured JSON for `extract`, `artifact`, `changes`, `find`, and all `logs` (`console`, `network`, `xhr`); `clear: true` empties the selected log ring, and reads past 30 endpoints (or 12 KB in JSON mode) offload to an artifact.
 
-Large reads give an artifact path and a paging receipt. With `see artifact="<path>"`, character paging returns JSON envelopes with a `data` string. Join the strings before parsing the payload. For JSON arrays, `items: true` pages complete rows using row offsets. Follow `next_offset` until null. JSON notices can wrap a result as `{data,note}`.
+Choose one read per call. Combine `mode: "content"` with `scope` for Markdown from one subtree. Conflicting reads fail before navigation or log clearing. Templates traverse open shadow roots and same-origin frames. Rendered text is the default. A field with `raw: true` includes hidden text. Check `__blade_meta` for incomplete scans or row limits.
+
+Large reads return a file path. Top-level `see` can page that file without starting Chrome. Use `artifact` with `format: "json"` to receive a `data` string and a character offset. Join the strings before parsing. For JSON lists, add `items: true` to page whole rows, up to 500 rows or 200,000 bytes of row data per call. Follow the returned `next_offset` until null. JSON notices can wrap a result as `{data,note}`.
 
 ## State
 
@@ -85,7 +89,7 @@ Use `act batch` for a straight sequence. Use `run` for conditions, loops, or rea
 ```json
 [
   {"action":"navigate","url":"https://example.com"},
-  {"action":"wait","condition":"element","text":"Example Domain","timeout":10},
+  {"action":"wait","condition":"text","text":"Example Domain","timeout":10},
   {"action":"see","mode":"content"}
 ]
 ```
@@ -94,7 +98,9 @@ Use `act batch` for a straight sequence. Use `run` for conditions, loops, or rea
 bladebro run @steps.json
 ```
 
-For MCP, wrap the array in a `steps` field. Plans validate every static step before the first effect, including unchosen branches. A plan accepts up to 1,000 static steps and 32 nesting levels. A `while` requires a test and step array and accepts a maximum of 100 iterations. `optional: true` allows a runtime failure to be recorded and execution to continue locally. `save_as: "<name>"` captures a step's returned value (e.g. from `eval`, `read`, or `see`) so later steps can interpolate `{{name}}` into string parameters without an extra round-trip. Completed actions remain in effect if a later step stops.
+For MCP, wrap the array in a `steps` field. Plans validate every static step before the first effect, including unchosen branches. A plan accepts up to 1,000 static steps and 32 nesting levels. A `while` requires a test and step array and accepts a maximum of 100 iterations. `optional: true` allows a runtime failure to be recorded and execution to continue locally. Completed actions remain in effect if a later step stops.
+
+Use `condition: "text"` for page prose and `condition: "element"` for a control name or role. A loop resolves `{{name}}` again each iteration. `save_as` captures a step result, including the full value from `eval` or the tab ID from `open-tab` and `switch-tab`. A plan holds up to 8 MiB of saved values. Each step can insert up to 8 MiB of substitutions.
 
 For machine output, MCP `format: "json"` on `run` reports overall `completed` or `stopped` status with one-based top-level steps and their outcomes. Set formats on individual reads when you also need structured step data. CLI `--json` controls the outer command envelope.
 
@@ -110,6 +116,6 @@ MCP returns an image block (`png`, `jpeg`, or `webp`). The CLI saves the image w
 
 ## CLI results and lifetime
 
-The CLI uses a persistent daemon by default. `--no-daemon` runs a single command with its own browser. With the `--json` flag, stdout contains one object with `ok`, `is_error`, and `text`, plus `image_path` for a saved screenshot. Exit codes are 0 for success, 1 for execution failure, and 2 for usage errors. Logs go to stderr.
+On Linux and macOS the CLI shares a daemon by default. If the connection fails, the command reports the failure. `--no-daemon` requests a separate browser explicitly. Windows CLI commands run separately. Use MCP to retain tabs on Windows. With the `--json` flag, stdout contains one object with `ok`, `is_error`, and `text`, plus `image_path` for a saved screenshot. Exit codes are 0 for success, 1 for execution failure, and 2 for usage errors. Logs go to stderr.
 
-`bladebro stop` shuts down its owned daemon/browser. A running daemon retains its launch settings, so stop it after changing browser configuration. For an independently running debug browser, use the attach workflow described in [Browser modes](browser-modes.md).
+On Unix, `bladebro stop` closes the daemon and its owned browser. A running daemon retains its launch settings, so stop it after changing browser configuration. For an independently running debug browser, use the attach workflow described in [Browser modes](browser-modes.md).

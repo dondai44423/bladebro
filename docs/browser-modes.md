@@ -37,6 +37,6 @@ bladebro rb resume
 bladebro rb off
 ```
 
-Pause blocks input, navigation, downloads, collection, and tab operations while you take control. Reads, waits, and eval remain available. Resume re-enables input. Turning the mode off switches back to the agent browser. The CLI restarts its daemon on a lane change. MCP picks up the change on the next use, relaunching an owned browser or detaching an attached one. `rb status --json` reports the current selection and live state.
+Pause blocks input, navigation, downloads, collection, and tab operations while you take control. Reads, waits, and eval remain available. Resume re-enables input. Turning the mode off switches back to the agent browser. On Unix, switching modes restarts the CLI daemon. MCP applies the change on the next browser call, even if the old tab has closed. It relaunches an owned browser or detaches from a caller-owned one. `rb status --json` reports the current selection and live state.
 
 Real-browser mode can act in authenticated sessions. Choose the profile and account you want the agent to use before handing it control. To leave a caller-owned browser open, use attach mode. Owned launches (both agent and real-browser modes) mute audio by default so media players never produce unexpected sound; opt in with `bladebro audio on` (or `BLADE_AUDIO=1`). For visual and idle behavior run `bladebro help rb` or inspect the current settings with `rb status`.

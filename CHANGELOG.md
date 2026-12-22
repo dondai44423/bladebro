@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Read saved results from the CLI or MCP without launching Chrome. Character paging counts Unicode characters. JSON paging keeps large numeric IDs intact.
+- Use `save_as` to reuse a tab ID from `open-tab` or `switch-tab`. A loop picks up updated values on every iteration, and `eval` saves the full result even when the reply points to a file.
+- Extract template rows from same-origin frames inside open shadow roots. Results flag incomplete scans and distinguish rendered text from explicit `raw` reads.
+
+### Changed
+
+- Large pages need fewer DOM scans to address controls, label fields and read long lists. Paging large JSON files keeps only the requested rows in memory.
+- Unix CLI commands reuse the first daemon connection. A failed connection reports the error instead of silently launching a separate browser.
+- Plans reject invalid nested steps before the first action. Saved values are limited to 8 MiB per plan and inserted values to 8 MiB per step.
+
+### Fixed
+
+- Typing, clearing and follow-up keys stop when focus moves to an unrelated editor. Selects, uploads and toggles report when navigation or removal prevents verification.
+- Automatic receipts, nearby-control suggestions and page changes hide passwords. Explicit control reads still return live values.
+- A closed tab can recover without closing the other tabs. Switching profiles takes priority, and stale refs cannot silently point at a control in a different tab.
+- JavaScript that throws a syntax error after changing the page runs once. Conflicting reads fail before navigation or log clearing.
+- Relative PDF paths follow the calling directory through the Unix daemon. File rotation preserves the current result and unfinished downloads.
+- Browser attachment handles IPv6 loopback and stale port files. CLI help describes Windows session lifetime and image formats.
+
 ## [4.9.3] - 2026-12-19
 
 ### Fixed

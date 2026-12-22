@@ -2,7 +2,7 @@
 
 [Bladebro README](../README.md) · [Tool guide](tools.md) · [Browser modes](browser-modes.md)
 
-Bladebro is a Rust program that controls an installed Chromium-family browser over the Chrome DevTools Protocol (CDP). MCP speaks stdio JSON-RPC. The CLI can reuse a daemon or work in one-shot mode. Both reach the same tool handlers.
+Bladebro is a Rust program that controls an installed Chromium-family browser over the Chrome DevTools Protocol (CDP). MCP speaks stdio JSON-RPC. The CLI shares a daemon on Unix and runs one command per process on Windows. Both reach the same tool handlers.
 
 ```text
 MCP client               Terminal
@@ -20,13 +20,14 @@ MCP client               Terminal
 
 Perception takes structural information from the live DOM, assigns compact refs, and preserves the current model across calls. Actions normally return an observable verdict and a delta. Content, outline, filtered controls, and screenshots are separate views, so an agent can choose the detail it needs.
 
-Refs represent controls within the current page. A semantic signature includes frame, role, name, and rank. A structural fingerprint helps re-resolve controls when the underlying DOM node is replaced. If a different item takes a slot, the model can retire the old ref and issue a new one. Form controls keep their refs during ordinary editing. Refresh refs after navigation or a tab switch.
+Refs represent controls within the current page. A semantic signature includes frame, role, name, and rank. A structural fingerprint helps re-resolve controls when the underlying DOM node is replaced. If a different item takes a slot, the model can retire the old ref and issue a new one. Form controls keep their refs during ordinary editing. Tab switches clear the previous model and keep the ref counter moving. Refresh refs after navigation or a tab switch.
 
 ## Actions and recovery
 
 - **Address before input.** Resolve ambiguity before typing or clicking. Targeted keys require a focus check.
 - **Dispatch mutations once.** Read back results where possible. A quiet DOM or a connection failure does not justify another click. Safe observations can retry.
-- **Report limits on reads.** Truncation, partial extraction, and artifact pagination are visible to the caller.
+- **Report limits on reads.** Truncation, partial extraction and paging limits are visible. Top-level artifact reads skip browser startup. JSON paging counts rows while retaining only the requested slice.
+- **Recover a closed tab.** A live browser can replace a lost tab with a blank one on the next call. A switch of browser or profile takes precedence over tab recovery.
 - **Close the browser you own.** Owned shutdown requests a graceful browser close so persistent storage can flush before process-tree cleanup. Attached browsers remain under the caller's ownership.
 
 ## State and layout

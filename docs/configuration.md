@@ -34,7 +34,7 @@ Embedded `user:pass@` credentials are refused at launch. Use an endpoint you can
 
 | Setting | Default or effect |
 |---|---|
-| `BLADE_NO_ACTIVATE=1` | Keep Bladebro from raising the browser window on input, navigation, and tab operations (`open-tab` opens in the background and reports that input focus is suppressed; initial browser launch on macOS/Windows still opens Chrome's normal window). |
+| `BLADE_NO_ACTIVATE=1` | Suppress window activation on input, navigation and tab changes. New tabs open in the background. Targeted keys stop if the document lacks focus. Initial launch on macOS and Windows still opens Chrome’s normal window. |
 | `BLADE_AUDIO` | `0`/`off` (default — browser audio is muted via `--mute-audio`) or `1`/`on` to opt in to audible playback. Persist with `bladebro audio on` / `bladebro audio off`. |
 | `BLADE_LOCALE` | Locale, default `en-US`. |
 | `BLADE_TZ` | Override timezone using an IANA name such as `Asia/Kathmandu`. |
@@ -42,7 +42,7 @@ Embedded `user:pass@` credentials are refused at launch. Use an endpoint you can
 | `BLADE_PACE=off` | Disable the input pacing governor. |
 | `BLADE_NO_COMPRESS=1` | Disable automatic output pruning. |
 | `BLADE_PLAIN=1` | Suppress ANSI styling in CLI output. |
-| `BLADE_CMD_TIMEOUT` | Daemon response timeout in seconds, default 300. |
+| `BLADE_CMD_TIMEOUT` | Timeout in seconds for sending a command to the Unix daemon and waiting for its reply. Defaults to 300 seconds. Check the page before retrying a timed-out action. |
 | `BLADE_IDLE_TIMEOUT` | Seconds of inactivity before an eligible owned **browser** closes (`0` disables; default `600`; skipped on the real-browser lane unless `rb idle-shutdown on`). Does **not** exit the `bladebro` CLI daemon (`bladebro stop` exits it) or a `bladebro mcp` stdio server (closing the client's stdio transport exits it). |
 | `BLADE_NO_UPDATE_CHECK=1` | Skip update checks. |
 | `BLADE_TRANSPORT=pipe` | Select the optional MCP DevTools pipe. Default is WebSocket. |

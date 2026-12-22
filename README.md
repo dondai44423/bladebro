@@ -33,7 +33,7 @@ bladebro see content
 bladebro stop
 ```
 
-The first browser command starts a local daemon. Later calls use the same tabs and page state until you stop it. Run `bladebro doctor` if Chrome or its display cannot start. Linux, macOS, and Windows are available as [prebuilt binaries](docs/setup.md#prebuilt-binaries).
+On Linux and macOS, CLI commands share tabs through a local daemon while Chrome is running. Windows CLI commands run separately. Use MCP on Windows to keep tabs between calls. Run `bladebro doctor` if Chrome or its display cannot start. Linux, macOS, and Windows are available as [prebuilt binaries](docs/setup.md#prebuilt-binaries).
 
 ### Connect an agent
 
