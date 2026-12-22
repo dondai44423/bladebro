@@ -124,14 +124,35 @@ if (( failed )); then
 fi
 publish_pkg bladebro 0
 
-# Check all six in parallel. Keep registry confirmation as the final
-# requirement for Latest and only retry versions still missing.
+# npm view can still see a cached package index after a successful publish.
+# Check the exact public version on a miss. This is confirmation only, never
+# permission to retry a publish or skip the duplicate checks above.
+confirm_published() {
+    local metadata
+    if is_published "$1"; then
+        return 0
+    elif [[ $? != 1 ]]; then
+        return 2
+    fi
+    metadata=$(curl -fsS --max-time 10 "https://registry.npmjs.org/$1/$VERSION") || return 1
+    python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+dist = data.get("dist") or {}
+ok = (data.get("name") == sys.argv[1] and data.get("version") == sys.argv[2]
+      and dist.get("integrity") and dist.get("tarball"))
+sys.exit(0 if ok else 1)
+' "$1" "$VERSION" <<< "$metadata"
+}
+
+# Check all six in parallel and retry only missing versions. Allow a full
+# five-minute cache window plus time for the last round of requests.
 pending=(bladebro "${platforms[@]}")
-deadline=$((SECONDS + 300))
+deadline=$((SECONDS + 360))
 while (( SECONDS < deadline )); do
     pids=()
     for pkg in "${pending[@]}"; do
-        is_published "$pkg" &
+        confirm_published "$pkg" &
         pids+=("$!")
     done
     missing=()

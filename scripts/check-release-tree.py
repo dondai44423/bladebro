@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Release tree consistency check — run by the release workflow's plan job.
 
-One version lives in three places (Cargo.toml, the six npm manifests, the
-CHANGELOG heading); a mismatch is a broken release, so a tag that does not
-match the tree fails here before any runner builds anything.
+The tag, Rust manifest and lockfile, npm launcher and five native packages,
+and changelog must agree before any runner builds binaries.
 """
 
 import json
@@ -36,6 +35,11 @@ def main() -> None:
     if not match or match.group(1) != version:
         fail(f"Cargo.toml version is {match.group(1) if match else 'missing'}, tag says {version}")
 
+    lock = Path("Cargo.lock").read_text()
+    locked = re.findall(r'^\[\[package\]\]\nname = "bladebro"\nversion = "([^"]+)"', lock, re.MULTILINE)
+    if locked != [version]:
+        fail(f"Cargo.lock must contain exactly one bladebro package at {version}")
+
     for name in PACKAGES:
         path = Path("npm") / name / "package.json"
         if not path.is_file():
@@ -45,7 +49,10 @@ def main() -> None:
             fail(f"{path}: name is {data.get('name')!r}")
         if data.get("version") != version:
             fail(f"{path}: version is {data.get('version')!r}, tag says {version}")
-        for dep, want in data.get("optionalDependencies", {}).items():
+        deps = data.get("optionalDependencies", {})
+        if name == "bladebro" and set(deps) != set(PACKAGES[1:]):
+            fail(f"{path}: optionalDependencies must include exactly the five native packages")
+        for dep, want in deps.items():
             if want != version:
                 fail(f"{path}: optional dependency {dep} is {want!r}, want {version}")
         if not (path.parent / "LICENSE").is_file():

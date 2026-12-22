@@ -69,6 +69,10 @@ class Publication(unittest.TestCase):
             fake.write_text("""#!/bin/bash
 case "$1" in
     view)
+        if [[ -e "$REG/bladebro" && "$2" == bladebro-darwin-x64@1.2.3 ]]; then
+            echo E404
+            exit 1
+        fi
         if [[ -e "$REG/${2%@*}" ]]; then echo 1.2.3; else echo E404; exit 1; fi ;;
     publish)
         name=${PWD##*/}
@@ -83,6 +87,20 @@ case "$1" in
 esac
 """)
             fake.chmod(0o755)
+            # The package index still says 404. Only matching version
+            # metadata with a distribution may unblock Latest.
+            curl = root / "bin/curl"
+            curl.write_text("""#!/bin/bash
+[[ "${@: -1}" == https://registry.npmjs.org/bladebro-darwin-x64/1.2.3 ]] || exit 1
+if [[ ! -e "$REG/stale" ]]; then
+    : > "$REG/stale"
+    echo '{"name":"bladebro-darwin-x64","version":"1.2.2","dist":{"integrity":"test","tarball":"test"}}'
+else
+    : > "$REG/confirmed"
+    echo '{"name":"bladebro-darwin-x64","version":"1.2.3","dist":{"integrity":"test","tarball":"test"}}'
+fi
+""")
+            curl.chmod(0o755)
             sleep = root / "bin/sleep"
             sleep.write_text("#!/bin/bash\nexit 0\n")
             sleep.chmod(0o755)
@@ -106,6 +124,7 @@ esac
             self.assertFalse((root / "registry/bladebro").exists())
             result = publish()
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "registry/confirmed").exists())
             self.assertNotEqual(publish().returncode, 0)
             names = (root / "registry/log").read_text().splitlines()
             self.assertEqual(len(names), 6)
