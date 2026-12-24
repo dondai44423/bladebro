@@ -92,6 +92,9 @@ impl Page {
         // `Runtime.enable` changes console buffering behavior, making
         // `console.log(new Error())` trigger serialization (and thus getter
         // calls on Error.stack) only when CDP is connected.
+        // A tab can already be loading when we attach. Keep events emitted
+        // during setup, including requests begun before DOMContentLoaded.
+        let network_events = cdp.subscribe();
         tokio::try_join!(cdp.enable("Page"), cdp.enable_network())?;
         // Resolve the main frame id up front so isolated-world helpers
         // (`wait_for_load`, etc.) run in the isolated world from the very start
@@ -458,8 +461,6 @@ impl Page {
             }
         });
 
-        // Spawn the network-tracker task: counts in-flight requests so settle
-        // can wait for data to arrive, not just DOM stability.
         let ambient: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
         // V19: download-watch task. Page.setDownloadBehavior (M17, above) already
@@ -563,7 +564,7 @@ impl Page {
             }
         });
 
-        let in_flight: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+        let (mut requests, in_flight) = network::Requests::new();
         // Client-side route-transition epoch: `Page.navigatedWithinDocument`
         // events bump it (a router moved the url before the content painted).
         let route = Arc::new(RouteEpoch::new());
@@ -573,38 +574,20 @@ impl Page {
         let xhr_log: Arc<Mutex<std::collections::VecDeque<XhrEntry>>> =
             Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let cdp_for_net = cdp.clone();
-        let net_counter = in_flight.clone();
+        let mut rx = network_events;
         let net_log_t = net_log.clone();
         let doc_response_t = doc_response.clone();
         let xhr_log_t = xhr_log.clone();
         let route_t = route.clone();
         let network_task = tokio::spawn(async move {
             use std::collections::HashMap;
-            let mut rx = cdp_for_net.subscribe();
-            // Track request IDs with timestamps: requestWillBeSent fires
-            // once per REDIRECT HOP for the same requestId while
-            // loadingFinished fires once — a counter drifts +1 per hop and
-            // eventually every settle waits the full timeout.
-            // Timestamps let us sweep stale entries (data URLs, long-poll,
-            // server-sent events that never fire loadingFinished).
-            let mut open: std::collections::HashMap<String, std::time::Instant> =
-                std::collections::HashMap::new();
             // Pending request metadata for the V8 net log.
             let mut pending: HashMap<String, (String, String, i64)> = HashMap::new();
             // Active main-frame Document requestId for HTTP status/Retry-After tracking.
             let mut doc_req_id: Option<String> = None;
-            let mut last_sweep = std::time::Instant::now();
-            let mut sweep_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
-                // Sweep on a timer too: a stuck request must expire even when
-                // no further network events arrive to wake the loop (a pinned
-                // counter made every settle pay its drain plateau).
-                let msg = tokio::select! {
-                    m = rx.recv() => Some(m),
-                    _ = sweep_tick.tick() => None,
-                };
-                match msg {
-                    Some(Ok(ev)) if ev.method == "Network.requestWillBeSent" => {
+                match rx.recv().await {
+                    Ok(ev) if ev.method == "Network.requestWillBeSent" => {
                         // WebSocket/EventSource "requests" never fire
                         // loadingFinished — counting them pinned the in-flight
                         // counter indefinitely on any page holding a socket.
@@ -637,10 +620,12 @@ impl Page {
                                 }
                             }
                             pending.clear();
-                            open.clear();
+                            requests.reset(false);
                         }
                         if !id.is_empty() && ty != "WebSocket" && ty != "EventSource" {
-                            open.insert(id.to_string(), std::time::Instant::now());
+                            if !requests.start(id, ty) {
+                                continue;
+                            }
                             let req = ev.params.get("request");
                             let method = req
                                 .and_then(|r| r.get("method"))
@@ -709,7 +694,7 @@ impl Page {
                             pending.insert(id.to_string(), (method, url, 0));
                         }
                     }
-                    Some(Ok(ev)) if ev.method == "Network.responseReceivedExtraInfo" => {
+                    Ok(ev) if ev.method == "Network.responseReceivedExtraInfo" => {
                         let id = ev
                             .params
                             .get("requestId")
@@ -748,7 +733,7 @@ impl Page {
                             }
                         }
                     }
-                    Some(Ok(ev)) if ev.method == "Network.responseReceived" => {
+                    Ok(ev) if ev.method == "Network.responseReceived" => {
                         let id = ev
                             .params
                             .get("requestId")
@@ -805,7 +790,7 @@ impl Page {
                             }
                         }
                     }
-                    Some(Ok(ev))
+                    Ok(ev)
                         if ev.method == "Network.loadingFinished"
                             || ev.method == "Network.loadingFailed" =>
                     {
@@ -815,7 +800,7 @@ impl Page {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if !id.is_empty() {
-                            open.remove(id);
+                            requests.finish(id);
                             if let Ok(mut log) = xhr_log_t.lock() {
                                 if let Some(e) = log.iter_mut().rev().find(|e| e.id == id) {
                                     e.done = true;
@@ -874,7 +859,7 @@ impl Page {
                     // immediately: invalidate it here so click/back/reload
                     // navigations never hit "Cannot find context" on the next
                     // isolated eval.
-                    Some(Ok(ev)) if ev.method == "Page.frameNavigated" => {
+                    Ok(ev) if ev.method == "Page.frameNavigated" => {
                         if ev
                             .params
                             .get("frame")
@@ -889,7 +874,7 @@ impl Page {
                     // guard so the next read waits for the swap instead of
                     // answering with the old route's content (iframes' own
                     // same-document moves are ignored there).
-                    Some(Ok(ev)) if ev.method == "Page.navigatedWithinDocument" => {
+                    Ok(ev) if ev.method == "Page.navigatedWithinDocument" => {
                         if route_t.on_navigated_within_document(&ev.params, &main_frame) {
                             if let Ok(mut log) = net_log_t.lock() {
                                 log.clear();
@@ -897,27 +882,13 @@ impl Page {
                             pending.clear();
                         }
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
-                        // Events were dropped — the set may now hold stale IDs.
-                        // Clear rather than risk a permanently blocked settle.
-                        open.clear();
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        requests.reset(true);
                         pending.clear();
                     }
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                    None => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                // Periodic sweep: remove entries older than 8 seconds.
-                // Data URLs, long-poll connections, and server-sent events
-                // may never fire loadingFinished. 8s is the in-flight horizon:
-                // a legit resource still loading after that is a download, not
-                // a page-load blocker.
-                if last_sweep.elapsed().as_secs() >= 1 {
-                    open.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(8));
-                    pending.retain(|id, _| open.contains_key(id));
-                    last_sweep = std::time::Instant::now();
-                }
-                net_counter.store(open.len(), std::sync::atomic::Ordering::Relaxed);
             }
         });
 
@@ -1022,8 +993,7 @@ impl Page {
             ),
         };
 
-        let cap = capture(&page.cdp).await?;
-        page.lpm.ingest(cap);
+        page.recapture().await?;
         Ok(page)
     }
 }

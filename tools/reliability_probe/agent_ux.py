@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,11 +33,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         <select id="labelled" aria-label="Labelled"><option value="first">First</option><option value="code" label="Shown label">Different inner text</option></select>
         <select id="multi" multiple aria-label="Multi"><option value="a" selected>A</option><option value="b" selected>B</option></select>
         <div id="shadow"></div><iframe srcdoc="&lt;input aria-label='Framed' value='frame live'&gt;"></iframe>
+        <form><input id="code" aria-label="Postal" required pattern="[0-9]{5}" maxlength="5" value="abc">
+        <input id="custom" aria-label="Custom" aria-invalid="true"><input type=password aria-label="Secret" id="pw"></form>
+        <script>window.invalids=0;document.addEventListener('invalid',()=>invalids++,true);
+        document.getElementById('pw').setCustomValidity('DO_NOT_ECHO');</script>
         <script>window.effects=0;nameField=document.querySelector('#name');nameField.value='live Unicode 日本';
         document.querySelector('#notes').value='live notes';document.querySelector('#consent').indeterminate=true;
         document.querySelector('#large').value='日'.repeat(9000)+'TAIL';
         document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<input aria-label="Shadow" value="shadow live">';
         for(let i=0;i<90;i++)document.querySelector('#many').add(new Option('Choice '+i,''+i));document.querySelector('#many').selectedIndex=89;</script>'''.encode()
+        if self.path == '/bounds':
+            body = (b'<!doctype html><body>' + b'<span></span>'*20001 +
+                    b'<div id="host"></div><script>document.getElementById("host").attachShadow({mode:"open"})'
+                    b'.innerHTML="<button id=beyond>Deep</button>"</script>')
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -123,6 +132,42 @@ try:
                 check('fieldset disabled state inherited', read(selector='#disabled').get('disabled') is True)
                 text,error=call('act',action='eval',js='document.activeElement.tagName',format='json')
                 check('inspection does not move focus', not error and payload(text)=='BODY')
+                text,error=call('see',filter=':invalid')
+                check('invalid filter distinguishes native, ARIA and barred controls',
+                      not error and 'patternMismatch' in text and 'aria-invalid' in text and 'customError' in text
+                      and 'DO_NOT_ECHO' not in text and '"Empty"' not in text)
+                code=read(selector='#code')
+                check('read exposes the actionable constraint', code.get('invalid')=='patternMismatch'
+                      and code.get('pattern')=='[0-9]{5}' and code.get('maxlength')=='5')
+                text,error=call('see',extract='forms',format='json')
+                check('form extraction omits values and validation messages',not error and 'patternMismatch' in text
+                      and 'DO_NOT_ECHO' not in text and 'abc' not in text)
+                text,error=call('run',format='json',steps=[
+                    dict(action='see',find='Postal',format='json',save_as='postal'),
+                    dict(action='type',ref='{{postal#/matches/0/ref}}',text='90210'),
+                    dict(action='read',selector='#code',format='json',save_as='entry'),
+                    dict(action='type',selector='#code',text='{{entry#/absent}}')])
+                receipt=payload(text)
+                check('JSON pointer targets the right field and missing path stops before typing',
+                      not error and receipt.get('stopped_at')==4 and 'missing JSON path' in text
+                      and read(selector='#code').get('value')=='90210')
+                text,error=call('see',filter=':focused')
+                check('focus filter follows the edited field',not error and '"Postal"' in text and '"Custom"' not in text)
+                text,error=call('see',filter=':invalid')
+                check('corrected field drops from invalid results', not error and '"Postal"' not in text)
+                text,error=call('act',action='eval',js='window.invalids',format='json')
+                check('reading validity fires no invalid events', not error and payload(text)==0)
+                call('act',action='eval',js="""for(let i=0;i<40;i++){
+                    const b=document.createElement('button');b.textContent='Row '+i;document.body.append(b)
+                }""")
+                text,error=call('see',find='Row ',format='json')
+                rows=payload(text)
+                check('find counts the full set but only returns the best 30',
+                      not error and rows.get('total')==40 and rows.get('complete') is False and
+                      len(rows.get('matches',[]))==30 and rows['matches'][-1]['name']=='Row 29')
+                call('act',action='eval',js="""for (const b of document.querySelectorAll('button')) {
+                    if(b.textContent.startsWith('Row '))b.remove()
+                }""")
                 labelled=read(selector='#labelled'); choices=labelled.get('options',[])
                 check('native option visible label retained', len(choices)==2 and choices[1].get('label')=='Shown label')
                 text,error=call('act',action='select',selector='#labelled',option=choices[1]['label'] if len(choices)==2 else 'Shown label')
@@ -172,6 +217,29 @@ try:
                     text,error=call('see',artifact=large_run['artifact'],format='json',limit=100000)
                     full=payload(payload(text).get('data',''))
                     check('all run results survive offload', not error and full.get('status')=='completed' and len(full.get('results',[]))==20 and all('Japan' in r.get('output','') for r in full.get('results',[])))
+                call('act',action='eval',js=r"""nameField.value='a'.repeat(199)+'😉';
+                    nameField.placeholder='literal\\ud800'+String.fromCharCode(0xd800)""")
+                text,error=call('see',filter='Name')
+                check('a split emoji and malformed page text cannot break a model read',
+                      not error and '"Name"' in text)
+                # Offscreen predecessors still determine identity. A fixed
+                # button below them in DOM order must keep the correct ref.
+                call('act',action='eval',js="""document.body.innerHTML =
+                    '<div style="height:10000px"></div><button>Repeat</button>' +
+                    '<button id="fixed" style="position:fixed;top:10px">Repeat</button>' +
+                    '<button>Tail</button>'.repeat(150);
+                    document.querySelector('#fixed').onclick=()=>window.hit='fixed'""")
+                text,error=call('see',filter='Repeat')
+                check('fixed control survives offscreen tail',not error and '1 of 1' in text and '"Repeat"' in text)
+                ref = re.search(r'\be\d+\b',text)
+                if ref:
+                    call('act',action='click',ref=ref.group())
+                text,error=call('act',action='eval',js='window.hit',format='json')
+                check('offscreen duplicate retains its rank',ref and not error and payload(text)=='fixed')
+                text,error=call('act',action='navigate',url='http://127.0.0.1:'+str(server.server_port)+'/bounds')
+                check('wide page exposes the target past the walk cap',not error and 'Deep' in text)
+                text,error=call('act',action='wait',condition='selector-gone',selector='#beyond',timeout=0)
+                check('bounded walks never prove absence',error and 'cannot verify absence' in text)
             finally:
                 proc.stdin.close()
                 proc.wait(timeout=30)

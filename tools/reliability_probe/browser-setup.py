@@ -29,10 +29,26 @@ def check(name, condition, detail=None):
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         REQUESTS.append(self.path)
+        if self.path in ('/late.js', '/late-data', '/active'):
+            time.sleep(3.5 if self.path == '/active' else 1.2)
+            js = self.path == '/late.js'
+            data = b'document.querySelector("h1").textContent="Deferred done"' if js else b'Fetch done'
+            self.send_response(200)
+            self.send_header('Content-Type','text/javascript' if js else 'text/plain')
+            self.end_headers()
+            self.wfile.write(data)
+            return
         body = b'''<title>Setup fixture</title><h1 id="route"></h1>
         <button onclick="fetch('/effect',{method:'POST'})">Send once</button>
         <script>function render(){document.querySelector('h1').textContent=location.pathname+location.search+location.hash}
         addEventListener('hashchange',render);render()</script>'''
+        if self.path == '/defer':
+            body += b'<script defer src="/late.js"></script>'
+        elif self.path == '/slow':
+            body += b'<script>fetch("/late-data").then(r=>r.text()).then(v=>document.querySelector("h1").textContent=v)</script>'
+        elif self.path == '/actions':
+            body += b'''<button onclick="setTimeout(()=>this.textContent='Rendered',200)">Delayed</button>
+            <button onclick="setTimeout(()=>location.href='/defer',80)">Next</button>'''
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -87,6 +103,19 @@ def owned_browser(root, origin, mode, raw=False):
         count = len(REQUESTS)
         cli(env, 'nav', origin + '/')
         check(label + ' equivalent root navigation does not reload', len(REQUESTS) == count)
+        if mode == '0' and not raw:
+            for suffix, content in [('/defer','Deferred done'),('/slow','Fetch done')]:
+                text, _ = cli(env, 'nav', origin + suffix)
+                check('navigation waits for ' + suffix, content in text, text)
+            evaluate("fetch('/active');true")
+            text, _ = cli(env,'act','wait','network-idle','--timeout','2',ok=False)
+            check('a pending request cannot satisfy network idle','wait timeout' in text,text)
+            cli(env,'act','wait','network-idle','--timeout','4')
+            cli(env, 'nav', origin + '/actions')
+            text, _ = cli(env, 'act', 'click', '--text', 'Delayed')
+            check('a delayed click effect is observed before returning', 'Rendered' in text, text)
+            text, _ = cli(env, 'act', 'click', '--text', 'Next')
+            check('committed click waits for deferred destination content', 'Deferred done' in text, text)
         for suffix in ('/#first', '/#second', '/route', '/route/', '/?view=x'):
             text, elapsed = cli(env, 'nav', origin + suffix)
             check(label + ' exact URL ' + suffix, evaluate('location.href') == origin + suffix, text)

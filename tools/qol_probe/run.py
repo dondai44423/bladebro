@@ -25,8 +25,7 @@ Asserted behaviors (the contract):
      the old build made impossible)
   7. fill works as a batch step and as a run step (act-parity; both surfaces
      used to reject it — the schema/runtime enum-drift class)
-  8. wait steps report condition match vs timeout→else; 'else' on a settle
-     condition errors by name instead of being silently ignored
+  8. wait steps distinguish matches and timeout branches, including DOM quiet
   9. extract=auto picks substance over unit-count fragments (extract.html:
      clean titles/urls/prices, no "2 units" garbage)
  10. the pause contract (`rb pause`): every disruptive path refuses (url=
@@ -320,6 +319,18 @@ def run_fixture():
         editor = ev('(document.getElementById("editor")||{innerText:""}).innerText')
         check("chord cleared the live editor", norm(editor) == "", repr(editor))
 
+        ev("window.keys=[];byId('plain-text').onkeydown=e=>keys.push([e.key,e.location,e.shiftKey]);true")
+        cli("act", "type", "--selector", "#plain-text", "AB!a")
+        cli("act", "press", "Plus")
+        check("Shift stays down across uppercase runs and Plus inserts its glyph",
+              ev("byId('plain-text').value") == "AB!a+" and ev("keys") == [
+                  ["Shift",1,True],["A",0,True],["B",0,True],["!",0,True],
+                  ["a",0,False],["Shift",1,True],["+",0,True]])
+        rc, out = cli_rc("act", "type", "--selector", "#plain-text", "changed", "--press", "Shift+NoSuchKey")
+        check("invalid follow-up leaves the field untouched",
+              rc != 0 and "unsupported key" in out and ev("byId('plain-text').value") == "AB!a+", first_line(out))
+        cli("act", "clear", "--selector", "#plain-text")
+
         # S8: plain controls regression (no framework).
         plain_ref = see_ref("Plain text input")
         out = cli("act", "type", plain_ref, "plain")
@@ -371,13 +382,18 @@ def run_fixture():
         val = ev('(document.getElementById("plain-text")||{}).value||""')
         check("run fill landed", val == "run-fill", repr(val))
 
-        # S11: wait steps report match vs timeout→else; settle+else errors.
+        # S11: the page must actually stay quiet before settle succeeds.
         out = cli("run", '[{"action":"wait","text":"no-such-text-xyz","timeout":2,"else":[{"action":"scroll","dx":0,"dy":5}]}]')
         check("wait else branch fires and is reported", "→ else" in out and "step 1.0" in out, first_line(out))
         out = cli("run", '[{"action":"wait","condition":"title","text":"QoL Probe Fixture","timeout":5}]')
         check("wait match is reported", "outcome: waited (title)" in out, first_line(out))
-        out = cli("run", '[{"action":"wait","condition":"settle","else":[{"action":"back"}]}]')
-        check("wait else on settle errors by name", "'else' needs a real condition" in out, first_line(out))
+        ev("window.busyTimer=setInterval(()=>document.body.append('x'),25);true")
+        rc, out = cli_rc("act", "wait", "settle", "--timeout", "1")
+        check("a busy DOM times out", rc != 0 and "wait timeout" in out, first_line(out))
+        out = cli("run", '[{"action":"wait","condition":"settle","timeout":1,"else":[{"action":"eval","js":"clearInterval(window.busyTimer); true"}]}]')
+        check("settle timeout runs the recovery branch", "→ else" in out, first_line(out))
+        out = cli("act", "wait", "settle", "--timeout", "1")
+        check("quiet page settles after recovery", "outcome: waited (settle)" in out, first_line(out))
 
         # S12: extract=auto picks substance over unit-count fragments.
         cli("nav", f"http://127.0.0.1:{PORT}/extract.html")
@@ -500,6 +516,11 @@ def run_fixture():
               "clicked (no observable DOM change)" in v and "topmost there" in v and "overlay-cover" in v, v)
 
         covered_ref = see_ref_any("Covered button")
+        out = cli("act", "click", "--selector", "#partial")
+        check("partly covered control receives exactly one native mouse click",
+              ev("partialHits") == [True], first_line(out))
+        rc, out = cli_rc("act", "click", covered_ref, "--button", "right")
+        check("right click never goes to a covering panel", rc != 0 and "no exposed click point" in out, first_line(out))
         out = cli("act", "click", covered_ref)
         v = first_line(out)
         ran = ev("!!window.__coveredClicked")

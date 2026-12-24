@@ -178,7 +178,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                         "enum": ["model", "content", "outline"],
                         "description": "model (default): refs. content: Markdown. outline: headings."
                     },
-                    "filter": {"type": "string", "description": "model only: comma-separated role/name filter."},
+                    "filter": {"type": "string", "description": "Model, comma-separated role/name/landmark or :invalid, :focused, :required, :checked, :disabled."},
                     "content": {"type": "boolean", "description": "model only: append visible text (prefer mode=content)."},
                     "find": {"type": "string", "description": "Search controls by text -> refs + scores (or text location). Supports format=json."},
                     "extract": {
@@ -240,7 +240,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                     "format": {"type": "string", "enum": ["text", "json"], "description": "json: {status,results:[{step,status,output,error?}],stopped_at?,error?,page?,note?}."},
                     "steps": {
                         "type": "array",
-                        "description": "act/see/state/if/while/wait+else steps; save_as stores output for {{name}} in later steps.",
+                        "description": "act/see/state/if/while/wait+else. Use {{name}} for saved text or {{name#/matches/0/ref}} for a JSON scalar.",
                         "items": {
                             "type": "object",
                             "required": ["action"],

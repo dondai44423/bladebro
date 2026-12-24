@@ -209,9 +209,9 @@ pub(super) fn find_text_expr(
 
     Ok("((query,rf,ih)=>{"
         .to_string()
-        + "const d=document;if(!d||!d.body)return[];"
+        + "const d=document;if(!d||!d.body)return{matches:[],total:0};"
         + &JS_PREAMBLE
-        + "const results=[];const q=query.toLowerCase();"
+        + "const buckets=new Map();let total=0;const q=query.toLowerCase();"
         + "function scan(doc,fp){"
         + "const fps=fp.join(',');const ifs=[];const all=deepAll(doc,sel,ifs);const counts={};"
         + "for(let i=0;i<all.length;i++){const n=all[i];"
@@ -225,12 +225,15 @@ pub(super) fn find_text_expr(
         + "if(al.toLowerCase()===q)score=50;else if(ph.toLowerCase()===q)score=45;"
         + "else if(ti.toLowerCase()===q)score=40;else if(alt.toLowerCase()===q)score=35;"
         + "else if(al.toLowerCase().includes(q))score=30;else if(ph.toLowerCase().includes(q))score=25;}"
-        + "if(score>0&&(ih||vis(n)))results.push({sig:fps+'|'+r+'|'+snm+'|'+counts[key],score,role:r,name:nm,frame:fp,ctx:ctxOf(n)});"
+        // Count every match, but only store potential winners. Equal scores
+        // preserve tree order and the same visible/hidden rank as capture.
+        + "if(score>0&&(ih||vis(n))){total++;if(!buckets.has(score))buckets.set(score,[]);const bucket=buckets.get(score);"
+        + "if(bucket.length<30)bucket.push({sig:fps+'|'+r+'|'+snm+'|'+counts[key],score,role:r,name:nm,frame:fp,n});}"
         + "}"
         + "for(let j=0;j<ifs.length;j++){try{const fd=ifs[j].contentDocument;if(fd&&fd.body&&vis(ifs[j]))scan(fd,[...fp,j]);}catch(e){}}"
         + "}"
         + "scan(d,[]);"
-        + "results.sort((a,b)=>b.score-a.score);return results.slice(0,30);})"
+        + "const matches=Array.from(buckets.keys()).sort((a,b)=>b-a).flatMap(k=>buckets.get(k)).slice(0,30).map(({n,...m})=>({...m,ctx:ctxOf(n)}));return{matches,total};})"
         + "(" + &query_js + "," + &role_js + "," + ih_js + ")")
 }
 
@@ -243,6 +246,23 @@ pub async fn find_by_text(
     role_filter: Option<&str>,
     include_hidden: bool,
 ) -> Result<Vec<TextMatch>> {
+    Ok(search_text(cdp, query, role_filter, include_hidden)
+        .await?
+        .matches)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TextSearch {
+    pub matches: Vec<TextMatch>,
+    pub total: usize,
+}
+
+pub(crate) async fn search_text(
+    cdp: &CdpSession,
+    query: &str,
+    role_filter: Option<&str>,
+    include_hidden: bool,
+) -> Result<TextSearch> {
     if query.trim().is_empty() {
         return Err(BladeError::Other("find query must not be empty".into()));
     }
@@ -273,8 +293,7 @@ pub async fn find_by_text(
         .and_then(|r| r.get("value"))
         .ok_or_else(|| BladeError::Other("find-by-text returned no value".to_string()))?;
 
-    let matches: Vec<TextMatch> = serde_json::from_value(value.clone())?;
-    Ok(matches)
+    Ok(serde_json::from_value(value.clone())?)
 }
 
 /// Build the find-by-selector page script. The selector is matched with
@@ -550,7 +569,7 @@ pub(super) fn find_sig_expr(
     Ok("((sig,mode,text,frame)=>{".to_string()
         + "const d=document;if(!d||!d.body)return null;"
         + &JS_PREAMBLE
-        + "let doc=d;let ox=0,oy=0;const _frs=[];"
+        + "let doc=d;let ox=0,oy=0;const _frs=[],_origins=[];"
         + "for(let i=0;i<frame.length;i++){"
         + "const ifs=deepAll(doc,'iframe');const f=ifs[frame[i]];"
         + "if(!f||!vis(f))return{ok:false,reason:'frame gone or hidden'};"
@@ -560,7 +579,7 @@ pub(super) fn find_sig_expr(
         // by the border box put every in-frame box ~2px up-left (the default
         // iframe border), enough to miss a tiny target. Re-measured after
         // any scroll - scrolling an in-frame target moves its frames too.
-        + "var _reoff=function(){ox=0;oy=0;for(var i=0;i<_frs.length;i++){var f=_frs[i];var ir=f.getBoundingClientRect();var cs=null;try{cs=getComputedStyle(f);}catch(_e){}ox+=ir.x+(f.clientLeft||0)+((cs&&parseFloat(cs.paddingLeft))||0);oy+=ir.y+(f.clientTop||0)+((cs&&parseFloat(cs.paddingTop))||0);}};_reoff();"
+        + "var _reoff=function(){ox=0;oy=0;for(var i=0;i<_frs.length;i++){_origins[i]=[ox,oy];var f=_frs[i];var ir=f.getBoundingClientRect();var cs=null;try{cs=getComputedStyle(f);}catch(_e){}ox+=ir.x+(f.clientLeft||0)+((cs&&parseFloat(cs.paddingLeft))||0);oy+=ir.y+(f.clientTop||0)+((cs&&parseFloat(cs.paddingTop))||0);}};_reoff();"
         + "const win=doc.defaultView||window;"
         + "const all=deepAll(doc,sel);"
         // Only this role/name pair contributes to the target rank. Split
@@ -612,6 +631,7 @@ pub(super) fn find_sig_expr(
         // Sticky/fixed navbar recovery: if the click point is covered by a fixed
         // or sticky header/footer bar, scroll target to center and re-probe once.
         + "if(!_ltopOk&&_lfc&&_isFixedSticky(_lfc)){try{n.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center',inline:'nearest'});}_reoff();_lClick=_lbx(n);_lcbx=_lClick[0]+_lClick[2]/2;_lcby=_lClick[1]+_lClick[3]/2;_lfc=_deepHit(doc,_lcbx-ox,_lcby-oy);_ltopOk=(_lfc===n)||_cmpAnc(n,_lfc);}"
+        + if mode == "box" { include_str!("js/exposed_point.js") } else { "" }
         + "var _desc=function(e){if(!e)return null;var t=e.tagName.toLowerCase();var idd=(e.getAttribute&&e.getAttribute('id'))?('#'+e.getAttribute('id')):'';var cl=(typeof e.className==='string'&&e.className.trim())?('.'+e.className.trim().split(/\\s+/).slice(0,2).join('.')):'';var ala=(e.getAttribute&&(e.getAttribute('aria-label')||e.getAttribute('title')))||'';var tx=(e.textContent||'').replace(/\\s+/g,' ').trim().slice(0,30);return t+idd+cl+(ala?(' ['+ala+']'):(tx?(' \"'+tx+'\"'):''));};"
         + "var _ltop=_ltopOk?null:(_lfc?_desc(_lfc):'outside the viewport');"
         + "return{ok:true,box:_lClick,tag:n.tagName.toLowerCase(),type:n.type||null,disabled:_dis(lp(n))||_dis(n),isTopmost:_ltopOk,hit_tgt:(_lhr+' ['+String(_lht).slice(0,60)+']'),leaf:_lred,top_desc:_ltop};}"
@@ -621,7 +641,7 @@ pub(super) fn find_sig_expr(
         + "['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(t){try{_ktgt.dispatchEvent(_kmk(t));}catch(_e3){}});"
         + "return{ok:true};}"
         + if matches!(mode, "select" | "selected") { include_str!("js/select.js") } else { "" }
-        + if matches!(mode, "inspect" | "read") { include_str!("js/inspect.js") } else { "" }
+        + if matches!(mode, "inspect" | "read") { concat!(include_str!("../page/js/validity.js"), include_str!("js/inspect.js")) } else { "" }
         + "if(mode==='hover'){try{n.scrollIntoView({block:'center',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center'});}_reoff();const rect=n.getBoundingClientRect();const cx=rect.x+rect.width/2;const cy=rect.y+rect.height/2;const top=_deepHit(doc,cx,cy);const isTopmost=top===n||n.contains(top);return{ok:true,box:[Math.round(rect.x+ox)||0,Math.round(rect.y+oy)||0,Math.round(rect.width)||0,Math.round(rect.height)||0],isTopmost:isTopmost};}"
         + "if(mode==='scroll_into_view'){try{n.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});}catch(_e){n.scrollIntoView({block:'center',inline:'nearest'});}_reoff();const rect=n.getBoundingClientRect();return{ok:true,box:[Math.round(rect.x+ox)||0,Math.round(rect.y+oy)||0,Math.round(rect.width)||0,Math.round(rect.height)||0]};}"
         + "return{ok:false,reason:'unknown mode'};}}"

@@ -115,7 +115,7 @@ impl RouteEpoch {
     pub(crate) async fn settle(
         &self,
         cdp: &CdpSession,
-        in_flight: Option<&std::sync::atomic::AtomicUsize>,
+        in_flight: Option<&super::NetworkActivity>,
         budget: Duration,
     ) -> RouteSettle {
         let epoch = self.epoch.load(Ordering::Relaxed);
@@ -129,14 +129,14 @@ impl RouteEpoch {
             let mut prev = initial.clone();
             let mut swapped = false;
             loop {
-                let _ = wait_for_settle_with_network(cdp, SETTLE_CAP, in_flight).await;
+                let quiet = wait_for_settle_with_network(cdp, SETTLE_CAP, in_flight).await;
                 tokio::time::sleep(TAIL).await;
                 let sig = route_signature(cdp).await;
                 if sig.is_some() && initial.is_some() && sig != initial {
                     swapped = true;
                 }
                 let patient = swapped || now_ms().saturating_sub(nav_at) >= PATIENCE_MS;
-                if sig.is_some() && sig == prev && patient {
+                if matches!(quiet, Ok(true)) && sig.is_some() && sig == prev && patient {
                     return RouteSettle::Settled;
                 }
                 prev = sig;

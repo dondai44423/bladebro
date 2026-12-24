@@ -9,7 +9,7 @@ function selectOptions(n) {
     sel = items.length - 1;
   }
   return {sel, total, items: items.map(o => [
-    (o.label || o.text || '').trim().replace(/\s+/g, ' ').replace(/\|/g, '¦').slice(0, 60),
-    (o.value || '').replace(/\|/g, '¦').slice(0, 40)
+    preview((o.label || o.text || '').trim().replace(/\s+/g, ' ').replace(/\|/g, '¦'), 60),
+    preview((o.value || '').replace(/\|/g, '¦'), 40)
   ])};
 }

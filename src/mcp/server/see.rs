@@ -20,7 +20,13 @@ const PDF_STATE_EXPR: &str = "(()=>{try{const ct=(document.contentType||'').toLo
 fn changes_json(delta: &crate::page::PageDelta) -> Value {
     let mut value = json!({"url":delta.url,"title":delta.title,"phase":delta.phase,"navigated":delta.navigated,
         "added":delta.added.iter().map(|e| json!({"ref":e.ref_id,"role":e.raw.role,"name":e.raw.name})).collect::<Vec<_>>(),
-        "removed":delta.removed,"changed":delta.changed.iter().map(|(r,c)| json!({"ref":r,"value":c.value,"disabled":c.disabled,"checked":c.checked})).collect::<Vec<_>>(),"rebound":delta.rebound});
+        "removed":delta.removed,"changed":delta.changed.iter().map(|(r,c)| {
+            let mut item = json!({"ref":r,"value":c.value,"disabled":c.disabled,"checked":c.checked});
+            if let Some(reason) = &c.invalid {
+                item["invalid"] = json!(reason);
+            }
+            item
+        }).collect::<Vec<_>>(),"rebound":delta.rebound});
     if delta.unanswered {
         value["unanswered"] = json!(true);
     }
@@ -85,9 +91,12 @@ pub async fn handle_see_tool(args: &Value, page: &mut Page) -> Result<String> {
             let mask = page.set_block_classes(block).await?;
             page.remember_block_choice(url, block, mask != 0);
         }
-        page.navigate(url).await?;
+        // Navigation has just captured the live model, including route
+        // settling. Reuse only this call's answered observation.
+        let delta = page.navigate(url).await?;
+        return read_view(args, page, !delta.unanswered).await;
     }
-    handle_see(args, page).await
+    read_view(args, page, false).await
 }
 
 /// File reads have no page dependency. Called only after see validation,
@@ -110,6 +119,10 @@ pub(crate) fn see_artifact(args: &Value) -> Option<Result<String>> {
 
 pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
     super::validate::see(args)?;
+    read_view(args, page, false).await
+}
+
+async fn read_view(args: &Value, page: &mut Page, captured: bool) -> Result<String> {
     if let Some(result) = see_artifact(args) {
         return result;
     }
@@ -272,7 +285,8 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
 
     // M11: find — search all actionable elements by text, return matches with refs.
     if !find.is_empty() {
-        let matches = crate::action::find_by_text(page.cdp_ref(), find, None, false).await?;
+        let search = crate::action::search_text(page.cdp_ref(), find, None, false).await?;
+        let matches = search.matches;
         if matches.is_empty() {
             // Explain the miss: matches that exist but were not returned
             // (hidden / unreachable) are the difference between "the
@@ -340,11 +354,16 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
                     })
                 })
                 .collect();
-            return super::bounded_json(&json!({
+            let mut payload = json!({
                 "query": find,
                 "count": rows.len(),
                 "matches": rows,
-            }));
+            });
+            if search.total > matches.len() {
+                payload["total"] = json!(search.total);
+                payload["complete"] = json!(false);
+            }
+            return super::bounded_json(&payload);
         }
         let mut out = format!(
             "find \"{}\": {} match{}\n",
@@ -352,6 +371,13 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
             matches.len(),
             if matches.len() > 1 { "es" } else { "" }
         );
+        if search.total > matches.len() {
+            out.push_str(&format!(
+                "showing the top {} of {} matches; narrow the query\n",
+                matches.len(),
+                search.total
+            ));
+        }
         for m in &matches {
             let ref_id = page.model_mut().adopt(&m.sig, &m.role, &m.name, &m.frame);
             let ctx = if m.ctx.is_empty() {
@@ -370,10 +396,11 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
     // M12: extract — structured data extraction (links/forms).
     if !extract.is_empty() {
         let expr = format!(
-            "{}({}, {})",
+            "{}({}, {}, {})",
             include_str!("../../page/js/extract_basic.js"),
             serde_json::to_string(extract)?,
             limit,
+            include_str!("../../page/js/validity.js"),
         );
         let res = page
             .cdp_ref()
@@ -449,8 +476,9 @@ pub async fn handle_see(args: &Value, page: &mut Page) -> Result<String> {
         return Ok(format!("scope {scope} {role} \"{}\":\n{}", name, text));
     }
 
-    // Recapture to get fresh state.
-    let _delta = page.recapture().await?;
+    if !captured {
+        page.recapture().await?;
+    }
     let mut out = if filter.is_empty() {
         page.view(budget)
     } else {

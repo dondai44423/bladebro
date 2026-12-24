@@ -196,6 +196,17 @@ impl LivePageModel {
     pub fn phase(&self) -> &str {
         &self.phase
     }
+
+    pub(crate) fn note_busy(&mut self) {
+        self.phase = "settling".into();
+    }
+
+    pub(crate) fn mark_settling(&mut self, delta: &mut PageDelta) {
+        if !delta.unanswered && self.phase != "loading" {
+            self.note_busy();
+            delta.phase.clone_from(&self.phase);
+        }
+    }
     /// The latest read went unanswered: `url()` and the elements are the last
     /// answered state, not necessarily what the tab shows now.
     pub fn read_unanswered(&self) -> bool {
@@ -286,6 +297,8 @@ impl LivePageModel {
             href: None,
             placeholder: None,
             required: false,
+            invalid: None,
+            focused: false,
             has_popup: false,
             landmark: None,
             box_: [0.0; 4],
@@ -660,9 +673,7 @@ impl LivePageModel {
         out
     }
 
-    /// Render a filtered view: only elements whose role or name contains
-    /// `filter` (case-insensitive). Tames dense pages (e.g. 228 elements on
-    /// Hacker News) to just the elements the agent cares about right now.
+    /// Match any named control state, role, name or landmark in the filter.
     pub fn compress_filtered(&self, budget: usize, filter: &str, in_flight: usize) -> String {
         // Support comma-separated filters: "button,link" matches either.
         let filters: Vec<String> = filter
@@ -674,9 +685,14 @@ impl LivePageModel {
             let role = el.raw.role.to_lowercase();
             let name = el.raw.name.to_lowercase();
             let landmark = el.raw.landmark.as_deref().unwrap_or("").to_lowercase();
-            filters
-                .iter()
-                .any(|fl| role.contains(fl) || name.contains(fl) || landmark.contains(fl))
+            filters.iter().any(|fl| match fl.as_str() {
+                ":invalid" => el.raw.invalid.is_some(),
+                ":focused" => el.raw.focused,
+                ":required" => el.raw.required,
+                ":disabled" => el.raw.disabled,
+                ":checked" => el.raw.checked == Some(true),
+                _ => role.contains(fl) || name.contains(fl) || landmark.contains(fl),
+            })
         };
         let mut out = String::new();
         let matching: Vec<&PageElement> = self.elements.iter().filter(|el| matches(el)).collect();
@@ -798,6 +814,9 @@ impl LivePageModel {
             if let Some(checked) = ch.checked {
                 parts.push(format!("checked={checked}"));
             }
+            if let Some(reason) = &ch.invalid {
+                parts.push(format!("invalid={}", reason.as_deref().unwrap_or("false")));
+            }
             let marker = if small { "  →" } else { "~" };
             if !append(format!("{marker} {ref_id} {}\n", parts.join(" "))) {
                 return out;
@@ -890,6 +909,12 @@ fn format_element(el: &PageElement) -> String {
     }
     if el.raw.required {
         s.push_str(" *");
+    }
+    if let Some(reason) = &el.raw.invalid {
+        s.push_str(&format!(" (invalid:{reason})"));
+    }
+    if el.raw.focused {
+        s.push_str(" (focused)");
     }
     if el.raw.has_popup {
         s.push_str(" ▾");
@@ -1005,6 +1030,8 @@ mod tests {
                 href: None,
                 placeholder: None,
                 required: false,
+                invalid: None,
+                focused: false,
                 has_popup: false,
                 landmark: None,
                 box_: [0.0; 4],
@@ -1079,6 +1106,8 @@ mod tests {
             href: href.map(String::from),
             placeholder: None,
             required: false,
+            invalid: None,
+            focused: false,
             has_popup: false,
             landmark: None,
             box_: [0.0, (idx * 20) as f64, 100.0, 20.0],

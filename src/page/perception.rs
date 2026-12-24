@@ -35,7 +35,7 @@ mod content;
 mod wait;
 
 pub(crate) use self::consent::dismiss_consent_detailed;
-pub(crate) use self::wait::wait_for_settle_adaptive;
+pub(crate) use self::wait::{dom_quiet, wait_for_settle_adaptive};
 pub use self::{
     block::{detect_block, remediation_ladder},
     consent::{dismiss_consent, dismiss_consent_with_stored},
@@ -78,6 +78,11 @@ pub struct RawElement {
     /// `required` attribute on form elements.
     #[serde(default)]
     pub required: bool,
+    /// Native constraint name or an explicit ARIA error, never field text.
+    #[serde(default)]
+    pub invalid: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
     /// `aria-haspopup` is set — this element opens a menu/dropdown.
     #[serde(default, rename = "haspopup")]
     pub has_popup: bool,
@@ -209,13 +214,9 @@ impl PageCapture {
     /// Refined later by scene detection (modal/error awareness).
     pub fn phase(&self) -> &'static str {
         match self.ready_state.as_str() {
-            "loading" => "loading",
-            // "interactive" means DOMContentLoaded has fired — the DOM is
-            // ready for interaction even if subresources (images, fonts)
-            // are still loading. Treating it as "ready" avoids false
-            // "loading" on SPAs that never reach "complete".
-            "interactive" => "ready",
-            _ => "ready",
+            "interactive" => "interactive",
+            "complete" => "ready",
+            _ => "loading",
         }
     }
 
@@ -368,6 +369,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "if(!d.body)return{url:location.href,title:d.title||'',readyState:d.readyState,muts:0,elements:[]};"
         + &JS_PREAMBLE
         + include_str!("js/select_options.js")
+        + include_str!("js/validity.js")
         + "const out=[];"
         // Viewport culling (V25c): only capture elements in or near the
         // viewport. An agent can only click what it can see; off-screen
@@ -377,24 +379,24 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // between a 5.6s and a ~0.25s capture — AND shrinks the default
         // model (fewer tokens). Margin is generous to reduce scroll flap.
         + "const VH=window.innerHeight||800;const VM=Math.round(VH*1.5);"
-        + "function cap(doc,fp,ox,oy){"
+        + "function cap(doc,fp,ox,oy,active=true){"
+        + "let focus=active?doc.activeElement:null;while(focus&&focus.shadowRoot&&focus.shadowRoot.activeElement)focus=focus.shadowRoot.activeElement;"
         // Sig scheme (V25c): sig = framePath | role | shortName | rank, where
         // rank is the element's ordinal among SAME-role+name elements in its
         // OWN frame, counted over ALL selector matches (visible or not,
         // on-screen or not). Because the rank is GLOBAL per frame and derived
         // from document order, it is stable across SCROLLS (document order
-        // never changes) AND across insertions of differently-named elements
-        // — the two properties viewport culling needs to never silently
-        // rebind a ref to a different element (D25). We must compute
-        // role+name for every element to get the rank; the label cache makes
-        // that cheap. Only the EXPENSIVE parts (vis check, box serialization)
-        // are culled to in-viewport elements. The frame prefix keeps sigs
-        // unique across frames and matches find_by_sig.
+        // never changes) AND across insertions of differently-named elements.
+        // Only PRECEDING nodes affect a rank. Walk back over the offscreen
+        // tail before doing name, label or signature work. Check each box:
+        // fixed controls can follow thousands of below-fold links.
         + "const fps=fp.join(',');"
         + "const ifs=[];const all=deepAll(doc,sel,ifs);"
+        + "const outside=r=>r.height>0&&(r.y+oy+r.height < -VM||r.y+oy>VH+VM);"
+        + "let end=all.length;while(end&&outside(all[end-1].getBoundingClientRect()))end--;"
         + "var pendN=0;"
         + "const counts={};"
-        + "for(let i=0;i<all.length;i++){"
+        + "for(let i=0;i<end;i++){"
         + "const n=all[i];"
         + "const r=role(n);if(r==='hidden')continue;"
         + "const snm=name(n,false);"
@@ -403,8 +405,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // elements were still COUNTED above (stable rank) but skip the box +
         // vis work. Reachable via see find= or self-heal (click scrolls).
         + "const rect=n.getBoundingClientRect();"
-        + "const ay=rect.y+oy;"
-        + "if(rect.height>0&&(ay+rect.height<-VM||ay>VH+VM))continue;"
+        + "if(outside(rect))continue;"
         // Pending-mount capture (W3): an editable control that is CONNECTED
         // but not rendered - the empty-computed-style signature of a light
         // child not assigned to any slot (site components mid-hydration,
@@ -415,7 +416,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "if(!vis(n,rect)){"
         + "if(pendN<5&&r==='textbox'){try{var _pd='';try{_pd=getComputedStyle(n).display;}catch(_e){}"
         + "if(_pd===''){var _anc=n,_ab=null;for(var _ai=0;_ai<8&&_anc;_ai++){var _ar=null;try{_ar=_anc.getBoundingClientRect();}catch(_e2){}if(_ar&&_ar.width>0&&_ar.height>0){_ab=_ar;break;}_anc=_anc.parentElement||(_anc.getRootNode&&_anc.getRootNode().host)||null;}"
-        + "if(_ab){var _ayp=_ab.y+oy;if(_ayp+_ab.height>=-VM&&_ayp<=VH+VM){var _pnm=snm||(n.tagName==='INPUT'&&n.type!=='password'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');if(_pnm){"
+        + "if(_ab){var _ayp=_ab.y+oy;if(_ayp+_ab.height>=-VM&&_ayp<=VH+VM){var _pnm=snm||(n.tagName==='INPUT'&&n.type!=='password'&&typeof n.value==='string'&&n.value.trim()?preview(n.value.trim(),60):'');if(_pnm){"
         + "var _pkids=n.children&&n.children.length?Array.prototype.slice.call(n.children,0,3).map(function(c){return c.tagName.toLowerCase();}).join(','):'';"
         + "var _pcst=(n.type||'')+','+(n.name||'')+','+(n.getAttribute('data-testid')||'');"
         + "var _pfp=fnv(nc(n)+','+n.tagName.toLowerCase()+','+_pkids+'|'+_pcst);pendN++;"
@@ -424,7 +425,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "continue;}"
         // Avoid calling name(n,true) twice: snm is already computed with includeValue=false,
         // and includeValue only activates when snm is empty on an <input>.
-        + "const nm=snm||(n.tagName==='INPUT'&&n.type!=='password'&&typeof n.value==='string'&&n.value.trim()?n.value.trim().slice(0,60):'');"
+        + "const nm=snm||(n.tagName==='INPUT'&&n.type!=='password'&&typeof n.value==='string'&&n.value.trim()?preview(n.value.trim(),60):'');"
         + "const lpc=lp(n)||n;"
         + "const _ac=lpc.getAttribute&&lpc.getAttribute('aria-checked');"
         + "const _chk=(r==='checkbox'||r==='radio'||r==='switch')?(_ac!=null?_ac==='true':!!lpc.checked):null;"
@@ -437,7 +438,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "const _cust=(n.type||'')+','+(n.name||'')+','+(n.getAttribute('data-testid')||'');"
         + "const _fp=fnv(nc(n)+','+n.tagName.toLowerCase()+','+_kids+'|'+_cust);"
         + "out.push({tag:n.tagName.toLowerCase(),role:r,name:nm,type:n.type||null,"
-        + "value:n.isContentEditable?((n.innerText||n.textContent||'').replace(/\\s+/g,' ').trim().slice(0,200)||null):(typeof n.value==='string'&&n.value.length>0?n.value.slice(0,200):null),"
+        + "value:n.isContentEditable?(preview((n.innerText||n.textContent||'').replace(/\\s+/g,' ').trim(),200)||null):(typeof n.value==='string'&&n.value.length>0?preview(n.value,200):null),"
         + "disabled:_dis,"
         + "checked:_chk,"
         // An SVG <a href> matches `a[href]`, but its `.href` is an
@@ -448,7 +449,8 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         // base URL, exactly as an HTML anchor's `.href` does.
         + "href:(function(){var h=n.getAttribute&&n.getAttribute('href');if(h==null)return null;if(h.charAt(0)==='#')return h;if(typeof n.href==='string')return n.href||null;try{return new URL(h,n.baseURI).href;}catch(_e){return h||null;}})(),placeholder:n.placeholder||null,"
         + "options:n.tagName==='SELECT'?selectOptions(n):null,"
-        + "required:!!n.required||n.getAttribute('aria-required')==='true',"
+        + "required:!!lpc.required||lpc.getAttribute('aria-required')==='true'||n.getAttribute('aria-required')==='true',"
+        + "invalid:invalidReason(lpc),focused:(n===focus||lpc===focus)||undefined,"
         + "haspopup:!!n.getAttribute('aria-haspopup'),"
         + "landmark:landmarkOf(n),"
         + "box:[Math.round(rect.x+ox)||0,Math.round(rect.y+oy)||0,Math.round(rect.width)||0,Math.round(rect.height)||0],"
@@ -461,7 +463,7 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         + "try{const fdoc=ifs[i].contentDocument;if(fdoc&&fdoc.body){"
         + "const ir=ifs[i].getBoundingClientRect();"
         + "if(!vis(ifs[i],ir))continue;const style=getComputedStyle(ifs[i]);"
-        + "cap(fdoc,[...fp,i],ox+ir.x+(ifs[i].clientLeft||0)+(parseFloat(style.paddingLeft)||0),oy+ir.y+(ifs[i].clientTop||0)+(parseFloat(style.paddingTop)||0));"
+        + "cap(fdoc,[...fp,i],ox+ir.x+(ifs[i].clientLeft||0)+(parseFloat(style.paddingLeft)||0),oy+ir.y+(ifs[i].clientTop||0)+(parseFloat(style.paddingTop)||0),focus===ifs[i]);"
         + "}}catch(e){}}"
         + "}"
         + "cap(d,[],0,0);"
@@ -472,17 +474,28 @@ static CAPTURE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
 
 // ---- capture function ----
 
+// Transfer a single string through CDP. Large lists of control objects
+// otherwise get serialized property by property in Chrome and allocated
+// as an intermediate tree of maps in the CDP reader.
+static CAPTURE_WIRE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}({})",
+        include_str!("js/capture_wire.js"),
+        *CAPTURE_SCRIPT
+    )
+});
+
 /// Run the capture script against `cdp` and parse the result.
 ///
-/// Assumes `Runtime` is enabled (the [`Page`](super::Page) handle enables it on
-/// attach). Returns the raw capture; ref stabilization + diffing happen later.
+/// Returns a raw observation from an isolated world. Ref stabilization
+/// and diffing happen after the read. Runtime events need not be enabled.
 pub async fn capture(cdp: &CdpSession) -> Result<PageCapture> {
     // Use a shorter timeout than the default 30s — if the execution
     // context is in transition (e.g. after a form-submit navigation to a
     // JSON response page), Runtime.evaluate can hang. Return an unanswered
     // capture on timeout instead of erroring after 30s.
     let res = cdp
-        .eval_isolated_with_timeout(&CAPTURE_SCRIPT, true, false, Duration::from_secs(10))
+        .eval_isolated_with_timeout(&CAPTURE_WIRE, true, false, Duration::from_secs(10))
         .await;
 
     let mut res = match res {
@@ -516,8 +529,9 @@ pub async fn capture(cdp: &CdpSession) -> Result<PageCapture> {
     // answers with its url - see the script). Same unanswered capture.
     match value {
         Some(serde_json::Value::Null) | None => Ok(PageCapture::unanswered()),
-        Some(v) => {
-            let mut parsed: PageCapture = serde_json::from_value(v)?;
+        Some(serde_json::Value::String(data)) if data == "null" => Ok(PageCapture::unanswered()),
+        Some(serde_json::Value::String(data)) => {
+            let mut parsed: PageCapture = serde_json::from_str(&data)?;
             // Chrome internal pages (chrome://, chrome-extension://, about:*
             // except about:blank) expose their own shadow-DOM UI, which the
             // W2 shadow piercing would otherwise turn into phantom actionable
@@ -528,6 +542,9 @@ pub async fn capture(cdp: &CdpSession) -> Result<PageCapture> {
             }
             Ok(parsed)
         }
+        Some(_) => Err(BladeError::Other(
+            "page capture returned an unexpected payload".into(),
+        )),
     }
 }
 
@@ -637,7 +654,7 @@ mod script_syntax_tests {
 
     #[test]
     fn capture_script_is_valid_js() {
-        node_check("capture", &super::CAPTURE_SCRIPT);
+        node_check("capture", &super::CAPTURE_WIRE);
     }
 
     /// An SVG `<a href>` matches the `a[href]` selector and role() calls it a
@@ -648,7 +665,7 @@ mod script_syntax_tests {
     /// stub DOM and parses its result exactly like `capture()` does.
     #[test]
     fn capture_svg_link_href_is_a_string() {
-        let src = serde_json::to_string(&*super::CAPTURE_SCRIPT).expect("serialize capture");
+        let src = serde_json::to_string(&*super::CAPTURE_WIRE).expect("serialize capture");
         let js = format!(
             r#"const S = {src};
 globalThis.window = globalThis;
@@ -674,7 +691,7 @@ doc.body = {{}};
 doc.documentElement = {{}};
 doc.querySelectorAll = (s) => (s === '*' || s === 'iframe' ? [] : [svgA, htmlA]);
 globalThis.document = doc;
-console.log(JSON.stringify((0, eval)(S)));
+console.log((0, eval)(S));
 "#
         );
         let Some(out) = node_exec("capture-svg-href", &js) else {

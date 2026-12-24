@@ -29,9 +29,11 @@ bladebro act read --label 'Country' --format json
 bladebro act wait text-gone 'Loading...'
 ```
 
-Use `url` (and optional `block`) on supported actions to navigate before interacting. Targeted key presses check focus and only activate a background tab; `press` supports `F1`–`F12` and macOS editing chords (`Meta+a`/`c`/`v`/`x`/`z`/`Shift+z`). `type` with `append: true` appends without clearing, fails fast on `readonly` fields, and drives range sliders, color pickers, and date/time inputs natively. `check` and `uncheck` are idempotent on native and ARIA checkboxes/switches. `drag` drags from any element or coordinates to any destination element (including non-button cards and dropzones) or coordinates with biometric pointer motion. Use `act click` for pointer input. Calling `element.click()` in `eval` sends a synthetic event. An accepted click or submit dispatches once, even if the DOM stays quiet. If a disconnect makes a mutation's outcome unknown, inspect its destination before sending another action. Navigation failures caused by empty-body HTTP error responses report the exact status code, reason, and `Retry-After` header when present; landed 4xx/5xx pages attach an `http:` notice. `fill` fields accept optional `nth` and `role`, and `submit` accepts refs, text, or `selector=`/`ref=`/`text=` prefixes.
+Use `url` (and optional `block`) on supported actions to navigate before interacting. Targeted key presses check focus and only activate a background tab; `press` supports `F1`–`F12` and macOS editing chords (`Meta+a`/`c`/`v`/`x`/`z`/`Shift+z`). `Plus` types `+`. An invalid follow-up key stops a composed action before typing. `type` with `append: true` appends without clearing, fails fast on `readonly` fields, and drives range sliders, color pickers, and date/time inputs natively. `check` and `uncheck` are idempotent on native and ARIA checkboxes/switches. `drag` drags from any element or coordinates to any destination element (including non-button cards and dropzones) or coordinates with biometric pointer motion. Use `act click` for pointer input. When the center is covered, Bladebro checks exposed parts of the same control, including wrapped lines and frame boundaries. Calling `element.click()` in `eval` sends a synthetic event. An accepted click or submit dispatches once, even if the DOM stays quiet. If a disconnect makes a mutation's outcome unknown, inspect its destination before sending another action. Navigation failures caused by empty-body HTTP error responses report the exact status code, reason, and `Retry-After` header when present; landed 4xx/5xx pages attach an `http:` notice. `fill` fields accept optional `nth` and `role`, and `submit` accepts refs, text, or `selector=`/`ref=`/`text=` prefixes.
 
-`read` inspects live control values, including toggle state and select labels. Large results can be offloaded. Select choices include blank options and identify the current choice even beyond the preview. Model changes, nearby controls and automatic typing reports hide password values. An explicit `act read` can return the actual password. An upload resolves hidden `<input type="file">` dropzones, accepts multiple files via `paths`, and verifies delivery in the page. A popup opened by a click or `eval` reports its tab ID. Switch tabs explicitly before acting in it. Refresh refs after switching.
+Wait for a specific selector, control or text when a page loads in stages. A page marked `settling` can still change. `settle` requires DOMContentLoaded and 110 ms without structural or text changes. `network-idle` and `network` require 300 ms with no tracked requests. WebSockets and EventSource streams are excluded. A timeout fails the step or takes its `else` branch in a plan. A disappearance check that reaches 20,000 nodes or 400 shadow and frame roots without proving absence reports the limit.
+
+`read` inspects live control values, including toggle state and select labels. With `format: "json"`, a field can also report a failed constraint such as `patternMismatch` and the applicable pattern, length, range, step or accepted file types. Large results can be offloaded. Select choices include blank options and identify the current choice even beyond the preview. Model changes, nearby controls and automatic typing reports hide password values. An explicit `act read` can return the actual password. An upload resolves hidden `<input type="file">` dropzones, accepts multiple files via `paths`, and verifies delivery in the page. A popup opened by a click or `eval` reports its tab ID. Switch tabs explicitly before acting in it. Refresh refs after switching.
 
 `act pdf --path report.pdf` resolves a relative path in the calling directory, including inside CLI plans. An existing file is never replaced. Use a new filename for each export.
 
@@ -56,7 +58,13 @@ bladebro see model --json
 bladebro see extract links --json
 ```
 
-Pass `url` (and optional `block`) on `see` to navigate and read/extract in a single call. The model can fold navigation/footer items and list omitted controls by role. Use `filter` to narrow a crowded page. Auto extraction has site-aware paths for Reddit, X, GitHub (repos, issues, PRs, releases, search), Hacker News (stories and comment threads), YouTube (search, feeds, watch pages), Google/DuckDuckGo/Bing search, Stack Overflow/Stack Exchange, Wikipedia, Amazon search, arXiv/PyPI/npm/crates.io, products, and schema.org JSON-LD detail pages. A partial thread carries completeness and fallback information. `preview: true` shows an auto extraction's detected fields before you request rows.
+Pass `url` (and optional `block`) on `see` to navigate and read/extract in a single call. The model can fold navigation/footer items and list omitted controls by role. Use `filter` for roles, names, landmarks or control states. Comma-separated filters match any entry.
+
+- `bladebro see --filter :invalid` shows fields with a failed native constraint or an ARIA error, without firing validation events. The model covers controls in and near the viewport.
+- `:focused`, `:required`, `:checked` and `:disabled` select the corresponding controls. `extract: "forms"` includes field requirements and errors without field values or custom validation messages.
+- `find` searches beyond the viewport. If more than 30 controls match, JSON includes the best 30, the full `total` and `complete: false`.
+
+Auto extraction has site-aware paths for Reddit, X, GitHub (repos, issues, PRs, releases, search), Hacker News (stories and comment threads), YouTube (search, feeds, watch pages), Google/DuckDuckGo/Bing search, Stack Overflow/Stack Exchange, Wikipedia, Amazon search, arXiv/PyPI/npm/crates.io, products, and schema.org JSON-LD detail pages. A partial thread carries completeness and fallback information. `preview: true` shows an auto extraction's detected fields before you request rows.
 
 `logs: "xhr"` lists the deduplicated fetch/XHR endpoints a page called — method, status, the full URL with its query intact, and request header names only — with failures first. `format: "json"` returns structured JSON for `extract`, `artifact`, `changes`, `find`, and all `logs` (`console`, `network`, `xhr`); `clear: true` empties the selected log ring, and reads past 30 endpoints (or 12 KB in JSON mode) offload to an artifact.
 
@@ -101,6 +109,17 @@ bladebro run @steps.json
 For MCP, wrap the array in a `steps` field. Plans validate every static step before the first effect, including unchosen branches. A plan accepts up to 1,000 static steps and 32 nesting levels. A `while` requires a test and step array and accepts a maximum of 100 iterations. `optional: true` allows a runtime failure to be recorded and execution to continue locally. Completed actions remain in effect if a later step stops.
 
 Use `condition: "text"` for page prose and `condition: "element"` for a control name or role. A loop resolves `{{name}}` again each iteration. `save_as` captures a step result, including the full value from `eval` or the tab ID from `open-tab` and `switch-tab`. A plan holds up to 8 MiB of saved values. Each step can insert up to 8 MiB of substitutions.
+
+A saved JSON result supports scalar lookups using JSON Pointer. This plan inspects the highest-ranked match in one call.
+
+```json
+[
+  {"action":"see","find":"Country","format":"json","save_as":"fields"},
+  {"action":"read","ref":"{{fields#/matches/0/ref}}","format":"json"}
+]
+```
+
+Array indexes start at zero. Escape `~` as `~0` and `/` as `~1` inside a key. Strings, numbers and booleans become text. A missing path, null, array or object fails the step before it acts. For an artifact, page the data first.
 
 For machine output, MCP `format: "json"` on `run` reports overall `completed` or `stopped` status with one-based top-level steps and their outcomes. Set formats on individual reads when you also need structured step data. CLI `--json` controls the outer command envelope.
 

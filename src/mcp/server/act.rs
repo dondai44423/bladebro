@@ -1126,7 +1126,17 @@ pub(super) async fn handle_act_with_eval(
             let delta = page.navigate(url).await?;
             page.reset_act_turn();
             let _rt = std::time::Instant::now();
-            let verdict = if delta.navigated {
+            let verdict = if delta.phase == "settling" && !delta.unanswered {
+                format!(
+                    "outcome: {} (still settling; wait for the target before acting) → {}",
+                    if delta.navigated {
+                        "navigated"
+                    } else {
+                        "already here"
+                    },
+                    page.model().url()
+                )
+            } else if delta.navigated {
                 format!("outcome: navigated \u{2192} {}", page.model().url())
             } else if delta.unanswered {
                 // The read after loading saw nothing: "already here" would be

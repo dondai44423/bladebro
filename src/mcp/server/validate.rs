@@ -253,7 +253,10 @@ fn act_fields(args: &Value, allow_vars: bool) -> Result<()> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            crate::action::validate_key(key)?;
+            // Run revalidates the concrete shortcut after substitution.
+            if !allow_vars || !key.contains("{{") {
+                crate::action::validate_key(key)?;
+            }
         }
     }
     if let Some(button) = args
@@ -286,17 +289,7 @@ fn act_fields(args: &Value, allow_vars: bool) -> Result<()> {
     }
     match action {
         "wait" => {
-            let (condition, _) = super::run::condition_from_args(args, "settle")?;
-            if condition == "settle"
-                && args
-                    .get("else")
-                    .and_then(Value::as_array)
-                    .is_some_and(|s| !s.is_empty())
-            {
-                return Err(BladeError::Usage(
-                    "wait else: 'else' needs a real condition; 'settle' always succeeds".into(),
-                ));
-            }
+            super::run::condition_from_args(args, "settle")?;
         }
         "eval" => require_nonempty(args, "js", "eval")?,
         "navigate" => require_nonempty(args, "url", "navigate")?,
@@ -868,6 +861,8 @@ mod tests {
         for bad in [
             json!(null),
             json!({"action":"type","ref":"e1","text":7}),
+            json!({"action":"type","ref":"e1","text":"new","press":"Shift+NotAKey"}),
+            json!({"action":"press","key":"Enetr"}),
             json!({"action":"wait","condition":"js"}),
             json!({"action":"if","condition":"js","js":"true","then":[{"action":"clik"}]}),
             json!({"action":"while","condition":"js","js":"true","max":101,"steps":[]}),

@@ -580,7 +580,7 @@ const d = use(page({},
   h('input', {'aria-label':'A|B', rect:[0,44,120,20]}),
   h('input', {id:'third', 'aria-label':'A|B', rect:[0,66,120,20], value:'correct'})));
 eq(__SELECTOR__.matches.map(m => m.sig), ['|textbox|A|B|3'], 'hidden duplicate counts, other role does not');
-eq(__TEXT__.map(m => m.sig), ['|textbox|A|B|2', '|textbox|A|B|3'], 'text and selector rank agree');
+eq(__TEXT__.matches.map(m => m.sig), ['|textbox|A|B|2', '|textbox|A|B|3'], 'text and selector rank agree');
 eq(__CHECK__().text, 'correct', 'literal pipes inside names survive ref resolution');
 "#,
         &[

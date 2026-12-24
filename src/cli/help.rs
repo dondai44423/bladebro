@@ -209,7 +209,7 @@ fn command_help_json(cmd: &str) -> Option<Value> {
             },
             "flags": {
                 "--block": "with url: images,fonts,media,trackers to skip during load",
-                "--filter": "role filter (model mode)",
+                "--filter": "role, name, landmark or :invalid/:focused/:required/:checked/:disabled in model mode",
                 "--find": "search by text → refs (supports --format json)",
                 "--scope": "ref id — read one element's subtree",
                 "--content": "include page text in model mode",
@@ -324,7 +324,7 @@ fn command_help_json(cmd: &str) -> Option<Value> {
         "run" => json!({
             "usage": "bladebro run '<json-steps>' | @file | -",
             "tool": "run",
-            "steps": "array; each {action:...} uses the same fields as act; plus {action:'if'|'while'|'see'}; save_as captures step output for {{var}} interpolation in later steps",
+            "steps": "Array of act, see, state, if or while steps. Use save_as, then {{var}} for the whole result or {{var#/matches/0/ref}} for a JSON scalar.",
             "examples": [
                 "bladebro run '[{\"action\":\"navigate\",\"url\":\"example.com\"},{\"action\":\"see\",\"mode\":\"content\"}]'",
                 "bladebro run @steps.json",
@@ -598,7 +598,7 @@ EXTRACTION
   extract json      custom template (--template '{"items":{…}}' or @file)
 
 FLAGS
-  --filter <role>     only elements of a role (button, link, textbox, …)
+  --filter <filter>   role, name, landmark, :invalid, :focused, :required, :checked or :disabled
   --find <text>       search by text → refs
   --scope <ref>       read one element's subtree
   --content           include text in model mode
@@ -734,7 +734,9 @@ Steps are action objects (same fields as act) plus:
   state ops (open-tab, save, load, …) work as steps too
 
 Stops on the first error and returns the step number + page state.
-Conditions: element, title, url, text, settle, js.
+Conditions include element, selector, text, title, url, js, settle (110 ms of DOM quiet)
+and network-idle (300 ms with no tracked requests). A timeout can take an else branch.
+Save a JSON read with save_as and use {{name#/matches/0/ref}} to select a scalar.
 --format json returns status=completed|stopped and results with 1-based top-level
 step IDs, status=ok|optional_failed|failed and output text. Stopped runs include
 stopped_at/error/page/note. Nested observations stay in output; set each read's

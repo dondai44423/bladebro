@@ -416,6 +416,12 @@ mod activation_tests {
                             .unwrap_or("");
                         if expr == "document.visibilityState" {
                             json!({ "result": { "type": "string", "value": visibility } })
+                        } else if expr.contains("function waitReady(") {
+                            json!({ "result": { "type": "string", "value": "ready" } })
+                        } else if expr.contains("function encodeCapture(") {
+                            let tab =
+                                json!({"url":"about:blank","readyState":"complete","elements":[]});
+                            json!({ "result": { "type": "string", "value": tab.to_string() } })
                         } else if expr.contains("navigator.userAgent") {
                             json!({
                                 "result": {

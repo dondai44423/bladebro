@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Filter the page model by `:invalid`, `:required`, `:focused`, `:checked` or `:disabled`. Inspect failed constraints and field requirements without triggering validation events.
+- Reuse one value from a saved JSON result in a plan, such as `{{fields#/matches/0/ref}}`. A missing or non-scalar value stops the step before it acts.
+
+### Changed
+- Read dense pages faster by skipping name lookups in offscreen tails, decoding captures directly and reusing the live capture within a combined open and read.
+- Observe navigation and DOM changes together after input. Wake on request completion and page mutations while keeping the quiet checks.
+- `see find` reports the total when more than 30 controls match. Disappearance checks report incomplete scans.
+
+### Fixed
+- Wait for deferred scripts and late data before reporting a page ready. Unfinished pages stay marked as settling. DOM and network waits can time out and take a recovery branch.
+- Target exposed portions of partially covered controls with native mouse input. Hold Shift across consecutive shifted characters, type `Plus` correctly and reject invalid shortcuts before editing.
+- Keep emoji intact at field preview boundaries and preserve refs when a fixed control follows offscreen duplicates.
+
 ## [4.10.1] - 2026-12-22
 
 ### Fixed

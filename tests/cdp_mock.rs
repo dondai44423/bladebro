@@ -428,6 +428,8 @@ fn one_element_model(tag: &str, role: &str, name: &str) -> (bladebro::page::Live
             href: None,
             placeholder: None,
             required: false,
+            invalid: None,
+            focused: false,
             has_popup: false,
             landmark: None,
             box_: [10.0, 10.0, 80.0, 30.0],
@@ -445,8 +447,11 @@ fn one_element_model(tag: &str, role: &str, name: &str) -> (bladebro::page::Live
 
 /// Page-side answers shared by the scripted cases: an empty settled page.
 fn page_basics(expression: &str) -> Value {
-    if expression.contains("cap(d,[],0,0)") {
-        json!({"result":{"result":{"type":"object","value":{"url":"http://fixture.test/","readyState":"complete","elements":[]}}}})
+    if expression.contains("function waitReady(") {
+        json!({"result":{"result":{"type":"string","value":"settled"}}})
+    } else if expression.contains("cap(d,[],0,0)") {
+        let state = json!({"url":"http://fixture.test/","readyState":"complete","elements":[]});
+        json!({"result":{"result":{"type":"string","value":state.to_string()}}})
     } else {
         json!({"result":{"result":{"type":"object","value":null}}})
     }

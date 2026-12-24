@@ -3,7 +3,7 @@
 function walkReadTree(root, visit) {
   if (!root) return;
   const stack = [root];
-  let nodes = 0, roots = 0;
+  let nodes = 0, roots = 0, partial = false;
   while (stack.length && nodes++ < 20000) {
     const n = stack.pop();
     if (n.nodeType === 3) {
@@ -26,15 +26,23 @@ function walkReadTree(root, visit) {
       if (n.tagName === 'IFRAME') {
         try {
           const doc = n.contentDocument;
-          if (doc && doc.documentElement && roots++ < 400) stack.push(doc.documentElement);
+          if (doc && doc.documentElement) {
+            if (roots++ < 400) stack.push(doc.documentElement);
+            else partial = true;
+          }
         } catch (_) {}
         continue;
       }
-      if (n.shadowRoot && roots++ < 400) stack.push(n.shadowRoot);
+      if (n.shadowRoot) {
+        if (roots++ < 400) stack.push(n.shadowRoot);
+        else partial = true;
+      }
     }
     // A wide DOM must not allocate an unbounded pending-node stack.
     const children = n.childNodes;
     const count = Math.min(children.length, 20000 - nodes - stack.length);
+    if (count < children.length) partial = true;
     for (let i = count - 1; i >= 0; i--) stack.push(children[i]);
   }
+  return !partial && stack.length === 0;
 }

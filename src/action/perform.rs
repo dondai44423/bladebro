@@ -3,7 +3,7 @@
 //! `perform_with_network`, plus the dispatch-time watchers (`MUT_WATCH`,
 //! `sub_fires`). Split from the `action` core.
 
-use std::sync::atomic::AtomicUsize;
+use crate::page::NetworkActivity;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,7 +71,14 @@ async fn sub_fires(
 ) -> Arc<serde_json::Value> {
     loop {
         match sub.recv().await {
-            Ok(ev) if ev.method == method => return ev.params,
+            Ok(ev)
+                if ev.method == method
+                    && (method != "Page.frameNavigated"
+                        || (ev.params.get("frame").is_some()
+                            && ev.params.pointer("/frame/parentId").is_none())) =>
+            {
+                return ev.params
+            }
             Ok(_) => continue,
             // A closed bus (browser gone) never fires. Park instead of
             // returning, so a select over two subscriptions can't read the
@@ -84,12 +91,93 @@ async fn sub_fires(
         }
     }
 }
+#[derive(Default)]
+struct Observation {
+    document_changed: bool,
+    dialog: bool,
+    settled: bool,
+}
+
+/// Watch for commits and dialogs while measuring quiet. A commit discards
+/// the previous document's measurement, even if both events are queued.
+async fn observe_action(
+    cdp: &CdpSession,
+    in_flight: Option<&NetworkActivity>,
+    route: Option<&crate::page::RouteEpoch>,
+    nav: &mut crate::cdp::SessionSubscription,
+    dialog: Option<&mut crate::cdp::SessionSubscription>,
+    watch_ms: u64,
+    settle_ms: u64,
+) -> Result<Observation> {
+    let mut result = Observation::default();
+    let quiet = if watch_ms > 0 {
+        let wait_dialog = async {
+            match dialog {
+                Some(rx) => sub_fires(rx, "Page.javascriptDialogOpening").await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = wait_dialog => {
+                result.dialog = true;
+                None
+            },
+            _ = sub_fires(nav, "Page.frameNavigated") => {
+                result.document_changed = true;
+                cdp.reset_isolated();
+                crate::page::wait_for_load(cdp, Duration::from_secs(10)).await?;
+                None
+            },
+            report = crate::page::perception::wait_for_settle_adaptive(
+                cdp, Duration::from_millis(watch_ms + settle_ms), in_flight, false, watch_ms
+            ) => Some(report?.settled),
+        }
+    } else {
+        None
+    };
+    // A pushState can leave a quiet, old document behind. Only the route
+    // guard can confirm the replacement content in that case.
+    let route_state = match route {
+        Some(r) => r.settle(cdp, in_flight, crate::page::ROUTE_BUDGET).await,
+        None => RouteSettle::Unchanged,
+    };
+    result.settled = match (route_state, quiet) {
+        (RouteSettle::Settled, _) => true,
+        (RouteSettle::Unsettled, _) => false,
+        (_, Some(confirmed)) => confirmed,
+        (_, None) if settle_ms == 0 => true,
+        (_, None) => {
+            wait_for_settle_with_network(cdp, Duration::from_millis(settle_ms), in_flight).await?
+        }
+    };
+    Ok(result)
+}
+
+async fn observe_delta(
+    cdp: &CdpSession,
+    lpm: &mut LivePageModel,
+    in_flight: Option<&NetworkActivity>,
+    settled: bool,
+) -> Result<PageDelta> {
+    let mut delta = lpm.ingest(capture(cdp).await?);
+    if !settled
+        || in_flight.is_some_and(|n| {
+            let state = n.snapshot();
+            state.uncertain || state.critical != 0
+        })
+    {
+        lpm.mark_settling(&mut delta);
+    }
+    Ok(delta)
+}
+
 /// Perform an action with optional network-aware settle.
 pub async fn perform_with_network(
     cdp: &CdpSession,
     lpm: &mut LivePageModel,
     action: &Action,
-    in_flight: Option<&AtomicUsize>,
+    in_flight: Option<&NetworkActivity>,
     route: Option<&crate::page::RouteEpoch>,
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
 ) -> Result<(PageDelta, String)> {
@@ -100,7 +188,7 @@ pub(crate) async fn perform_targeted(
     cdp: &CdpSession,
     lpm: &mut LivePageModel,
     action: &Action,
-    in_flight: Option<&AtomicUsize>,
+    in_flight: Option<&NetworkActivity>,
     route: Option<&crate::page::RouteEpoch>,
     last_mouse: &Arc<std::sync::Mutex<Option<(f64, f64)>>>,
     key_target: Option<KeyTarget<'_>>,
@@ -201,6 +289,12 @@ pub(crate) async fn perform_targeted(
             if found.disabled == Some(true) {
                 return Err(BladeError::NotInteractable(format!("{ref_id} is disabled")));
             }
+            if !is_plain_click && found.is_topmost == Some(false) {
+                return Err(BladeError::NotInteractable(format!(
+                    "{ref_id} has no exposed click point ({}). Move the obstruction before retrying",
+                    found.top_desc.as_deref().unwrap_or("covered")
+                )));
+            }
 
             let _ = cdp
                 .eval_isolated_strict(MUT_WATCH, Duration::from_secs(3))
@@ -289,37 +383,18 @@ pub(crate) async fn perform_targeted(
                     _ => {}
                 }
 
-                // Dialogs win over the nav wait: an alert() blocks
-                // rendering, so settle would stall without the dialog
-                // task's auto-dismiss anyway.
-                let early = async {
-                    tokio::select! {
-                        _ = sub_fires(&mut nav_sub, "Page.frameNavigated") => false,
-                        _ = sub_fires(&mut dlg_sub, "Page.javascriptDialogOpening") => true,
-                    }
-                };
-                match tokio::time::timeout(Duration::from_millis(150), early).await {
-                    Ok(true) => dialog_fired = true,
-                    Ok(false) => {
-                        // Small delay to let the new execution context
-                        // be created before we send Runtime.evaluate
-                        // commands. Without this, the evaluate can hang
-                        // on JSON/binary response pages (e.g. httpbin.org/post).
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        crate::page::wait_for_load(cdp, Duration::from_secs(10)).await?;
-                    }
-                    _ => {}
-                }
-                let route_state = match route {
-                    Some(r) => r.settle(cdp, in_flight, crate::page::ROUTE_BUDGET).await,
-                    None => RouteSettle::Unchanged,
-                };
-                if route_state == RouteSettle::Unchanged {
-                    wait_for_settle_with_network(cdp, Duration::from_millis(1500), in_flight)
-                        .await?;
-                }
-                let cap = capture(cdp).await?;
-                delta = lpm.ingest(cap);
+                let observed = observe_action(
+                    cdp,
+                    in_flight,
+                    route,
+                    &mut nav_sub,
+                    Some(&mut dlg_sub),
+                    150,
+                    1500,
+                )
+                .await?;
+                dialog_fired = observed.dialog;
+                delta = observe_delta(cdp, lpm, in_flight, observed.settled).await?;
 
                 // Accepted dispatch is never replayed, including a quiet
                 // (clicked, no observable change) verdict.
@@ -451,8 +526,8 @@ pub(crate) async fn perform_targeted(
                 )));
             }
             if current == *checked {
-                let cap = capture(cdp).await?;
-                let delta = lpm.ingest(cap);
+                let settled = lpm.phase() != "settling";
+                let delta = observe_delta(cdp, lpm, in_flight, settled).await?;
                 let label = if *checked { "checked" } else { "unchecked" };
                 return Ok((delta, format!("outcome: {ref_id} already {label}")));
             }
@@ -637,7 +712,9 @@ pub(crate) async fn perform_targeted(
                         set.reason.unwrap_or_else(|| "rejected".into())
                     )));
                 }
-                wait_for_settle_with_network(cdp, Duration::from_millis(800), in_flight).await?;
+                let settled =
+                    wait_for_settle_with_network(cdp, Duration::from_millis(800), in_flight)
+                        .await?;
                 let got = check_editor(cdp, sig, frame)
                     .await?
                     .text
@@ -647,8 +724,7 @@ pub(crate) async fn perform_targeted(
                         "{ref_id} value changed after input; inspect before retrying"
                     )));
                 }
-                let cap = capture(cdp).await?;
-                let delta = lpm.ingest(cap);
+                let delta = observe_delta(cdp, lpm, in_flight, settled).await?;
                 let verdict = if got == *text {
                     format!(
                         "outcome: set {ref_id} \u{2192} value=\"{}\"",
@@ -904,8 +980,8 @@ pub(crate) async fn perform_targeted(
                 return Err(BladeError::ElementNotFound(format!("{ref_id} ({sig})")));
             }
             if *dx == 0 && *dy == 0 {
-                let cap = capture(cdp).await?;
-                let delta = lpm.ingest(cap);
+                let settled = lpm.phase() != "settling";
+                let delta = observe_delta(cdp, lpm, in_flight, settled).await?;
                 return Ok((delta, format!("outcome: scrolled {ref_id} into view")));
             }
             let box_ = found.box_.ok_or_else(|| {
@@ -1106,6 +1182,9 @@ pub(crate) async fn perform_targeted(
             {
                 CondOutcome::Met => {}
                 CondOutcome::Timeout => {
+                    if condition == "settle" {
+                        lpm.note_busy();
+                    }
                     return Err(BladeError::Other(format!(
                         "wait timeout: condition '{condition}' not met within {}s",
                         timeout.as_secs()
@@ -1300,8 +1379,8 @@ pub(crate) async fn perform_targeted(
         }
     }
 
-    // Action-dependent timeouts: Scroll/Clear/Drag never trigger top-level
-    // navigation (skip 120ms dead nav_check sleep); Type uses a short 50ms check.
+    // Minimum navigation watch and maximum settle budget. When a wait
+    // already measured quiet, capture its result without a second wait.
     let (nav_check_ms, settle_ms) = match action {
         Action::Clear { .. } | Action::Scroll { .. } | Action::ScrollTarget { .. } => (0, 600),
         Action::Type { .. } | Action::TypeAppend { .. } => (40, 800),
@@ -1316,34 +1395,17 @@ pub(crate) async fn perform_targeted(
         _ => (120, 1800),
     };
 
-    // A top-level navigation can replace the form as an immediate
-    // consequence of selection or upload. A child frame loading cannot
-    // excuse a rejected selection on the same page.
-    let mut document_changed = false;
-    if nav_check_ms > 0 {
-        let nav_result = tokio::time::timeout(
-            Duration::from_millis(nav_check_ms),
-            sub_fires(&mut nav_sub, "Page.frameNavigated"),
-        )
-        .await;
-        if let Ok(event) = nav_result {
-            document_changed =
-                event.get("frame").is_some() && event.pointer("/frame/parentId").is_none();
-            crate::page::wait_for_load(cdp, Duration::from_secs(10)).await?;
-        }
-    }
-    // A client-side route change (SPA router) can be mid-swap right here:
-    // the previous route's DOM is still mounted and DOM-quiet reads
-    // "settled", so the capture below would enshrine a stale page at the new
-    // url. The guard waits for the transition to render; when it did the
-    // waiting, the plain settle would only repeat the cost.
-    let route_state = match route {
-        Some(r) => r.settle(cdp, in_flight, crate::page::ROUTE_BUDGET).await,
-        None => RouteSettle::Unchanged,
-    };
-    if route_state == RouteSettle::Unchanged && settle_ms > 0 {
-        wait_for_settle_with_network(cdp, Duration::from_millis(settle_ms), in_flight).await?;
-    }
+    let observed = observe_action(
+        cdp,
+        in_flight,
+        route,
+        &mut nav_sub,
+        None,
+        nav_check_ms,
+        settle_ms,
+    )
+    .await?;
+    let document_changed = observed.document_changed;
 
     if let (Action::Select { ref_id, option }, Some((sig, frame)), false) =
         (action, sig_frame.as_ref(), document_changed)
@@ -1391,8 +1453,7 @@ pub(crate) async fn perform_targeted(
     }
 
     // Recapture → delta.
-    let cap = capture(cdp).await?;
-    let delta = lpm.ingest(cap);
+    let delta = observe_delta(cdp, lpm, in_flight, observed.settled).await?;
     // Coordinate click with no observable effect: ask the page WHAT is
     // actually at (x,y), so the verdict carries the reason (occluded point,
     // element elsewhere, outside the viewport) instead of a bare fact.

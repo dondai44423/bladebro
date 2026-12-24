@@ -34,6 +34,7 @@ mod verdict;
 #[cfg(test)]
 mod dom_tests;
 
+pub(crate) use self::find::search_text;
 pub use self::find::{
     find_by_selector, find_by_text, find_label_route, find_miss_diag, focus, inspect, locate_text,
     read_checked, read_text, LabelRoute, MissDiag, MissExample, SelectorDiag, SelectorLookup,
@@ -53,11 +54,15 @@ pub(crate) enum KeyTarget<'a> {
 pub(crate) use self::verdict::{element_condition_expr, text_condition_expr};
 pub use self::verdict::{eval_condition, CondOutcome};
 
-/// Validate chord syntax before a composed type+press can change a field.
+/// Resolve the actual key before a composed type+press can change a field.
 pub(crate) fn validate_key(key: &str) -> crate::error::Result<()> {
-    self::input::parse_key_combo(key)
-        .map(|_| ())
-        .map_err(crate::error::BladeError::Usage)
+    use crate::error::BladeError::Usage;
+    if let Some(combo) = input::parse_key_combo(key).map_err(Usage)? {
+        input::resolve_combo_key(&combo).map_err(Usage)?;
+    } else if key.chars().count() != 1 && input::named_key(key).is_none() {
+        return Err(Usage(format!("unsupported key '{key}' (use a character, Enter, Tab, Escape, F1–F12, or a chord like Control+a)")));
+    }
+    Ok(())
 }
 /// The act vocabulary — the SINGLE source of truth for the MCP schema enum,
 /// the batch-step vocabulary, the CLI parser AND the unknown-action error.
@@ -449,6 +454,7 @@ mod action_tests {
         d.changed.push((
             "e2".into(),
             StateChange {
+                invalid: None,
                 value: None,
                 disabled: None,
                 checked: Some(true),
@@ -720,17 +726,17 @@ mod action_tests {
     // and keeps its full time budget).
     #[test]
     fn absence_confirms_only_when_quiet_and_past_window() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let mut since = None;
         assert!(!super::verdict::absence_confirmed(&mut since, None));
         assert!(since.is_none(), "no probe must not start the absence clock");
-        let counter = AtomicUsize::new(1);
+        let (mut req, counter) = crate::page::network::Requests::new();
+        req.start("a", "Fetch");
         since = Some(std::time::Instant::now() - std::time::Duration::from_millis(900));
         assert!(
             !super::verdict::absence_confirmed(&mut since, Some(&counter)),
             "busy page never confirms"
         );
-        counter.store(0, Ordering::Relaxed);
+        req.finish("a");
         assert!(
             super::verdict::absence_confirmed(&mut since, Some(&counter)),
             "quiet + past window confirms"

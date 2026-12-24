@@ -60,6 +60,8 @@ pub struct StabilizeResult {
 /// A detected change in an element's live state between captures.
 #[derive(Debug, Clone)]
 pub struct StateChange {
+    /// Some(None) clears a previous error without implying validation ran.
+    pub invalid: Option<Option<String>>,
     pub value: Option<String>,
     pub disabled: Option<bool>,
     pub checked: Option<bool>,
@@ -274,6 +276,7 @@ fn named_by_value(role: &str, name: &str, value: Option<&str>) -> bool {
 /// capture can detect changes without a separate query.
 #[derive(Debug, Clone)]
 pub struct StateProbe {
+    pub invalid: Option<String>,
     pub value: Option<String>,
     pub disabled: bool,
     pub checked: Option<bool>,
@@ -282,6 +285,7 @@ pub struct StateProbe {
 impl StateProbe {
     pub fn from(el: &RawElement) -> Self {
         Self {
+            invalid: el.invalid.clone(),
             value: el.value.clone(),
             disabled: el.disabled,
             checked: el.checked,
@@ -300,10 +304,12 @@ fn diff_state(prev: &StateProbe, el: &RawElement) -> Option<StateChange> {
     let value_changed = prev.value != el.value && (el.value.is_some() || prev.value.is_some());
     let disabled_changed = prev.disabled != el.disabled;
     let checked_changed = prev.checked != el.checked;
-    if !value_changed && !disabled_changed && !checked_changed {
+    let invalid_changed = prev.invalid != el.invalid;
+    if !value_changed && !disabled_changed && !checked_changed && !invalid_changed {
         return None;
     }
     Some(StateChange {
+        invalid: invalid_changed.then(|| el.invalid.clone()),
         value: if value_changed {
             // Keep the live value for readback, but never echo it in an
             // unsolicited text or JSON delta.

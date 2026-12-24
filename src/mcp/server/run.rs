@@ -106,7 +106,7 @@ pub async fn handle_run(args: &Value, page: &mut Page) -> Result<String> {
                 // keeps the context an exception would have thrown away.
                 // (Closed stays unwrapped above so serve() can self-heal.)
                 let mut out = format!(
-                    "run stopped at step {step_num} of {total} ({ok_count} ok): step {step_num} failed: {e}{nav_ctx}"
+                    "run stopped at step {step_num} of {total} ({ok_count} ok): {e}{nav_ctx}"
                 );
                 if !observations.is_empty() {
                     out.push_str("\n--- steps before the stop ---\n");
@@ -287,26 +287,100 @@ pub(super) fn resolve_wait_timeout(step: &Value, default_secs: u64) -> Result<st
     Ok(std::time::Duration::from_secs(secs))
 }
 
+// Exact variable names keep priority. Only the explicit #/ syntax asks
+// for a JSON pointer. Resolve against this step's current values, so loops
+// see rebindings and repeated pointers parse a large result just once.
+#[derive(Default)]
+struct Pointers(HashMap<String, Value>);
+
+impl Pointers {
+    fn resolve<'a>(
+        &'a mut self,
+        key: &str,
+        vars: &'a HashMap<String, String>,
+    ) -> Result<Option<Cow<'a, str>>> {
+        if let Some(value) = vars.get(key) {
+            return Ok(Some(Cow::Borrowed(value)));
+        }
+        let Some((name, path)) = key.split_once("#/") else {
+            return Ok(None);
+        };
+        let raw = vars.get(name).ok_or_else(|| {
+            BladeError::Usage(format!("no saved result named '{name}' for JSON lookup"))
+        })?;
+        let root = match self.0.entry(name.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(serde_json::from_str(raw).map_err(|_| {
+                    BladeError::Usage(format!(
+                        "'{name}' is not JSON; save the read with format=json"
+                    ))
+                })?)
+            }
+        };
+        let Some(value) = root.pointer(&format!("/{path}")) else {
+            let hint = if root.get("artifact").is_some() {
+                "read the artifact first"
+            } else {
+                "check the saved result and array index"
+            };
+            return Err(BladeError::Usage(format!(
+                "missing JSON path '{key}'; {hint}"
+            )));
+        };
+        Ok(Some(match value {
+            Value::String(s) => Cow::Borrowed(s),
+            Value::Number(_) | Value::Bool(_) => Cow::Owned(value.to_string()),
+            _ => {
+                return Err(BladeError::Usage(format!(
+                    "'{key}' must select a string, number or boolean"
+                )))
+            }
+        }))
+    }
+}
+
 /// Substitute `{{var}}` placeholders in a step's own string fields in a single
 /// pass (deterministic and immune to second-order expansion when a saved value
 /// itself contains `{{other}}`). Branches and loops execute directly from
 /// the original plan so we never copy or eagerly interpolate their bodies.
 /// Batch children run in act instead and need the current substitutions.
 fn substitute_vars<'a>(value: &'a Value, vars: &HashMap<String, String>) -> Result<Cow<'a, Value>> {
-    if vars.is_empty() {
+    fn needs_expansion(v: &Value, top: bool) -> bool {
+        match v {
+            Value::String(s) => s.contains("{{"),
+            Value::Array(arr) => arr.iter().any(|v| needs_expansion(v, false)),
+            Value::Object(map) => map.iter().any(|(k, val)| {
+                if top
+                    && (matches!(k.as_str(), "then" | "else" | "save_as")
+                        || (k == "steps" && v["action"] != "batch"))
+                {
+                    return false;
+                }
+                needs_expansion(val, false)
+            }),
+            _ => false,
+        }
+    }
+    if !needs_expansion(value, true) {
         return Ok(Cow::Borrowed(value));
     }
-    fn replace_str(s: &str, vars: &HashMap<String, String>, left: &mut usize) -> Result<String> {
+    fn replace_str(
+        s: &str,
+        vars: &HashMap<String, String>,
+        left: &mut usize,
+        pointers: &mut Pointers,
+    ) -> Result<String> {
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
         while let Some(close) = rest.find("}}") {
             if let Some(open) = rest[..close].rfind("{{") {
-                if let Some(val) = vars.get(&rest[open + 2..close]) {
+                if let Some(val) = pointers.resolve(&rest[open + 2..close], vars)? {
                     *left = left.checked_sub(val.len()).ok_or_else(|| BladeError::Usage(
                         "saved values exceed 8 MiB of substitutions in one step; use smaller reads".into()
                     ))?;
                     out.push_str(&rest[..open]);
-                    out.push_str(val);
+                    out.push_str(&val);
                     rest = &rest[close + 2..];
                     continue;
                 }
@@ -322,12 +396,13 @@ fn substitute_vars<'a>(value: &'a Value, vars: &HashMap<String, String>) -> Resu
         vars: &HashMap<String, String>,
         top: bool,
         left: &mut usize,
+        pointers: &mut Pointers,
     ) -> Result<Value> {
         Ok(match v {
-            Value::String(s) => Value::String(replace_str(s, vars, left)?),
+            Value::String(s) => Value::String(replace_str(s, vars, left, pointers)?),
             Value::Array(arr) => Value::Array(
                 arr.iter()
-                    .map(|x| walk(x, vars, false, left))
+                    .map(|x| walk(x, vars, false, left, pointers))
                     .collect::<Result<_>>()?,
             ),
             Value::Object(map) => {
@@ -342,7 +417,7 @@ fn substitute_vars<'a>(value: &'a Value, vars: &HashMap<String, String>) -> Resu
                     if top && k == "save_as" {
                         out.insert(k.clone(), val.clone());
                     } else {
-                        out.insert(k.clone(), walk(val, vars, false, left)?);
+                        out.insert(k.clone(), walk(val, vars, false, left, pointers)?);
                     }
                 }
                 Value::Object(out)
@@ -353,7 +428,7 @@ fn substitute_vars<'a>(value: &'a Value, vars: &HashMap<String, String>) -> Resu
     // Bound repeated references to a large read before allocating the
     // expanded string. Use the same size as one MCP input frame.
     let mut left = MAX_SAVED_BYTES;
-    walk(value, vars, true, &mut left).map(Cow::Owned)
+    walk(value, vars, true, &mut left, &mut Pointers::default()).map(Cow::Owned)
 }
 
 /// Rebinding a loop variable replaces its previous allocation. Keep the
@@ -495,18 +570,7 @@ async fn execute_step(
                 observations.push(format!(
                     "step {path}: if({condition} \"{match_text}\") → {label}"
                 ));
-                // If the condition was met, the page may have just changed —
-                // wait for settle before recapturing for fresh refs.
-                if met {
-                    crate::page::wait_for_settle_with_network(
-                        page.cdp_ref(),
-                        std::time::Duration::from_secs(1),
-                        Some(page.in_flight_ref()),
-                    )
-                    .await?;
-                }
-                // Always recapture to get fresh refs for branch steps.
-                let _ = page.recapture().await?;
+                page.capture_condition(&condition, met).await?;
                 for (j, sub_step) in branch.iter().enumerate() {
                     let sub_path = format!("{path}.{j}");
                     Box::pin(execute_nested_step(
@@ -689,11 +753,7 @@ async fn execute_step(
             let timeout = resolve_wait_timeout(step, 10)?;
             let (condition, match_text) = condition_from_args(step, "settle")?;
             let else_steps = children(raw_step, "else");
-            if !else_steps.is_empty() && condition == "settle" {
-                return Err(BladeError::Usage(
-                    "wait else needs a real condition; settle always succeeds".into(),
-                ));
-            }
+
             open_condition_url(page, step).await?;
             if else_steps.is_empty() {
                 // Gate semantics (unchanged): a timeout is a real error that
@@ -756,19 +816,13 @@ async fn execute_step(
                     observations.push(format!(
                         "step {path}: wait({condition} \"{match_text}\") → matched"
                     ));
-                    let _ = crate::page::wait_for_settle_with_network(
-                        page.cdp_ref(),
-                        std::time::Duration::from_secs(1),
-                        Some(page.in_flight_ref()),
-                    )
-                    .await;
-                    let _ = page.recapture().await?;
+                    page.capture_condition(&condition, true).await?;
                 } else {
                     observations.push(format!(
                         "step {path}: wait({condition} \"{match_text}\") → timeout {}s → else",
                         timeout.as_secs()
                     ));
-                    let _ = page.recapture().await?;
+                    page.capture_condition(&condition, false).await?;
                     for (j, sub_step) in else_steps.iter().enumerate() {
                         let sub_path = format!("{path}.{j}");
                         Box::pin(execute_nested_step(
@@ -902,6 +956,43 @@ mod condition_contract_tests {
         ] {
             assert!(t(bad.clone()).is_err(), "timeout {bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn pointers_extract_scalars_once_and_refuse_missing_values_before_input() {
+        use std::collections::HashMap;
+        let mut vars = HashMap::from([
+            (
+                "r".to_owned(),
+                r#"{"a/b":[{"~x":"{{secret}}","n":0,"ok":false,"empty":"","none":null}]}"#
+                    .to_owned(),
+            ),
+            ("secret".to_owned(), "do not substitute".to_owned()),
+        ]);
+        let step = json!({"text":"{{r#/a~1b/0/~0x}}:{{r#/a~1b/0/n}}:{{r#/a~1b/0/ok}}:{{r#/a~1b/0/empty}}"});
+        assert_eq!(
+            super::substitute_vars(&step, &vars).unwrap()["text"],
+            "{{secret}}:0:false:"
+        );
+        for bad in [
+            "{{r#/a~1b/0/none}}",
+            "{{r#/a~1b}}",
+            "{{r#/a~1b/1}}",
+            "{{secret#/x}}",
+            "{{unset#/x}}",
+        ] {
+            assert!(
+                super::substitute_vars(&json!({"text":bad}), &vars).is_err(),
+                "{bad}"
+            );
+        }
+        vars.insert("r#/old".into(), "literal".into());
+        assert_eq!(
+            super::substitute_vars(&json!("{{r#/old}}"), &vars)
+                .unwrap()
+                .as_ref(),
+            "literal"
+        );
     }
 
     #[test]

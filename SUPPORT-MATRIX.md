@@ -1,6 +1,6 @@
 # Support Matrix
 
-Verification coverage for Bladebro `4.10.1`. The browser checks below run on Linux x86_64. Native builds and unit tests on other platforms have separate coverage.
+Verification coverage for Bladebro `4.11.0`. The browser checks below run on Linux x86_64. Native builds and unit tests on other platforms have separate coverage.
 
 For development checks, use the [development workflow](CONTRIBUTING.md#development-workflow). Commands in the matrix describe CI coverage.
 
@@ -20,7 +20,7 @@ For development checks, use the [development workflow](CONTRIBUTING.md#developme
 | Engine | Verified scope |
 |---|---|
 | Chromium `159` (Arch Linux x86_64) | Previously verified on v4.9.2 (`audit`, `diff_oracle` agent + real lanes, `qol_probe`, `lane_matrix`, `gap44`, `reliability_probe`) |
-| Google Chrome 159 (Ubuntu x86_64) | Control readback, tab recovery, shadow-hosted frames, Unicode paging, saved values and downloads. Switching profiles after a tab closes leaves the attached browser open. |
+| Google Chrome 159 (Ubuntu x86_64) | Input and control readback, tab recovery, shadow-hosted frames, Unicode paging, saved JSON lookups, delayed page content and downloads. Switching profiles after a tab closes leaves the attached browser open. |
 | Google Chrome Stable (Ubuntu CI) | Parallel `probes.yml` browser jobs (`audit`, `oracle`, `qol`, `lanes`, `gap44`, `reliability`) |
 | User Flatpak `org.chromium.Chromium` 159 (Ubuntu x86_64) | Real-browser clone launches and page readback with visibility on and off. Chrome used the launch retry with `--no-sandbox` inside Flatpak on this host. |
 | Chromium forks (Brave, Helium, Arc, Edge, Vivaldi, Opera, Opera GX, Thorium, Ungoogled Chromium) | Discovery, wrapper/AppImage PID ownership, and clone unit/integration fixtures (`tools/rb_live/helium.py` available for manual Helium runs) |
@@ -33,9 +33,9 @@ See [tools/README.md](tools/README.md) for exact invocations and pass criteria.
 |---|---|
 | Tool schemas, preflight validation, `run` plans, JSON notices | `tools/reliability_probe/agent_contract.py` + `cargo test --profile gate` |
 | Closed tabs, stale refs, password masking, Unicode labels and nested frame reads | `tools/reliability_probe/polish.py` |
-| Live control inspection (`act read`), option labels, `run format=json` | `tools/reliability_probe/agent_ux.py` |
-| Graceful shutdown storage flush, EOF, forked-launcher teardown | `tools/reliability_probe/persistence.py` + `tools/reliability_probe/browser-setup.py` |
-| Focus changes during input, live form readback, framework editors, shadow DOM, `rb pause` and scoped reads | `tools/qol_probe/run.py` |
+| Control validation and focus, offscreen ranks, search limits, saved JSON paths and structured plans | `tools/reliability_probe/agent_ux.py` |
+| Deferred scripts, fetches, navigation on click, network idle, graceful shutdown storage flush, EOF and forked-launcher teardown | `tools/reliability_probe/persistence.py` + `tools/reliability_probe/browser-setup.py` |
+| Covered controls, modifiers, focus changes, DOM timeout recovery, live form readback, framework editors, shadow DOM, `rb pause` and scoped reads | `tools/qol_probe/run.py` |
 | Addressing, readiness waits, dialogs, templates, PDFs, proxy redaction | `tools/gap44/probe.py` + `cargo test --profile gate` |
 | Cross-origin and `body: true` downloads | `tools/reliability_probe/download.py` |
 | Geometry coherence & fail-closed WebRTC under proxy | `tools/gap44/webrtc_proxy.py` |

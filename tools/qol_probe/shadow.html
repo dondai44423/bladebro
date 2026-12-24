@@ -9,6 +9,8 @@
   #overlay-cover{position:absolute;left:16px;top:20px;width:480px;height:56px;z-index:5;background:rgba(0,0,0,.08)}
   #covered-btn{position:absolute;left:16px;top:20px;width:230px;height:56px}
   #covered-inert{position:absolute;left:260px;top:20px;width:230px;height:56px}
+  #partial{position:absolute;left:520px;top:20px;width:200px;height:56px}
+  #partial-cover{position:absolute;left:580px;top:20px;width:80px;height:56px;background:#ccc}
   #ghost-action{display:none}
   #thingbox{margin-top:12px}
   shadow-composer{display:block;margin-top:12px}
@@ -28,12 +30,15 @@
   <div id="overlay-cover"></div>
   <button id="covered-btn">Covered button</button>
   <button id="covered-inert">Covered inert</button>
+  <button id="partial" onclick="window.partialHits.push(event.isTrusted)">Partial</button>
+  <div id="partial-cover"></div>
 </div>
 
 <shadow-composer></shadow-composer>
 <div id="thingbox"></div>
 
 <script>
+window.partialHits = [];
 // Models the real-world structures from the agent report: a trigger nested
 // two open shadow roots deep (shreddit-overflow-menu > rpl-dropdown class),
 // a handler that only flips state (silent no-op), a desktop-hidden control,

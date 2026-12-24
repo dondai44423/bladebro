@@ -22,10 +22,14 @@ Perception takes structural information from the live DOM, assigns compact refs,
 
 Refs represent controls within the current page. A semantic signature includes frame, role, name, and rank. A structural fingerprint helps re-resolve controls when the underlying DOM node is replaced. If a different item takes a slot, the model can retire the old ref and issue a new one. Form controls keep their refs during ordinary editing. Tab switches clear the previous model and keep the ref counter moving. Refresh refs after navigation or a tab switch.
 
+A capture computes duplicate ranks in document order. It skips name and signature work only in the offscreen tail after the last possible visible control. The browser sends one JSON string for direct decoding. A combined open and model read uses the answered capture from that call. Later reads observe the page again.
+
 ## Actions and recovery
 
 - **Address before input.** Resolve ambiguity before typing or clicking. Targeted keys require a focus check.
 - **Dispatch mutations once.** Read back results where possible. A quiet DOM or a connection failure does not justify another click. Safe observations can retry.
+- **Confirm readiness.** Watch main-frame commits and page changes together. A commit discards the prior document's quiet window. Wait for DOMContentLoaded, then verify quiet after document, script, stylesheet, fetch and XHR requests complete. A route change also needs stable content. An automatic time limit leaves the page marked as settling.
+- **Keep waits observable.** Browser mutations trigger selector, element and text checks. A timer covers style and frame changes. Request events restart the network idle window even for bursts that start and finish between checks. A truncated tree walk cannot establish absence.
 - **Report limits on reads.** Truncation, partial extraction and paging limits are visible. Top-level artifact reads skip browser startup. JSON paging counts rows while retaining only the requested slice. Text paging validates the full file and counts Unicode characters, using up to four cores on large non-ASCII files.
 - **Recover a closed tab.** A live browser can replace a lost tab with a blank one on the next call. A switch of browser or profile takes precedence over tab recovery.
 - **Close the browser you own.** Owned shutdown requests a graceful browser close so persistent storage can flush before process-tree cleanup. Attached browsers remain under the caller's ownership.

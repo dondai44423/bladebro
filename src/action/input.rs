@@ -444,6 +444,11 @@ pub(super) fn key_event(
         "windowsVirtualKeyCode": vk,
         "modifiers": modifiers,
     });
+    // KeyboardEvent.location distinguishes physical modifiers. ArrowLeft
+    // and the other standard keys still belong at the default location.
+    if matches!(code, "ShiftLeft" | "ControlLeft" | "AltLeft" | "MetaLeft") {
+        ev["location"] = json!(1);
+    }
     if let Some(t) = text {
         ev["text"] = json!(t);
     }
@@ -461,6 +466,9 @@ pub(super) fn resolve_combo_key(
         // punctuation included ("Shift+1" is "!", not "1" with a Shift bit).
         if combo.shift {
             ch = shifted_us(ch);
+        } else {
+            // Control+A and Control+a name the same shortcut.
+            ch = ch.to_ascii_lowercase();
         }
         let (code, vk, _) = char_to_key_code(ch);
         if code == "Unidentified" {
@@ -581,52 +589,39 @@ pub(super) async fn dispatch_key(cdp: &CdpSession, key: &str) -> Result<()> {
         let commands = shortcut_commands(&combo, cfg!(target_os = "macos"));
         return dispatch_combo(cdp, &combo, commands).await;
     }
+    let key = if key.eq_ignore_ascii_case("plus") {
+        "+"
+    } else {
+        key
+    };
     // Printable single character: full char event (code + VK + text).
     // `act press key="a"` used to dispatch key:"a" code:"Unidentified"
     // vk:0 - a synthetic-looking no-op no page would act on.
     if key.chars().count() == 1 {
         let ch = key.chars().next().unwrap();
         let (code, vk, shift) = char_to_key_code(ch);
-        let modifiers: u8 = if shift { 8 } else { 0 };
         if shift {
-            cdp.send(
-                "Input.dispatchKeyEvent",
-                Some(json!({
-                    "type": "keyDown", "key": "Shift", "code": "ShiftLeft",
-                    "windowsVirtualKeyCode": 16, "modifiers": 8,
-                })),
-            )
-            .await?;
+            let combo = KeyCombo {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: false,
+                key: key.into(),
+            };
+            return dispatch_combo(cdp, &combo, None).await;
         }
         cdp.send(
             "Input.dispatchKeyEvent",
-            Some(json!({
-                "type": "keyDown", "key": key, "code": code,
-                "windowsVirtualKeyCode": vk, "text": key, "modifiers": modifiers,
-            })),
+            Some(key_event("keyDown", key, &code, vk, 0, Some(key))),
         )
         .await?;
-        // Key press duration: 25-70ms - real humans hold before releasing.
         let mut rng = crate::stealth::Rng::new();
         tokio::time::sleep(Duration::from_millis(25 + rng.range(0, 45) as u64)).await;
         cdp.send(
             "Input.dispatchKeyEvent",
-            Some(json!({
-                "type": "keyUp", "key": key, "code": code,
-                "windowsVirtualKeyCode": vk, "modifiers": modifiers,
-            })),
+            Some(key_event("keyUp", key, &code, vk, 0, None)),
         )
         .await?;
-        if shift {
-            cdp.send(
-                "Input.dispatchKeyEvent",
-                Some(json!({
-                    "type": "keyUp", "key": "Shift", "code": "ShiftLeft",
-                    "windowsVirtualKeyCode": 16, "modifiers": 0,
-                })),
-            )
-            .await?;
-        }
         return Ok(());
     }
 
@@ -700,68 +695,77 @@ pub(super) async fn type_per_char(
 ) -> Result<()> {
     let mut rng = crate::stealth::Rng::new();
     let cadence = crate::stealth::typing_cadence(text, &mut rng);
-    for (i, ch) in text.chars().enumerate() {
-        if i > 0 {
-            target.verify().await?;
-        }
-        let (code, vk, shift) = char_to_key_code(ch);
-        let modifiers = if shift { 8 } else { 0 };
-        if shift {
-            cdp.send(
-                "Input.dispatchKeyEvent",
-                Some(json!({
-                    "type": "keyDown", "key": "Shift", "code": "ShiftLeft",
-                    "windowsVirtualKeyCode": 16, "modifiers": 8,
-                })),
-            )
-            .await?;
-        }
-        let total = cadence.get(i).copied().unwrap_or(Duration::from_millis(50));
-        let dwell_ms = (24 + rng.range(0, 38) as u64).min(total.as_millis() as u64);
-        let flight = total.saturating_sub(Duration::from_millis(dwell_ms));
-        let press = async {
-            if shift {
+    // Hold Shift across a run like "API". Check focus after every
+    // modifier transition as well as between keystrokes. Always unwind an
+    // outstanding modifier when the page steals focus or dispatch fails.
+    let mut held = false;
+    let typed = async {
+        for (i, ch) in text.chars().enumerate() {
+            let (code, vk, shift) = char_to_key_code(ch);
+            if held && !shift {
+                held = false;
+                send_shift(cdp, false).await?;
+            }
+            if i > 0 {
                 target.verify().await?;
             }
+            if shift && !held {
+                send_shift(cdp, true).await?;
+                held = true;
+                target.verify().await?;
+            }
+            let modifiers = if shift { 8 } else { 0 };
+            let total = cadence.get(i).copied().unwrap_or(Duration::from_millis(50));
+            let dwell = Duration::from_millis(24 + rng.range(0, 38) as u64).min(total);
+            let glyph = ch.to_string();
             cdp.send(
                 "Input.dispatchKeyEvent",
-                Some(json!({
-                    "type": "keyDown", "key": ch, "code": code,
-                    "windowsVirtualKeyCode": vk, "text": ch, "modifiers": modifiers,
-                })),
+                Some(key_event(
+                    "keyDown",
+                    &glyph,
+                    &code,
+                    vk,
+                    modifiers,
+                    Some(&glyph),
+                )),
             )
             .await?;
-            tokio::time::sleep(Duration::from_millis(dwell_ms)).await;
+            tokio::time::sleep(dwell).await;
             cdp.send(
                 "Input.dispatchKeyEvent",
-                Some(json!({
-                    "type": "keyUp", "key": ch, "code": code,
-                    "windowsVirtualKeyCode": vk, "modifiers": modifiers,
-                })),
+                Some(key_event("keyUp", &glyph, &code, vk, modifiers, None)),
             )
-            .await
+            .await?;
+            // There is no inter-key gap after the last character.
+            if i + 1 < cadence.len() && total > dwell {
+                tokio::time::sleep(total - dwell).await;
+            }
         }
-        .await;
-        if shift {
-            let release = cdp
-                .send(
-                    "Input.dispatchKeyEvent",
-                    Some(json!({
-                        "type": "keyUp", "key": "Shift", "code": "ShiftLeft",
-                        "windowsVirtualKeyCode": 16, "modifiers": 0,
-                    })),
-                )
-                .await;
-            press.and(release)?;
-        } else {
-            press?;
-        }
-        if !flight.is_zero() {
-            tokio::time::sleep(flight).await;
-        }
+        Ok(())
     }
+    .await;
+    if held {
+        let release = send_shift(cdp, false).await;
+        typed.and(release)
+    } else {
+        typed
+    }
+}
+
+async fn send_shift(cdp: &CdpSession, pressed: bool) -> Result<()> {
+    let (kind, bits) = if pressed {
+        ("keyDown", 8)
+    } else {
+        ("keyUp", 0)
+    };
+    cdp.send(
+        "Input.dispatchKeyEvent",
+        Some(key_event(kind, "Shift", "ShiftLeft", 16, bits, None)),
+    )
+    .await?;
     Ok(())
 }
+
 /// Map a printable character to (code, windowsVirtualKeyCode, needsShift)
 /// for CDP key events. Shifted symbols resolve to their BASE key + Shift
 /// ('!' → Digit1 + Shift), exactly as a real keyboard reports them; the

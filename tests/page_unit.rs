@@ -18,6 +18,8 @@ fn el(role: &str, name: &str, sig: &str, value: Option<&str>, disabled: bool) ->
         href: None,
         placeholder: None,
         required: false,
+        invalid: None,
+        focused: false,
         has_popup: false,
         landmark: None,
         box_: [0.0; 4],

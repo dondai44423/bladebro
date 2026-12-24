@@ -51,7 +51,14 @@ if (mode === 'inspect') {
     }
     if (_dis(control) || _dis(n)) data.disabled = true;
     if (control.readOnly || control.getAttribute('aria-readonly') === 'true') data.readonly = true;
-    if (control.required) data.required = true;
+    if (control.required || control.getAttribute('aria-required') === 'true') data.required = true;
+    data.invalid = invalidReason(control);
+    if (field) {
+        for (const attr of ['min', 'max', 'step', 'minlength', 'maxlength', 'pattern', 'accept']) {
+            if (control.hasAttribute(attr)) data[attr] = control.getAttribute(attr);
+        }
+        if (control.multiple) data.multiple = true;
+    }
     for (var attr of ['aria-checked', 'aria-selected', 'aria-pressed', 'aria-expanded', 'aria-invalid']) {
         if (control.hasAttribute(attr)) data[attr] = control.getAttribute(attr);
     }

@@ -1,4 +1,4 @@
-(function(kind, limit) {
+(function(kind, limit, invalidReason) {
   // The same bounded light/shadow/frame tree agents can interact with. Keep
   // the array contract; never interpolate IDs into CSS label selectors.
   const out = [], stack = [document], seen = new WeakSet();
@@ -49,9 +49,13 @@
         const controls = formProperty(n, 'elements');
         for (let i = 0; i < Math.min(controls.length, 1000); i++) {
           const e = controls[i];
-          if (e.tagName !== 'FIELDSET' && e.tagName !== 'BUTTON') fields.push({
-            tag: e.tagName.toLowerCase(), type: e.type || null, name: e.name || '', label: label(e)
-          });
+          if (e.tagName === 'FIELDSET' || e.tagName === 'BUTTON') continue;
+          const field = {tag: e.tagName.toLowerCase(), type: e.type || null, name: e.name || '', label: label(e)};
+          if (e.required || e.getAttribute('aria-required') === 'true') field.required = true;
+          if (e.matches(':disabled') || e.getAttribute('aria-disabled') === 'true') field.disabled = true;
+          if (e.readOnly || e.getAttribute('aria-readonly') === 'true') field.readonly = true;
+          field.invalid = invalidReason(e);
+          fields.push(field);
         }
         if (controls.length > 1000) bounded = true;
         out.push({action:formProperty(n, 'action'), method:formProperty(n, 'method'), fields});

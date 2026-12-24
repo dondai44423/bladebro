@@ -229,7 +229,8 @@ pub(super) async fn resolve_text_target(
 
     // Phase 3: Live DOM search via find_by_text. Used when the LPM
     // has no matches (page changed since last capture).
-    let matches = crate::action::find_by_text(page.cdp_ref(), query, role_filter, false).await?;
+    let search = crate::action::search_text(page.cdp_ref(), query, role_filter, false).await?;
+    let matches = search.matches;
     if matches.is_empty() {
         // Same explainer as `see find`: a flat "not found" while a hidden or
         // shadow-root match exists is exactly the diagnostic gap that sent
@@ -253,6 +254,9 @@ pub(super) async fn resolve_text_target(
         if n >= 1 && n <= matches.len() {
             let m = &matches[n - 1];
             return Ok(page.model_mut().adopt(&m.sig, &m.role, &m.name, &m.frame));
+        }
+        if search.total > matches.len() {
+            return Err(BladeError::Other(format!("nth={n} outside the top {} of {} matches for \"{query}\"; narrow the search or use a selector",matches.len(),search.total)));
         }
         return Err(BladeError::Other(format!(
             "nth={n} requested but \"{query}\" has only {} visible match(es) (nth is 1-based; choose a valid nth or a unique ref/selector)",

@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::cdp::CdpSession;
 use crate::error::{BladeError, Result};
 use crate::page::perception::{JS_PREAMBLE, JS_READ_TREE};
-use crate::page::{wait_for_settle, LivePageModel, PageDelta};
+use crate::page::{LivePageModel, PageDelta};
 
 use super::edit::{clear_verdict_text, type_verdict_text, EditReport};
 use super::Action;
@@ -569,41 +569,37 @@ pub(super) const ABSENCE_CONFIRM: Duration = Duration::from_millis(800);
 /// the `wait` action, whose timeout is a deliberate wait budget).
 pub(super) fn absence_confirmed(
     absent_since: &mut Option<std::time::Instant>,
-    probe: Option<&std::sync::atomic::AtomicUsize>,
+    probe: Option<&crate::page::NetworkActivity>,
 ) -> bool {
     let Some(counter) = probe else {
         return false;
     };
     let since = *absent_since.get_or_insert_with(std::time::Instant::now);
-    since.elapsed() >= ABSENCE_CONFIRM && counter.load(std::sync::atomic::Ordering::Relaxed) == 0
+    let state = counter.snapshot();
+    since.elapsed() >= ABSENCE_CONFIRM && state.pending == 0 && !state.uncertain
 }
 
-/// Element conditions traverse visible light DOM, shadows and same-origin
-/// frames, matching ONLY actionable elements (`sel`) with exact role match or
-/// accessible-name match (never raw `<div>`/`<p>`/`<a>` tag substrings).
+/// Condition scripts use the same visibility and naming rules as capture.
+fn condition_expr(kind: &str, needle: &str) -> String {
+    let query = if kind == "selector" {
+        serde_json::json!(needle)
+    } else {
+        serde_json::json!(needle.to_lowercase())
+    };
+    format!(
+        "(()=>{{const d=document;{}{}{}return condition('{kind}',{query});}})()",
+        *JS_PREAMBLE,
+        JS_READ_TREE,
+        include_str!("js/condition.js")
+    )
+}
+
 pub(crate) fn element_condition_expr(needle: &str) -> String {
-    let needle_js =
-        serde_json::to_string(&needle.to_lowercase()).unwrap_or_else(|_| "\"\"".to_string());
-    "(()=>{const d=document;if(!d||!d.body)return false;"
-        .to_string()
-        + &JS_PREAMBLE
-        + JS_READ_TREE
-        + "const t="
-        + &needle_js
-        + ";let found=false;walkReadTree(d.body,n=>{if(n.nodeType!==1||!vis(n))return;if(typeof n.matches==='function'){let ok=false;try{ok=n.matches(sel);}catch(_e){}if(!ok)return;}const r=role(n);if(r==='hidden')return;const nm=name(n,true).toLowerCase();if(r===t||nm.includes(t)){found=true;return false;}});return found;})()"
+    condition_expr("element", needle)
 }
 
-/// Text conditions use rendered light-DOM text first; the bounded fallback
-/// traverses visible shadow/iframe text, never script/style or hidden content.
 pub(crate) fn text_condition_expr(needle: &str) -> String {
-    let needle_js =
-        serde_json::to_string(&needle.to_lowercase()).unwrap_or_else(|_| "\"\"".to_string());
-    "(()=>{const d=document;if(!d||!d.body)return false;const nd="
-        .to_string()
-        + &needle_js
-        + ";if((d.body.innerText||'').toLowerCase().includes(nd))return true;"
-        + JS_READ_TREE
-        + "const parts=[];walkReadTree(d.body,n=>{if(n.nodeType===3)parts.push(n.textContent);});return parts.join(' ').replace(/\\s+/g,' ').toLowerCase().includes(nd.replace(/\\s+/g,' '));})()"
+    condition_expr("text", needle)
 }
 
 /// Outcome of an [`eval_condition`] run (G02).
@@ -640,6 +636,74 @@ fn js_exception(details: &serde_json::Value) -> Option<(bool, String)> {
     ))
 }
 
+/// Use short slices for conditional branches so the confirmed-absence
+/// check can stop them early. Explicit waits keep their entire budget.
+async fn wait_match(
+    cdp: &CdpSession,
+    condition: &str,
+    check: &str,
+    deadline: tokio::time::Instant,
+    absence_probe: Option<&crate::page::NetworkActivity>,
+) -> Result<CondOutcome> {
+    let gone = condition.ends_with("-gone");
+    let mut absent_since = None;
+    let slice = if absence_probe.is_some() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(2)
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ms = remaining.min(slice).as_millis();
+        let expr = format!(
+            "{}(() => {check}, {gone}, {ms})",
+            include_str!("js/wait_match.js")
+        );
+        let res = cdp
+            .eval_isolated_with_timeout(&expr, true, true, slice + Duration::from_secs(3))
+            .await?;
+        if let Some((_, message)) = res.get("exceptionDetails").and_then(js_exception) {
+            return Ok(CondOutcome::Error(format!(
+                "{condition} wait failed: {message}"
+            )));
+        }
+        match res.pointer("/result/value") {
+            Some(serde_json::Value::Bool(true)) => return Ok(CondOutcome::Met),
+            Some(serde_json::Value::Bool(false)) => {}
+            Some(serde_json::Value::String(s)) if s == "partial" => {
+                if !gone && remaining > slice {
+                    absent_since = None;
+                    continue;
+                }
+                return Ok(CondOutcome::Error(
+                    format!("{condition}: cannot verify absence beyond 20000 nodes or 400 shadow/frame roots")
+                ));
+            }
+            _ => {
+                return Ok(CondOutcome::Error(format!(
+                    "{condition}: browser did not answer the condition"
+                )))
+            }
+        }
+        if tokio::time::Instant::now() >= deadline
+            || absence_confirmed(&mut absent_since, absence_probe)
+        {
+            return Ok(CondOutcome::Timeout);
+        }
+    }
+}
+
+async fn live_url(cdp: &CdpSession) -> Result<String> {
+    let res = cdp
+        .eval_isolated_with_timeout("location.href", true, false, Duration::from_secs(3))
+        .await?;
+    res.pointer("/result/value")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .ok_or_else(|| BladeError::Other("URL wait unverified: the page did not answer".into()))
+}
+
 /// The one condition evaluator behind `wait`, `if`, `while` and `wait+else`
 /// (G02). Polls until the condition is met or `timeout` elapses.
 ///
@@ -653,7 +717,7 @@ fn js_exception(details: &serde_json::Value) -> Option<(bool, String)> {
 ///   never become true and surfaces immediately ([`CondOutcome::Error`]); a
 ///   runtime throw before hydration is polled through — if the wait ends
 ///   with throws and no success, the last error is reported in the failure.
-/// - `"settle"` / `"network"`: wait for DOM/network quiet; always met.
+/// - `"settle"` / `"network"`: require a complete quiet window.
 /// - anything else: not met (the agent sees an honest timeout, never a
 ///   false positive).
 ///
@@ -664,277 +728,39 @@ pub async fn eval_condition(
     condition: &str,
     text: &str,
     timeout: Duration,
-    absence_probe: Option<&std::sync::atomic::AtomicUsize>,
+    absence_probe: Option<&crate::page::NetworkActivity>,
 ) -> Result<CondOutcome> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut absent_since: Option<std::time::Instant> = None;
     match condition {
-        "title" => {
+        "title" | "selector" | "selector-gone" | "element" | "element-gone" | "text" | "text-gone" => {
+            let check = match condition {
+                "title" => format!("document.title.toLowerCase().includes({})", serde_json::to_string(&text.to_lowercase())?),
+                "selector" | "selector-gone" => condition_expr("selector", text),
+                "text" | "text-gone" => text_condition_expr(text),
+                _ => element_condition_expr(text),
+            };
+            wait_match(cdp, condition, &check, deadline, absence_probe).await
+        }
+        "url" | "url-change" => {
+            // Cross-document navigation destroys page promises. Compare
+            // live URLs across documents and require a real starting URL.
+            let initial = if condition == "url-change" {
+                Some(live_url(cdp).await?)
+            } else {
+                None
+            };
             let needle = text.to_lowercase();
             loop {
-                let res = cdp
-                    .send(
-                        "Runtime.evaluate",
-                        Some(json!({
-                            "expression": "document.title",
-                            "returnByValue": true,
-                        })),
-                    )
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    // browser died — bail instead of spinning the full timeout
-                    return Err(BladeError::Closed);
-                }
-                let title = res
-                    .ok()
-                    .and_then(|r| {
-                        r.get("result")
-                            .and_then(|result| result.get("value"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .unwrap_or_default();
-                if title.to_lowercase().contains(&needle) {
+                let url = live_url(cdp).await?;
+                let met = match &initial {
+                    Some(start) => url != *start,
+                    None => url.to_lowercase().contains(&needle),
+                };
+                if met {
                     return Ok(CondOutcome::Met);
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(CondOutcome::Timeout);
-                }
-                // v3.10: confirmed-absence fast path — `if`/`while` pass the
-                // in-flight counter as the probe; `wait` passes None.
-                if absence_confirmed(&mut absent_since, absence_probe) {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "selector" | "selector-gone" => {
-            let want_gone = condition == "selector-gone";
-            let selector = serde_json::to_string(text)?;
-            // Fast path: check light DOM via querySelectorAll(s) before walking
-            // shadow/iframe trees with walkReadTree (avoids full-DOM computedStyle
-            // 16x/sec when the selector matches in light DOM).
-            let expr = "(()=>{const d=document;if(!d||!d.documentElement)return false;".to_string()
-                + &JS_PREAMBLE
-                + JS_READ_TREE
-                + "const s="
-                + &selector
-                + ";const q=d.querySelectorAll(s);for(let i=0;i<q.length;i++){if(vis(q[i]))return true;}let found=false;walkReadTree(d.documentElement,n=>{if(n.nodeType===1&&n.matches(s)&&vis(n)){found=true;return false;}});return found;})()";
-            loop {
-                let res = cdp
-                    .eval_isolated_with_timeout(&expr, true, false, Duration::from_secs(5))
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                if let Ok(ref r) = res {
-                    if let Some((is_syntax, message)) =
-                        r.get("exceptionDetails").and_then(js_exception)
-                    {
-                        if is_syntax || message.contains("not a valid selector") {
-                            return Ok(CondOutcome::Error(format!(
-                                "selector wait failed: {message}"
-                            )));
-                        }
-                    } else if let Some(present) = r.pointer("/result/value").and_then(|v| v.as_bool())
-                    {
-                        if present != want_gone {
-                            return Ok(CondOutcome::Met);
-                        }
-                    }
-                }
-                if tokio::time::Instant::now() >= deadline
-                    || absence_confirmed(&mut absent_since, absence_probe)
-                {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "element-gone" => {
-            let check = element_condition_expr(text);
-            loop {
-                let res = cdp
-                    .eval_isolated_with_timeout(&check, true, false, Duration::from_secs(5))
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                if res
-                    .ok()
-                    .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_bool()))
-                    == Some(false)
-                {
-                    return Ok(CondOutcome::Met);
-                }
-                if tokio::time::Instant::now() >= deadline
-                    || absence_confirmed(&mut absent_since, absence_probe)
-                {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "text-gone" => {
-            let check = text_condition_expr(text);
-            loop {
-                let res = cdp
-                    .eval_isolated_with_timeout(&check, true, false, Duration::from_secs(5))
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                if res
-                    .ok()
-                    .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_bool()))
-                    == Some(false)
-                {
-                    return Ok(CondOutcome::Met);
-                }
-                if tokio::time::Instant::now() >= deadline
-                    || absence_confirmed(&mut absent_since, absence_probe)
-                {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "url-change" => {
-            let initial = cdp
-                .eval_isolated_with_timeout("location.href", true, false, Duration::from_secs(3))
-                .await
-                .ok()
-                .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).map(String::from))
-                .unwrap_or_default();
-            loop {
-                let res = cdp
-                    .eval_isolated_with_timeout("location.href", true, false, Duration::from_secs(3))
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                let cur = res
-                    .ok()
-                    .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_str()).map(String::from))
-                    .unwrap_or_default();
-                if !cur.is_empty() && cur != initial {
-                    return Ok(CondOutcome::Met);
-                }
-                if tokio::time::Instant::now() >= deadline
-                    || absence_confirmed(&mut absent_since, absence_probe)
-                {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "element" => {
-            let check = element_condition_expr(text);
-            loop {
-                let res = cdp
-                    .send(
-                        "Runtime.evaluate",
-                        Some(json!({
-                            "expression": &check,
-                            "returnByValue": true,
-                        })),
-                    )
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                let found = res
-                    .ok()
-                    .and_then(|r| {
-                        r.get("result")
-                            .and_then(|r| r.get("value"))
-                            .and_then(|v| v.as_bool())
-                    })
-                    .unwrap_or(false);
-                if found {
-                    return Ok(CondOutcome::Met);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(CondOutcome::Timeout);
-                }
-                // v3.10: confirmed-absence fast path — `if`/`while` pass the
-                // in-flight counter as the probe; `wait` passes None.
-                if absence_confirmed(&mut absent_since, absence_probe) {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "url" => {
-            let needle = text.to_lowercase();
-            loop {
-                let res = cdp
-                    .send(
-                        "Runtime.evaluate",
-                        Some(json!({
-                            "expression": "location.href",
-                            "returnByValue": true,
-                        })),
-                    )
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                let url = res
-                    .ok()
-                    .and_then(|r| {
-                        r.get("result")
-                            .and_then(|r| r.get("value"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                    .unwrap_or_default();
-                if url.to_lowercase().contains(&needle) {
-                    return Ok(CondOutcome::Met);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(CondOutcome::Timeout);
-                }
-                // v3.10: confirmed-absence fast path — `if`/`while` pass the
-                // in-flight counter as the probe; `wait` passes None.
-                if absence_confirmed(&mut absent_since, absence_probe) {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        }
-        "text" => {
-            let expr = text_condition_expr(text);
-            loop {
-                let res = cdp
-                    .send(
-                        "Runtime.evaluate",
-                        Some(json!({
-                            "expression": &expr,
-                            "returnByValue": true,
-                        })),
-                    )
-                    .await;
-                if matches!(res, Err(BladeError::Closed)) {
-                    return Err(BladeError::Closed);
-                }
-                let found = res
-                    .ok()
-                    .and_then(|r| {
-                        r.get("result")
-                            .and_then(|r| r.get("value"))
-                            .and_then(|v| v.as_bool())
-                    })
-                    .unwrap_or(false);
-                if found {
-                    return Ok(CondOutcome::Met);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(CondOutcome::Timeout);
-                }
-                // v3.10: confirmed-absence fast path — `if`/`while` pass the
-                // in-flight counter as the probe; `wait` passes None.
-                if absence_confirmed(&mut absent_since, absence_probe) {
+                if tokio::time::Instant::now() >= deadline || absence_confirmed(&mut absent_since, absence_probe) {
                     return Ok(CondOutcome::Timeout);
                 }
                 tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1034,36 +860,18 @@ pub async fn eval_condition(
                     "network wait requires the page request tracker".into(),
                 ));
             };
-            let mut quiet_since = None;
-            let mut lowest = counter.load(std::sync::atomic::Ordering::Relaxed);
-            let mut last_drop = tokio::time::Instant::now();
-            loop {
-                let cur = counter.load(std::sync::atomic::Ordering::Relaxed);
-                if cur == 0 {
-                    let since = *quiet_since.get_or_insert_with(tokio::time::Instant::now);
-                    if since.elapsed() >= Duration::from_millis(300) {
-                        return Ok(CondOutcome::Met);
-                    }
-                } else {
-                    quiet_since = None;
-                    if cur < lowest {
-                        lowest = cur;
-                        last_drop = tokio::time::Instant::now();
-                    } else if last_drop.elapsed() >= Duration::from_millis(1500) {
-                        // Plateau fallback for persistent WebSocket/SSE/long-poll
-                        // connections so network-idle does not time out forever.
-                        return Ok(CondOutcome::Met);
-                    }
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(CondOutcome::Timeout);
-                }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
+            Ok(if counter.idle(timeout).await? {
+                CondOutcome::Met
+            } else {
+                CondOutcome::Timeout
+            })
         }
         "settle" => {
-            wait_for_settle(cdp, timeout).await?;
-            Ok(CondOutcome::Met)
+            Ok(if crate::page::perception::dom_quiet(cdp, timeout).await? {
+                CondOutcome::Met
+            } else {
+                CondOutcome::Timeout
+            })
         }
         other => Ok(CondOutcome::Error(format!(
             "unknown wait condition '{other}' (valid: text, text-gone, selector, selector-gone, element, element-gone, title, url, url-change, js, settle, network, network-idle)"

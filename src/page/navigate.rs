@@ -4,8 +4,7 @@
 use super::*;
 
 impl Page {
-    /// Navigate to a URL. Re-registers the stealth script for the new
-    /// document, sends `Page.navigate`, waits for load + settle, then
+    /// Navigate to a URL. Sends `Page.navigate`, waits for load and settle, then
     /// recaptures and returns the delta. Shared by `act navigate`, `run`
     /// navigate steps, and the CLI `nav` command.
     pub async fn navigate(&mut self, url: &str) -> Result<PageDelta> {
@@ -28,8 +27,11 @@ impl Page {
         validate_nav_url(url)?;
         // M16: Idempotent navigate \u{2014} if already on this URL, skip reload.
         if already_here(&self.lpm, url) {
-            let cap = capture(&self.cdp).await?;
-            return Ok(self.lpm.ingest(cap));
+            let current = self.recapture().await?;
+            // A redirect or a person can move the live tab between calls.
+            if current.unanswered || already_here(&self.lpm, url) {
+                return Ok(current);
+            }
         }
         let from_unanswered = self.lpm.read_unanswered();
         // NOTE: no stealth re-apply here — addScriptToEvaluateOnNewDocument
@@ -145,7 +147,7 @@ impl Page {
                                     let got_lid = frame
                                         .and_then(|f| f.get("loaderId"))
                                         .and_then(Value::as_str);
-                                    if got_lid.is_some() && got_lid != Some(want_lid.as_str()) {
+                                    if got_lid != Some(want_lid.as_str()) {
                                         continue;
                                     }
                                 }
@@ -173,6 +175,17 @@ impl Page {
                 return Err(crate::error::BladeError::Other(format!(
                     "navigation to {target} failed: {err}{hint}"
                 )));
+            }
+            // A busy event channel can lose the commit. Require the exact
+            // main-frame loader before reading any document as the result.
+            let tree = self.cdp.send("Page.getFrameTree", None).await?;
+            if loader_id.is_none()
+                || tree
+                    .pointer("/frameTree/frame/loaderId")
+                    .and_then(Value::as_str)
+                    != loader_id.as_deref()
+            {
+                return Err(BladeError::Other("navigation unverified: main document did not commit; inspect the tab before retrying".into()));
             }
         }
         // L7: an unreachable target (refused connection, DNS, TLS, unsafe
@@ -223,15 +236,9 @@ impl Page {
             Duration::from_millis(settle_cap),
             Some(&self.in_flight),
             is_chirpy,
+            0,
         )
         .await?;
-        // Bounded post-drain re-quiet: only needed when requests actually
-        // completed during the network window (or DOM settle hit its cap) so a
-        // late fetch mount is caught without taxing already-quiet or pure
-        // persistent-connection pages.
-        if settle_report.needs_re_settle {
-            let _ = re_settle(&self.cdp).await;
-        }
         _t("settle");
         // Track settle duration to record under the final post-redirect domain
         // after recapture (instead of crediting e.g. t.co or bit.ly).
@@ -434,7 +441,12 @@ impl Page {
             other => other.map(String::from),
         };
         _t("consent/block");
-        let r = self.recapture().await.map(|d| landed(d, from_unanswered));
+        let r = self.capture_after(true).await.map(|mut d| {
+            if !settle_report.settled {
+                self.lpm.mark_settling(&mut d);
+            }
+            landed(d, from_unanswered)
+        });
         _t("recapture");
         // Use the final post-redirect domain when available so shorteners and
         // redirects credit timing, consent, risk, and visits to the destination.
@@ -450,7 +462,7 @@ impl Page {
         if !learn_domain.is_empty() {
             if let Some(kb) = self.knowledge.as_ref() {
                 if let Ok(mut kb) = kb.lock() {
-                    if settle_elapsed_ms + 150 < settle_cap {
+                    if settle_report.settled && settle_elapsed_ms + 150 < settle_cap {
                         kb.update_timing(&learn_domain, settle_elapsed_ms);
                     }
                     kb.record_net_drain(&learn_domain, settle_report.net_plateaued);

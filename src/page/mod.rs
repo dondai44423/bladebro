@@ -22,6 +22,8 @@ pub mod navigate;
 pub mod tabs;
 
 mod gl;
+pub(crate) mod network;
+pub use network::NetworkActivity;
 mod route;
 
 pub(crate) use self::gl::stamp_gl_checked;
@@ -40,7 +42,7 @@ pub use perception::{
 };
 pub use refs::{RefEntry, StateChange, StateProbe};
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use crate::cdp::{CdpClient, CdpSession};
@@ -182,7 +184,7 @@ pub struct Page {
     /// task's CdpClient clone is released, allowing the connection to close.
     dialog_task: Option<tokio::task::JoinHandle<()>>,
     /// Count of in-flight network requests (for settle + header display).
-    in_flight: Arc<AtomicUsize>,
+    in_flight: NetworkActivity,
     /// Client-side route-transition epoch (see [`route`](self::route)):
     /// bumped by the `Page.navigatedWithinDocument` tap, consumed by the
     /// guard before reads that would otherwise race a router swap.
@@ -369,15 +371,51 @@ impl Page {
 
     /// Re-capture the page and return the delta since the last capture.
     pub async fn recapture(&mut self) -> Result<PageDelta> {
+        self.capture_after(false).await
+    }
+
+    /// Refresh refs for a plan branch. A successful DOM wait already
+    /// measured quiet. A timeout must stay visible during recovery.
+    pub(crate) async fn capture_condition(&mut self, condition: &str, met: bool) -> Result<()> {
+        if !met && condition != "settle" {
+            return self.recapture().await.map(|_| ());
+        }
+        let settled = if condition == "settle" {
+            met
+        } else {
+            wait_for_settle_with_network(&self.cdp, Duration::from_secs(1), Some(&self.in_flight))
+                .await?
+        };
+        let mut delta = self.capture_after(true).await?;
+        if !settled {
+            self.lpm.mark_settling(&mut delta);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn capture_after(&mut self, checked_quiet: bool) -> Result<PageDelta> {
         // A router swap keeps the OLD route's DOM mounted while its own fetch
         // and render settle — capturing here would enshrine the previous
         // route's content as the new url's state.
-        self.settle_route(ROUTE_BUDGET).await;
+        let route = self.settle_route(ROUTE_BUDGET).await;
+        // A successful snapshot alone cannot clear a prior quiet timeout.
+        let still_busy = !checked_quiet
+            && self.lpm.phase() == "settling"
+            && (self.in_flight.snapshot().critical != 0
+                || !perception::dom_quiet(&self.cdp, Duration::from_millis(240)).await?);
         let cap = capture(&self.cdp).await?;
         // Keep the interception third-party baseline in sync with the
         // current page (covers SPA navigations that bypass navigate()).
         self.intercept.set_page_url(&cap.url);
-        let delta = self.lpm.ingest(cap);
+        let mut delta = self.lpm.ingest(cap);
+        let activity = self.in_flight.snapshot();
+        if still_busy
+            || route == RouteSettle::Unsettled
+            || activity.uncertain
+            || activity.critical > 0
+        {
+            self.lpm.mark_settling(&mut delta);
+        }
         if delta.navigated {
             self.sync_domain_chrome_and_risk();
         }
@@ -488,18 +526,12 @@ impl Page {
 
     /// A full agent-facing view of the current model (the `see` output).
     pub fn view(&self, budget: usize) -> String {
-        self.lpm.compress(
-            budget,
-            self.in_flight.load(std::sync::atomic::Ordering::Relaxed),
-        )
+        self.lpm.compress(budget, self.in_flight.snapshot().pending)
     }
 
     pub fn view_filtered(&self, budget: usize, filter: &str) -> String {
-        self.lpm.compress_filtered(
-            budget,
-            filter,
-            self.in_flight.load(std::sync::atomic::Ordering::Relaxed),
-        )
+        self.lpm
+            .compress_filtered(budget, filter, self.in_flight.snapshot().pending)
     }
 
     /// Extract visible text content from the page body.
@@ -536,11 +568,8 @@ impl Page {
 
     /// The delta since the last capture, rendered (the observation).
     pub fn delta_view(&self, d: &PageDelta, budget: usize) -> String {
-        self.lpm.compress_delta(
-            d,
-            budget,
-            self.in_flight.load(std::sync::atomic::Ordering::Relaxed),
-        )
+        self.lpm
+            .compress_delta(d, budget, self.in_flight.snapshot().pending)
     }
 
     /// S5: pacing governor — sleep so the inter-action gap follows a
@@ -742,6 +771,9 @@ impl Page {
                 }
             }
         }
+        if delta.phase == "settling" && !delta.unanswered {
+            verdict.push_str(" (still settling, wait for the target before acting)");
+        }
         // S4+S5: `_busy` drops here — hum resumes, next action paces.
         Ok((delta, verdict))
     }
@@ -755,12 +787,12 @@ impl Page {
 
     /// Borrow the LPM (for inspection / testing).
     pub fn in_flight(&self) -> usize {
-        self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+        self.in_flight.snapshot().pending
     }
 
     /// Borrow the in-flight request counter (for network-aware settle).
-    pub fn in_flight_ref(&self) -> &std::sync::atomic::AtomicUsize {
-        self.in_flight.as_ref()
+    pub fn in_flight_ref(&self) -> &NetworkActivity {
+        &self.in_flight
     }
 
     pub fn model(&self) -> &LivePageModel {
