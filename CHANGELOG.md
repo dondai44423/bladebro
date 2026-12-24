@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.0] - 2026-12-24
+
 ### Added
 - Filter the page model by `:invalid`, `:required`, `:focused`, `:checked` or `:disabled`. Inspect failed constraints and field requirements without triggering validation events.
 - Reuse one value from a saved JSON result in a plan, such as `{{fields#/matches/0/ref}}`. A missing or non-scalar value stops the step before it acts.
@@ -2436,7 +2438,8 @@ Pre-release. Hardening pass complete, CLI update pending.
 - Fill only handled text fields (auto-detect type)
 - Multi-tab hang (5s timeout on Input events, 3s on Target.getTargets)
 
-[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.10.1...HEAD
+[Unreleased]: https://github.com/dondai44423/bladebro/compare/v4.11.0...HEAD
+[4.11.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.11.0
 [4.10.1]: https://github.com/dondai44423/bladebro/releases/tag/v4.10.1
 [4.10.0]: https://github.com/dondai44423/bladebro/releases/tag/v4.10.0
 [4.9.3]: https://github.com/dondai44423/bladebro/releases/tag/v4.9.3
