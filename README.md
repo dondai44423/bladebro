@@ -22,11 +22,6 @@ Click, fill forms, read pages, and keep a browser session across calls. Five MCP
   <strong><a href="#sponsors">Sponsor</a></strong>
 </p>
 
-<p align="center">
-  <strong>Sponsored by <a href="https://browser302.com/?ref=bladebro">Browser302</a></strong> - Zero-install cloud Chromium 159 sandbox with Stealth CDP, 32-tool Remote MCP, and Dedicated residential IPs for AI agents and browser automation.<br>
-  Use code <strong>NY2027</strong> for $5 first-month Pro or a $1 24-hour pass.
-</p>
-
 ## Quickstart
 
 Install Chrome or Chromium on the machine running Bladebro. Then open and read a page from the terminal.
